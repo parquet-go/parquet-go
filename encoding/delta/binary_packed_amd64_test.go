@@ -34,6 +34,19 @@ func TestBlockSubInt32AVX2(t *testing.T) {
 func TestBlockBitWidthsInt32AVX2(t *testing.T) {
 	requireAVX2(t)
 	testBlockBitWidthsInt32(t, blockBitWidthsInt32AVX2)
+
+	for width := range 33 {
+		for lane := range blockSize {
+			var block [blockSize]int32
+			block[lane] = int32((uint64(1) << width) >> 1)
+			var got, want [numMiniBlocks]byte
+			want[lane/miniBlockSize] = byte(width)
+			blockBitWidthsInt32AVX2(&got, &block)
+			if got != want {
+				t.Fatalf("width=%d lane=%d: want=%v got=%v", width, lane, want, got)
+			}
+		}
+	}
 }
 
 func TestEncodeMiniBlockInt32AVX2(t *testing.T) {
