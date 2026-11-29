@@ -402,26 +402,7 @@ func compareRowsFuncOfColumnIndexes(leafColumns []leafColumn, sortingColumns []S
 		}
 
 		if leaf.maxDefinitionLevel > 0 {
-			compare := compareFuncs[sortingIndex]
-			columnIndex := leaf.columnIndex
-			nullOrder := 1
-			if sortingColumn.NullsFirst() {
-				nullOrder = -1
-			}
-			compareFuncs[sortingIndex] = func(row1, row2 Row) int {
-				null1 := row1[columnIndex].IsNull()
-				null2 := row2[columnIndex].IsNull()
-				switch {
-				case null1 && null2:
-					return 0
-				case null1:
-					return nullOrder
-				case null2:
-					return -nullOrder
-				default:
-					return compare(row1, row2)
-				}
-			}
+			compareFuncs[sortingIndex] = compareRowsFuncOfIndexOptional(leaf.columnIndex, sortingColumn.NullsFirst(), compareFuncs[sortingIndex])
 		}
 	}
 
@@ -432,6 +413,27 @@ func compareRowsFuncOfColumnIndexes(leafColumns []leafColumn, sortingColumns []S
 		return compareFuncs[0]
 	default:
 		return compareRowsFuncOfIndexColumns(compareFuncs)
+	}
+}
+
+func compareRowsFuncOfIndexOptional(columnIndex uint16, nullsFirst bool, compare func(Row, Row) int) func(Row, Row) int {
+	nullOrder := 1
+	if nullsFirst {
+		nullOrder = -1
+	}
+	return func(row1, row2 Row) int {
+		null1 := row1[columnIndex].IsNull()
+		null2 := row2[columnIndex].IsNull()
+		switch {
+		case null1 && null2:
+			return 0
+		case null1:
+			return nullOrder
+		case null2:
+			return -nullOrder
+		default:
+			return compare(row1, row2)
+		}
 	}
 }
 
