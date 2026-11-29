@@ -180,30 +180,28 @@ func lessBE128(v1, v2 *[16]byte) bool {
 }
 
 func compareRowsFuncOf(schema *Schema, sortingColumns []SortingColumn) func(Row, Row) int {
+	if len(sortingColumns) == 0 {
+		return compareRowsUnordered
+	}
+
 	leafColumns := make([]leafColumn, len(sortingColumns))
 	canCompareRows := true
+	repeated := false
 
 	forEachLeafColumnOf(schema, func(leaf leafColumn) {
-		if leaf.maxRepetitionLevel > 0 {
-			canCompareRows = false
-		}
+		repeated = repeated || leaf.maxRepetitionLevel > 0
 
 		if sortingIndex := searchSortingColumn(sortingColumns, leaf.path); sortingIndex < len(sortingColumns) {
 			leafColumns[sortingIndex] = leaf
-
-			if leaf.maxDefinitionLevel > 0 {
+			if repeated {
 				canCompareRows = false
 			}
 		}
 	})
 
-	// This is an optimization for the common case where rows
-	// are sorted by non-optional, non-repeated columns.
-	//
-	// The sort function can make the assumption that it will
-	// find the column value at the current column index, and
-	// does not need to scan the rows looking for values with
-	// a matching column index.
+	// Each non-repeated column contributes exactly one value, including nulls.
+	// Until the first repeated column, row indexes therefore match column
+	// indexes. Repeated columns after the sorting columns do not affect this.
 	if canCompareRows {
 		return compareRowsFuncOfColumnIndexes(leafColumns, sortingColumns)
 	}
@@ -405,6 +403,29 @@ func compareRowsFuncOfColumnIndexes(leafColumns []leafColumn, sortingColumns []S
 			compareFuncs[sortingIndex] = compareRowsFuncOfIndexDescending(leaf.columnIndex, typ)
 		} else {
 			compareFuncs[sortingIndex] = compareRowsFuncOfIndexAscending(leaf.columnIndex, typ)
+		}
+
+		if leaf.maxDefinitionLevel > 0 {
+			compare := compareFuncs[sortingIndex]
+			columnIndex := leaf.columnIndex
+			nullOrder := 1
+			if sortingColumn.NullsFirst() {
+				nullOrder = -1
+			}
+			compareFuncs[sortingIndex] = func(row1, row2 Row) int {
+				null1 := row1[columnIndex].IsNull()
+				null2 := row2[columnIndex].IsNull()
+				switch {
+				case null1 && null2:
+					return 0
+				case null1:
+					return nullOrder
+				case null2:
+					return -nullOrder
+				default:
+					return compare(row1, row2)
+				}
+			}
 		}
 	}
 
