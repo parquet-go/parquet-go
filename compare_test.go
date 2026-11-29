@@ -148,6 +148,7 @@ func TestCompareRowsOptional(t *testing.T) {
 							}
 							// A second key must still break a tie when both first keys are null.
 							compareRows := schema.Comparator(sorting, Ascending("a"))
+							compareKey := schema.Comparator(sorting)
 							leaf, _ := schema.Lookup(path...)
 							row := func(v Value, p int64) Row {
 								def := 0
@@ -170,6 +171,9 @@ func TestCompareRowsOptional(t *testing.T) {
 								for _, b := range values {
 									for _, p := range []int64{-1, 0, 1} {
 										want := compare(a, b)
+										if got := compareKey(row(a, p), row(b, 0)); cmp.Compare(got, 0) != cmp.Compare(want, 0) {
+											t.Fatalf("compare key (%v, %v), prefix=%d: got %d, want %d", a, b, p, got, want)
+										}
 										if want == 0 {
 											want = cmp.Compare(p, int64(0))
 										}
