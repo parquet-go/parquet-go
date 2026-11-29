@@ -180,10 +180,6 @@ func lessBE128(v1, v2 *[16]byte) bool {
 }
 
 func compareRowsFuncOf(schema *Schema, sortingColumns []SortingColumn) func(Row, Row) int {
-	if len(sortingColumns) == 0 {
-		return compareRowsUnordered
-	}
-
 	leafColumns := make([]leafColumn, len(sortingColumns))
 	canCompareRows := true
 	repeated := false

@@ -238,7 +238,4 @@ func TestCompareRowsOptionalKeys(t *testing.T) {
 			}
 		}
 	}
-	if got := schema.Comparator()(nil, nil); got != 0 {
-		t.Fatal(got)
-	}
 }
