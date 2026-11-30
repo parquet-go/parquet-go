@@ -214,7 +214,7 @@ func columnChunkIsCopyable(dst *ColumnWriter, src *FileColumnChunk) bool {
 	meta := &src.chunk.MetaData
 
 	// Physical type must match.
-	if meta.Type != format.Type(dst.columnType.Kind()) {
+	if meta.Type != dst.columnChunk.MetaData.Type {
 		return false
 	}
 	// Compression codec must match the configured codec.
