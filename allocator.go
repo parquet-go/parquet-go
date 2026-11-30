@@ -62,3 +62,18 @@ func (a *rowAllocator) capture(row Row) {
 		}
 	}
 }
+
+func (a *rowAllocator) captureAndCheckColumnOrder(row Row) (columnOrderUnknown bool) {
+	previousColumn := ^uint16(0)
+	for i, v := range row {
+		if v.columnIndex > previousColumn {
+			columnOrderUnknown = true
+		}
+		previousColumn = v.columnIndex
+		switch v.Kind() {
+		case ByteArray, FixedLenByteArray:
+			row[i].ptr = unsafe.SliceData(a.copyBytes(v.byteArray()))
+		}
+	}
+	return columnOrderUnknown
+}

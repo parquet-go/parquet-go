@@ -21,13 +21,14 @@ import (
 //
 // RowBuffer values are not safe to use concurrently from multiple goroutines.
 type RowBuffer[T any] struct {
-	alloc   rowAllocator
-	schema  *Schema
-	sorting []SortingColumn
-	rows    []Row
-	values  []Value
-	compare func(Row, Row) int
-	order   rowOrder
+	alloc              rowAllocator
+	schema             *Schema
+	sorting            []SortingColumn
+	rows               []Row
+	values             []Value
+	compare            func(Row, Row) int
+	columnOrderUnknown *bool
+	order              rowOrder
 }
 
 // NewRowBuffer constructs a new row buffer.
@@ -48,9 +49,10 @@ func NewRowBuffer[T any](options ...RowGroupOption) *RowBuffer[T] {
 	}
 
 	return &RowBuffer[T]{
-		schema:  config.Schema,
-		sorting: config.Sorting.SortingColumns,
-		compare: config.Schema.Comparator(config.Sorting.SortingColumns...),
+		schema:             config.Schema,
+		sorting:            config.Sorting.SortingColumns,
+		compare:            config.Schema.Comparator(config.Sorting.SortingColumns...),
+		columnOrderUnknown: new(bool),
 	}
 }
 
@@ -66,6 +68,9 @@ func (buf *RowBuffer[T]) Reset() {
 	buf.values = buf.values[:0]
 	buf.alloc.reset()
 	buf.order.invalidate()
+	if buf.columnOrderUnknown != nil {
+		*buf.columnOrderUnknown = false
+	}
 }
 
 // NumRows returns the number of rows currently written to the buffer.
@@ -94,6 +99,7 @@ func (buf *RowBuffer[T]) ColumnChunks() []ColumnChunk {
 				column:             leafColumn.ColumnIndex,
 				maxRepetitionLevel: byte(leafColumn.MaxRepetitionLevel),
 				maxDefinitionLevel: byte(leafColumn.MaxDefinitionLevel),
+				columnOrderUnknown: buf.columnOrderUnknown,
 			},
 		}
 	}
@@ -186,7 +192,13 @@ func (buf *RowBuffer[T]) WriteRows(rows []Row) (int, error) {
 		buf.values = append(buf.values, rows[i]...)
 		end := len(buf.values)
 		row := buf.values[off:end:end]
-		buf.alloc.capture(row)
+		if len(row) > 1 && buf.columnOrderUnknown != nil && !*buf.columnOrderUnknown {
+			if buf.alloc.captureAndCheckColumnOrder(row) {
+				*buf.columnOrderUnknown = true
+			}
+		} else {
+			buf.alloc.capture(row)
+		}
 		buf.rows = append(buf.rows, row)
 	}
 	if len(rows) > 0 && buf.order.checked {
@@ -212,11 +224,14 @@ func (c *rowBufferColumnChunk) BloomFilter() BloomFilter { return nil }
 func (c *rowBufferColumnChunk) NumValues() int64 { return c.page.NumValues() }
 
 type rowBufferPage struct {
-	rows               []Row
-	typ                Type
-	column             int
-	maxRepetitionLevel byte
-	maxDefinitionLevel byte
+	rows                    []Row
+	typ                     Type
+	column                  int
+	maxRepetitionLevel      byte
+	maxDefinitionLevel      byte
+	columnOrderUnknownValue bool
+	// Swap can move newly written rows into an older page view.
+	columnOrderUnknown *bool
 }
 
 func (p *rowBufferPage) Type() Type { return p.typ }
@@ -293,10 +308,14 @@ func isNaN(v Value) bool {
 func (p *rowBufferPage) Size() int64 { return 0 }
 
 func (p *rowBufferPage) Values() ValueReader {
-	return &rowBufferPageValueReader{
+	reader := &rowBufferPageValueReader{
 		page:        p,
 		columnIndex: ^uint16(p.column),
 	}
+	if p.maxRepetitionLevel != 0 {
+		return (*repeatedRowBufferPageValueReader)(reader)
+	}
+	return reader
 }
 
 func (p *rowBufferPage) Clone() Page {
@@ -304,19 +323,18 @@ func (p *rowBufferPage) Clone() Page {
 	for i := range rows {
 		rows[i] = p.rows[i].Clone()
 	}
-	return &rowBufferPage{
-		rows:   rows,
-		typ:    p.typ,
-		column: p.column,
-	}
+	clone := *p
+	clone.rows = rows
+	// Clones own their rows and no longer depend on the buffer.
+	clone.columnOrderUnknownValue = *p.columnOrderUnknown
+	clone.columnOrderUnknown = &clone.columnOrderUnknownValue
+	return &clone
 }
 
 func (p *rowBufferPage) Slice(i, j int64) Page {
-	return &rowBufferPage{
-		rows:   p.rows[i:j],
-		typ:    p.typ,
-		column: p.column,
-	}
+	page := *p
+	page.rows = p.rows[i:j]
+	return &page
 }
 
 func (p *rowBufferPage) RepetitionLevels() (repetitionLevels []byte) {
@@ -438,6 +456,37 @@ func (r *rowBufferPageValueReader) ReadValues(values []Value) (n int, err error)
 		}
 		r.rowIndex++
 		r.valueIndex = 0
+	}
+	if r.rowIndex == len(r.page.rows) {
+		err = io.EOF
+	}
+	return n, err
+}
+
+type repeatedRowBufferPageValueReader rowBufferPageValueReader
+
+func (r *repeatedRowBufferPageValueReader) ReadValues(values []Value) (n int, err error) {
+	ordered := !*r.page.columnOrderUnknown
+	for n < len(values) && r.rowIndex < len(r.page.rows) {
+		row := r.page.rows[r.rowIndex]
+		for r.valueIndex < len(row) {
+			v := row[r.valueIndex]
+			r.valueIndex++
+			if v.columnIndex == r.columnIndex {
+				values[n] = v
+				n++
+				if n == len(values) {
+					break
+				}
+			} else if ordered && v.columnIndex < r.columnIndex {
+				r.valueIndex = len(row)
+				break
+			}
+		}
+		if r.valueIndex >= len(row) {
+			r.rowIndex++
+			r.valueIndex = 0
+		}
 	}
 	if r.rowIndex == len(r.page.rows) {
 		err = io.EOF
