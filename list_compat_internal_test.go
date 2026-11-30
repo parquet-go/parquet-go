@@ -718,4 +718,100 @@ func TestReadNestedMapValues(t *testing.T) {
 			}
 		})
 	}
+	t.Run("integer keys", func(t *testing.T) {
+		root := Group{"m": Map(Int(32), List(Int(32)))}
+		schema := NewSchema("schema", root)
+		key := mustLeaf(t, schema, "m", "key_value", "key")
+		value := mustLeaf(t, schema, "m", "key_value", "value", "list", "element")
+		f := writeTestFile(t, root, []Row{{
+			Int32Value(7).Level(0, key.MaxDefinitionLevel, key.ColumnIndex),
+			Int32Value(1).Level(0, value.MaxDefinitionLevel, value.ColumnIndex),
+			Int32Value(2).Level(value.MaxRepetitionLevel, value.MaxDefinitionLevel, value.ColumnIndex),
+		}})
+		want := []any{obj{"m": obj{"7": []any{int32(1), int32(2)}}}}
+		if got := readGeneric[any](t, f); !reflect.DeepEqual(got, want) {
+			t.Errorf("got %#v, want %#v", got, want)
+		}
+	})
+
+}
+
+func TestReadMapWithMalformedListValue(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		child Node
+	}{
+		{"required group", Group{"element": Int(32)}},
+		{"optional group", Optional(Group{"element": Int(32)})},
+		{"required primitive", Int(32)},
+		{"optional primitive", Optional(Int(32))},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := Group{
+				"m": Optional(Map(String(), listNode{Group{"list": test.child}})),
+				"z": Int(32),
+			}
+			schema := NewSchema("schema", root)
+			key := mustLeaf(t, schema, "m", "key_value", "key")
+			valuePath := []string{"m", "key_value", "value", "list"}
+			if !test.child.Leaf() {
+				valuePath = append(valuePath, "element")
+			}
+			value := mustLeaf(t, schema, valuePath...)
+			z := mustLeaf(t, schema, "z")
+			nullMap := func(n int32) Row {
+				return Row{
+					NullValue().Level(0, 0, key.ColumnIndex),
+					NullValue().Level(0, 0, value.ColumnIndex),
+					Int32Value(n).Level(0, z.MaxDefinitionLevel, z.ColumnIndex),
+				}
+			}
+			f := writeTestFile(t, root, []Row{nullMap(41), {
+				ByteArrayValue([]byte("k")).Level(0, key.MaxDefinitionLevel, key.ColumnIndex),
+				Int32Value(7).Level(0, value.MaxDefinitionLevel, value.ColumnIndex),
+				Int32Value(42).Level(0, z.MaxDefinitionLevel, z.ColumnIndex),
+			}, nullMap(43)})
+			t.Run("untyped", func(t *testing.T) {
+				defer func() {
+					if err := recover(); err != nil {
+						t.Errorf("reading malformed map list panicked: %v", err)
+					}
+				}()
+				r := NewGenericReader[any](f)
+				defer r.Close()
+				rows := make([]any, 1)
+				readNull := func(z int32) {
+					t.Helper()
+					n, err := r.Read(rows)
+					want := map[string]any{"m": nil, "z": z}
+					if n != 1 || (err != nil && err != io.EOF) || !reflect.DeepEqual(rows[0], want) {
+						t.Errorf("reading null map: n=%d err=%v got=%#v, want %#v", n, err, rows[0], want)
+					}
+				}
+				readNull(41)
+				if n, err := r.Read(rows); n != 0 || err == nil {
+					t.Errorf("reading malformed map list: n=%d err=%v, want no rows and an error", n, err)
+				}
+				readNull(43)
+			})
+			t.Run("conversion", func(t *testing.T) {
+				defer func() {
+					if err := recover(); err != nil {
+						t.Errorf("converting malformed map list panicked: %v", err)
+					}
+				}()
+				type row struct {
+					M map[string][]int32 `parquet:"m,optional"`
+					Z int32              `parquet:"z"`
+				}
+				if _, err := Convert(SchemaOf(row{}), f.Schema()); err != nil {
+					t.Fatal(err)
+				}
+				want := []row{{Z: 41}, {M: map[string][]int32{"k": {}}, Z: 42}, {Z: 43}}
+				if got := readGeneric[row](t, f); !reflect.DeepEqual(got, want) {
+					t.Errorf("got %#v, want %#v", got, want)
+				}
+			})
+		})
+	}
 }

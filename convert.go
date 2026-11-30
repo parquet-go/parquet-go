@@ -386,7 +386,11 @@ func Convert(to, from Node) (conv Conversion, err error) {
 	// the "list"/"element" paths of a Go schema. Resolve them before the
 	// missing-column path, which would otherwise copy the sibling levels and
 	// replace the values with zeros.
-	var normalized normalizedLists
+	var normalized normalizedCollections
+	var mapListTarget Node
+	var mapListMapping columnMappingGroup
+	var mapListColumns [][]string
+	mapListsReady := false
 
 	// Helper function to get or build field map for a node
 	getFieldMap := func(cache map[Node]map[string]Field, node Node) map[string]Field {
@@ -410,11 +414,34 @@ func Convert(to, from Node) (conv Conversion, err error) {
 
 		targetColumn := targetMapping.lookup(path)
 		sourceColumn := sourceMapping.lookup(path)
+		targetRoot := to
 		sourceRoot := from
 		if sourceColumn.node == nil {
 			if col, root, found := normalized.lookup(from, path); found {
 				sourceColumn = col
 				sourceRoot = root
+			} else {
+				if !mapListsReady && targetColumn.maxRepetitionLevel > 0 {
+					mapListsReady = true
+					source := normalized.root
+					if source == nil {
+						source = from
+					}
+					if root := mapListConversionTarget(to, source, false); root != to {
+						mapListTarget = root
+						mapListMapping, mapListColumns = columnMappingOf(root)
+					}
+				}
+				if mapListTarget != nil {
+					targetRoot = mapListTarget
+					path = mapListColumns[i]
+					targetColumn = mapListMapping.lookup(path)
+					sourceColumn = sourceMapping.lookup(path)
+					if col, root, found := normalized.lookup(from, path); found {
+						sourceColumn = col
+						sourceRoot = root
+					}
+				}
 			}
 		}
 
@@ -432,7 +459,7 @@ func Convert(to, from Node) (conv Conversion, err error) {
 			targetDefinitionLevel := byte(0)
 			sourceRepetitionLevel := byte(0)
 			sourceDefinitionLevel := byte(0)
-			targetNode := to
+			targetNode := targetRoot
 			sourceNode := sourceRoot
 
 			levelsOK := true
@@ -496,7 +523,11 @@ func Convert(to, from Node) (conv Conversion, err error) {
 		var missing *missingProjection
 		sourceIndex := -1
 		if isMissingColumn {
-			missing, sourceIndex = missingProjectionOf(to, from, path, targetColumn, sourceMapping)
+			missingRoot, missingMapping := from, sourceMapping
+			if normalized.root != nil {
+				missingRoot, missingMapping = normalized.root, normalized.mapping
+			}
+			missing, sourceIndex = missingProjectionOf(targetRoot, missingRoot, path, targetColumn, missingMapping)
 		} else {
 			sourceIndex = int(sourceColumn.columnIndex)
 		}

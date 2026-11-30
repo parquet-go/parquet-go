@@ -1655,6 +1655,12 @@ func TestReconstructAfterError(t *testing.T) {
 		value any
 	}{
 		{"map", new(struct{ M map[string]mapValue })},
+		{"map with list", new(struct {
+			M map[string]struct {
+				A []string `parquet:",list"`
+				B payload  `parquet:",json"`
+			}
+		})},
 		{"repeated", new(struct{ M []element })},
 		{"list", new(struct {
 			M []element `parquet:",list"`
@@ -1667,6 +1673,17 @@ func TestReconstructAfterError(t *testing.T) {
 			}
 			t.Run(test.name+"/"+name, func(t *testing.T) {
 				schema := parquet.SchemaOf(test.value)
+				if test.name == "map with list" {
+					var data bytes.Buffer
+					if err := parquet.NewWriter(&data, schema).Close(); err != nil {
+						t.Fatal(err)
+					}
+					file, err := parquet.OpenFile(bytes.NewReader(data.Bytes()), int64(data.Len()))
+					if err != nil {
+						t.Fatal(err)
+					}
+					schema = file.Schema()
+				}
 				badRow := parquet.Row{
 					parquet.ByteArrayValue([]byte("key")).Level(0, 1, 0),
 					parquet.ByteArrayValue([]byte("rejected-data")).Level(0, 1, 1),

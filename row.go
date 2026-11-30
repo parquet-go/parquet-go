@@ -962,115 +962,149 @@ func reconstructFuncOfList(columnIndex uint16, node Node) (uint16, reconstructFu
 //go:noinline
 func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFunc) {
 	keyValue := mapKeyValueOf(node)
-	keyValueType := keyValue.GoType()
-	keyValueElem := keyValueType.Elem()
-	nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, schemaOf(keyValueElem))
-
-	// Check if the value field of the map is a LIST type
-	valueNode := fieldByName(keyValue, "value")
-	valueIsList := valueNode != nil && isList(valueNode)
-	// File schemas expose INT32 and INT64 keys as signed Go types, so the
-	// logical type is what says an unsigned key must not be formatted as signed.
+	keyValueElem := keyValue.GoType().Elem()
+	keyValueSchema := schemaOf(keyValueElem)
 	keyInteger, keyUnsigned, keyBits := mapKeyIntegerFormat(fieldByName(keyValue, "key"))
-
-	return nextColumnIndex, func(value reflect.Value, levels columnLevels, columns [][]Value) error {
-		levels.repetitionDepth++
-		levels.definitionLevel++
-
-		if columns[0][0].definitionLevel < levels.definitionLevel {
-			valueType := value.Type()
-			if valueType.Kind() == reflect.Interface {
-				value.Set(reflect.ValueOf(map[string]any{}))
-			} else {
-				value.Set(reflect.MakeMap(valueType))
-			}
-			return nil
+	valueNode := fieldByName(keyValue, "value")
+	var hasCollections bool
+	var invalidList bool
+	forEachNodeOf("value", valueNode, func(name string, child Node) {
+		hasCollections = hasCollections || isList(child) || isMap(child)
+		if isList(child) {
+			_, _, ok := listLogicalElement(child, name)
+			invalidList = invalidList || !ok
 		}
+	})
+	if invalidList {
+		return columnIndex + numLeafColumnsOf(node), func(reflect.Value, columnLevels, [][]Value) error {
+			return fmt.Errorf("map value contains a node with logical type LIST that does not match a supported list shape")
+		}
+	}
+	if !hasCollections || EqualNodes(Required(keyValue), keyValueSchema) {
+		nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, keyValueSchema)
+		return nextColumnIndex, mapReconstructor{keyValueElem, reconstruct, keyInteger, keyUnsigned, keyBits}.reconstruct
+	}
 
-		b := acquireValuesSliceBuffer()
-		values := b.reserve(len(columns))
-		column := columns[0]
+	// Keep logical collection types while addressing the temporary entry by
+	// field index, rather than using the file schema's map-field lookup.
+	entrySchema := &structNode{
+		gotype: keyValueElem,
+		fields: []structField{
+			{Node: fieldByName(keyValue, "key"), name: "key", index: []int{0}},
+			{Node: valueNode, name: "value", index: []int{1}},
+		},
+	}
+	nextColumnIndex, reconstruct := reconstructFuncOfGroup(columnIndex, entrySchema)
+	return nextColumnIndex, func(value reflect.Value, levels columnLevels, columns [][]Value) error {
 		t := value.Type()
 		if t.Kind() == reflect.Interface {
 			t = reflect.TypeFor[map[string]any]()
 		}
-		k := t.Key()
-		v := t.Elem()
-		n := 0
+		entryType := makeKeyValueType(keyValueElem, keyValueElem.Field(0).Type, t.Elem())
+		return (mapReconstructor{entryType, reconstruct, keyInteger, keyUnsigned, keyBits}).reconstruct(value, levels, columns)
+	}
+}
 
-		for i, column := range columns {
-			values[i] = column[0:0:len(column)]
+type mapReconstructor struct {
+	entryType        reflect.Type
+	reconstructEntry reconstructFunc
+	keyInteger       bool
+	keyUnsigned      bool
+	keyBits          uint
+}
+
+func (r mapReconstructor) reconstruct(value reflect.Value, levels columnLevels, columns [][]Value) error {
+	levels.repetitionDepth++
+	levels.definitionLevel++
+
+	if columns[0][0].definitionLevel < levels.definitionLevel {
+		valueType := value.Type()
+		if valueType.Kind() == reflect.Interface {
+			value.Set(reflect.ValueOf(map[string]any{}))
+		} else {
+			value.Set(reflect.MakeMap(valueType))
 		}
-
-		for i := 0; i < len(column); {
-			i++
-			n++
-
-			for i < len(column) && column[i].repetitionLevel > levels.repetitionDepth {
-				i++
-			}
-		}
-
-		// Do not modify maps retained from earlier reads.
-		m := reflect.MakeMapWithSize(t, n)
-		value.Set(m)
-		value = m // track map instead of any for read[any]()
-
-		actualVal := v
-		if valueIsList || v.Kind() == reflect.Interface {
-			actualVal = keyValueElem.Field(1).Type
-		}
-		elemType := makeKeyValueType(keyValueElem, k, actualVal)
-		elem := b.mapEntry
-		if !elem.IsValid() || elem.Type() != elemType {
-			elem = reflect.New(elemType).Elem()
-			b.mapEntry = elem
-		}
-		for range n {
-			for j, column := range values {
-				column = column[:cap(column)]
-				k := 1
-
-				for k < len(column) && column[k].repetitionLevel > levels.repetitionDepth {
-					k++
-				}
-
-				values[j] = column[:k]
-			}
-
-			if err := reconstruct(elem, levels, values); err != nil {
-				elem.SetZero()
-				b.release()
-				return err
-			}
-
-			for j, column := range values {
-				values[j] = column[len(column):len(column):cap(column)]
-			}
-
-			mapKey := elem.Field(0)
-			if mapKey.Type() != k {
-				mapKey = convertReconstructedMapKey(mapKey, k, keyInteger, keyUnsigned, keyBits)
-			}
-			mapValue := elem.Field(1)
-
-			// If the value is a LIST type, we need to extract the elements from the
-			// wrapper struct. The wrapper struct has a "List" field containing
-			// []struct { Element T }, and we need to convert it to []T.
-			if valueIsList && v.Kind() == reflect.Slice {
-				mapValue = convertListWrapperToSlice(mapValue, v)
-			} else if mapValue.Type() != v {
-				mapValue = mapValue.Convert(v)
-			}
-
-			value.SetMapIndex(mapKey, mapValue)
-			elem.SetZero()
-			levels.repetitionLevel = levels.repetitionDepth
-		}
-
-		b.release()
 		return nil
 	}
+
+	b := acquireValuesSliceBuffer()
+	values := b.reserve(len(columns))
+	column := columns[0]
+	t := value.Type()
+	if t.Kind() == reflect.Interface {
+		t = reflect.TypeFor[map[string]any]()
+	}
+	k := t.Key()
+	v := t.Elem()
+	n := 0
+
+	for i, column := range columns {
+		values[i] = column[0:0:len(column)]
+	}
+
+	for i := 0; i < len(column); {
+		i++
+		n++
+
+		for i < len(column) && column[i].repetitionLevel > levels.repetitionDepth {
+			i++
+		}
+	}
+
+	// Do not modify maps retained from earlier reads.
+	m := reflect.MakeMapWithSize(t, n)
+	value.Set(m)
+	value = m // track map instead of any for read[any]()
+
+	actualVal := v
+	if v.Kind() == reflect.Interface {
+		actualVal = r.entryType.Field(1).Type
+	}
+	elemType := makeKeyValueType(r.entryType, k, actualVal)
+	elem := b.mapEntry
+	if !elem.IsValid() || elem.Type() != elemType {
+		elem = reflect.New(elemType).Elem()
+		b.mapEntry = elem
+	}
+	for range n {
+		for j, column := range values {
+			column = column[:cap(column)]
+			k := 1
+
+			for k < len(column) && column[k].repetitionLevel > levels.repetitionDepth {
+				k++
+			}
+
+			values[j] = column[:k]
+		}
+
+		if err := r.reconstructEntry(elem, levels, values); err != nil {
+			elem.SetZero()
+			b.release()
+			return err
+		}
+
+		for j, column := range values {
+			values[j] = column[len(column):len(column):cap(column)]
+		}
+
+		mapKey := elem.Field(0)
+		if mapKey.Type() != k {
+			mapKey = convertReconstructedMapKey(mapKey, k, r.keyInteger, r.keyUnsigned, r.keyBits)
+		}
+		mapValue := elem.Field(1)
+
+		if mapValue.Type() != v {
+			mapValue = mapValue.Convert(v)
+		}
+
+		value.SetMapIndex(mapKey, mapValue)
+		elem.SetZero()
+		levels.repetitionLevel = levels.repetitionDepth
+	}
+
+	b.release()
+	return nil
 }
 
 // mapKeyIntegerFormat reports whether key is an integer column. Unsigned
@@ -1139,35 +1173,6 @@ func unsignedLowBits(value int64, bits uint) uint64 {
 		return u
 	}
 	return u & ((uint64(1) << bits) - 1)
-}
-
-// convertListWrapperToSlice converts a LIST wrapper struct to a slice.
-// The wrapper struct has the form: struct { List []struct { Element T } }
-// and this function returns a reflect.Value of type []T containing the elements.
-func convertListWrapperToSlice(wrapper reflect.Value, targetSliceType reflect.Type) reflect.Value {
-	// Get the "List" field from the wrapper struct
-	listField := wrapper.FieldByName("List")
-	if !listField.IsValid() {
-		// If there's no List field, try direct conversion as fallback
-		return wrapper.Convert(targetSliceType)
-	}
-
-	// Create the target slice with the same length
-	n := listField.Len()
-	result := reflect.MakeSlice(targetSliceType, n, n)
-	elemType := targetSliceType.Elem()
-
-	// Copy elements from the wrapper to the result slice
-	for i := range n {
-		listElem := listField.Index(i)
-		// Get the "Element" field from each list element struct
-		elementField := listElem.FieldByName("Element")
-		if elementField.IsValid() {
-			result.Index(i).Set(elementField.Convert(elemType))
-		}
-	}
-
-	return result
 }
 
 //go:noinline
