@@ -571,6 +571,37 @@ func TestRowBufferReadValuesUnordered(t *testing.T) {
 	}
 }
 
+func TestRowBufferReadValuesUnorderedRun(t *testing.T) {
+	buffer := parquet.NewRowBuffer[any](parquet.NewSchema("row", parquet.Group{
+		"head": parquet.Repeated(parquet.Int(32)),
+		"tail": parquet.Repeated(parquet.Int(32)),
+	}))
+	row := parquet.Row{
+		parquet.Int32Value(10).Level(0, 1, 0),
+		parquet.Int32Value(20).Level(0, 1, 1),
+		parquet.Int32Value(21).Level(1, 1, 1),
+		parquet.Int32Value(11).Level(1, 1, 0),
+		parquet.Int32Value(22).Level(1, 1, 1),
+		parquet.Int32Value(23).Level(1, 1, 1),
+	}
+	if _, err := buffer.WriteRows([]parquet.Row{row}); err != nil {
+		t.Fatal(err)
+	}
+	reader := parquet.NewColumnChunkValueReader(buffer.ColumnChunks()[0])
+	defer reader.Close()
+	var values [1]parquet.Value
+	for _, want := range []parquet.Value{row[0], row[3]} {
+		n, err := reader.ReadValues(values[:])
+		if n != 1 || (err != nil && err != io.EOF) {
+			t.Fatalf("ReadValues: got %d, %v", n, err)
+		}
+		assertEqualValues(t, 0, []parquet.Value{want}, values[:n])
+	}
+	if n, err := reader.ReadValues(values[:]); n != 0 || err != io.EOF {
+		t.Fatalf("ReadValues: got %d, %v; want EOF", n, err)
+	}
+}
+
 func BenchmarkSortRowBuffer(b *testing.B) {
 	type Row struct {
 		I0 int64
