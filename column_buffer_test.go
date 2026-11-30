@@ -3,7 +3,11 @@ package parquet
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"io"
+	"math"
 	"reflect"
+	"strconv"
 	"testing"
 
 	"github.com/parquet-go/parquet-go/format"
@@ -1959,4 +1963,114 @@ func TestMapWithListValue(t *testing.T) {
 			t.Errorf("map mismatch\nexpected: %v\ngot: %v", record.Map, result[0].Map)
 		}
 	})
+}
+
+func TestColumnBufferNumericStringConversion(t *testing.T) {
+	for _, typ := range []struct {
+		name    string
+		node    Node
+		values  []any
+		invalid []string
+	}{
+		{
+			name: "uint64",
+			node: Uint(64),
+			values: []any{
+				uint64(0), uint64(1), uint64(math.MaxUint32 - 1), uint64(math.MaxUint32),
+				uint64(math.MaxUint32 + 1), uint64(math.MaxInt64), uint64(math.MaxInt64 + 1),
+				uint64(math.MaxUint64 - 1), uint64(math.MaxUint64),
+			},
+			invalid: []string{"not a number", "-1", "18446744073709551616"},
+		},
+		{
+			name: "float",
+			node: Leaf(FloatType),
+			values: []any{
+				float32(0), float32(1.5), float32(-2), float32(-2.5), float32(4294967296),
+				float32(math.SmallestNonzeroFloat32), float32(math.MaxFloat32), float32(-math.MaxFloat32),
+			},
+			invalid: []string{"not a number", "1.5x", "3.5e38", "-3.5e38"},
+		},
+		{
+			name: "double",
+			node: Leaf(DoubleType),
+			values: []any{
+				float64(0), float64(1.5), float64(-2), float64(-2.5), float64(4294967296),
+				float64(math.SmallestNonzeroFloat64), float64(math.MaxFloat64), float64(-math.MaxFloat64),
+			},
+			invalid: []string{"not a number", "1.5x", "1.8e308", "-1.8e308"},
+		},
+	} {
+		t.Run(typ.name, func(t *testing.T) {
+			for _, encoding := range []struct {
+				name string
+				node Node
+			}{
+				{"plain", Encoded(typ.node, &Plain)},
+				{"dictionary", Encoded(typ.node, &RLEDictionary)},
+			} {
+				t.Run(encoding.name, func(t *testing.T) {
+					schema := NewSchema("test", Group{"value": encoding.node})
+					for _, input := range []struct {
+						name  string
+						value func(string) any
+					}{
+						{"string", func(s string) any { return s }},
+						{"bytes", func(s string) any { return []byte(s) }},
+						{"json", func(s string) any { return json.RawMessage(strconv.Quote(s)) }},
+					} {
+						t.Run(input.name, func(t *testing.T) {
+							for _, value := range typ.values {
+								text := fmt.Sprint(value)
+								t.Run(text, func(t *testing.T) {
+									testNumericStringRoundTrip(t, schema, text, input.value(text), ValueOf(value))
+								})
+							}
+							for _, text := range typ.invalid {
+								t.Run(text, func(t *testing.T) {
+									writer := NewGenericWriter[any](io.Discard, schema)
+									defer func() {
+										if recover() == nil {
+											t.Errorf("expected panic for invalid input %q", text)
+										}
+									}()
+									writer.Write([]any{map[string]any{"value": input.value(text)}})
+								})
+							}
+						})
+					}
+				})
+			}
+		})
+	}
+}
+
+func testNumericStringRoundTrip(t *testing.T, schema *Schema, text string, input any, want Value) {
+	t.Helper()
+	var buf bytes.Buffer
+	writer := NewGenericWriter[any](&buf, schema)
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("writing %q panicked: %v", text, r)
+		}
+	}()
+	row := map[string]any{"value": input}
+	// Repeat the value to cover dictionary insertion and lookup.
+	if n, err := writer.Write([]any{row, row}); err != nil || n != 2 {
+		t.Fatalf("writing %q: got (%d, %v), want (2, nil)", text, n, err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reader := NewReader(bytes.NewReader(buf.Bytes()))
+	defer reader.Close()
+	rows := make([]Row, 2)
+	if n, err := reader.ReadRows(rows); n != len(rows) || (err != nil && err != io.EOF) {
+		t.Fatalf("reading rows: got (%d, %v)", n, err)
+	}
+	for _, row := range rows {
+		if len(row) != 1 || row[0].Kind() != want.Kind() || !bytes.Equal(row[0].Bytes(), want.Bytes()) {
+			t.Fatalf("round trip: got %v, want %v (bytes %x)", row, want, want.Bytes())
+		}
+	}
 }
