@@ -3,6 +3,7 @@ package parquet
 import (
 	"bytes"
 	"io"
+	"os"
 	"reflect"
 	"slices"
 	"testing"
@@ -586,4 +587,135 @@ func fileBytes(t *testing.T, f *File) []byte {
 		t.Fatalf("read %d of %d", n, f.Size())
 	}
 	return buf
+}
+
+func TestReadNestedMapValues(t *testing.T) {
+	// Written by PyArrow 26.0.1 with use_compliant_nested_type=False: lists
+	// uses "item", while structs.values uses "element".
+	data, err := os.ReadFile("testdata/nested_map_values.parquet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := openTestFile(t, data)
+	type listStruct struct {
+		Values []*int32 `parquet:"values,list,optional"`
+	}
+	type row struct {
+		Lists   map[string][]*int32          `parquet:"lists,optional" parquet-value:",list,optional"`
+		Maps    map[string]map[string]*int32 `parquet:"maps,optional" parquet-value:",optional"`
+		Structs map[string]*listStruct       `parquet:"structs,optional"`
+	}
+	p := func(n int32) *int32 { return &n }
+	want := []row{
+		{
+			Lists:   map[string][]*int32{"a": {p(1), nil, p(2)}, "b": {}},
+			Maps:    map[string]map[string]*int32{"a": {"x": p(1), "y": p(2)}, "b": {}},
+			Structs: map[string]*listStruct{"a": {Values: []*int32{p(3), nil, p(4)}}, "b": {Values: []*int32{}}},
+		},
+		{
+			Lists:   map[string][]*int32{"c": nil},
+			Maps:    map[string]map[string]*int32{"c": nil},
+			Structs: map[string]*listStruct{"c": nil, "d": {}},
+		},
+		{Lists: map[string][]*int32{}, Maps: map[string]map[string]*int32{}, Structs: map[string]*listStruct{}},
+		{},
+	}
+	type obj = map[string]any
+	wantAny := []any{
+		obj{
+			"lists":   obj{"a": []any{int32(1), nil, int32(2)}, "b": []any{}},
+			"maps":    obj{"a": obj{"x": p(1), "y": p(2)}, "b": obj{}},
+			"structs": obj{"a": obj{"values": []any{int32(3), nil, int32(4)}}, "b": obj{"values": []any{}}},
+		},
+		obj{"lists": obj{"c": nil}, "maps": obj{"c": nil}, "structs": obj{"c": nil, "d": obj{"values": nil}}},
+		obj{"lists": obj{}, "maps": obj{}, "structs": obj{}},
+		obj{"lists": nil, "maps": nil, "structs": nil},
+	}
+	if got := readGeneric[any](t, f); !reflect.DeepEqual(got, wantAny) {
+		t.Errorf("got %#v, want %#v", got, wantAny)
+	}
+	if got := readClassic[any](t, f); !reflect.DeepEqual(got, wantAny) {
+		t.Errorf("got %#v, want %#v", got, wantAny)
+	}
+	t.Run("repeated values", func(t *testing.T) {
+		type repeatedRow struct {
+			Lists map[string][]int32 `parquet:"lists,optional"`
+		}
+		want := []repeatedRow{
+			{Lists: map[string][]int32{"a": {1, 0, 2}, "b": {}}},
+			{Lists: map[string][]int32{"c": {}}},
+			{Lists: map[string][]int32{}},
+			{},
+		}
+		if got := readGeneric[repeatedRow](t, f); !reflect.DeepEqual(got, want) {
+			t.Errorf("got %#v, want %#v", got, want)
+		}
+	})
+	t.Run("legacy map entries", func(t *testing.T) {
+		root := Group{"lists": Optional(mapNode{Group{"map": Repeated(Group{
+			"key":   String(),
+			"value": Optional(listNode{Group{"array": Repeated(Group{"x": Int(32)})}}),
+		})}})}
+		schema := NewSchema("schema", root)
+		key := mustLeaf(t, schema, "lists", "map", "key")
+		value := mustLeaf(t, schema, "lists", "map", "value", "array", "x")
+		f := writeTestFile(t, root, []Row{{
+			ByteArrayValue([]byte("a")).Level(0, key.MaxDefinitionLevel, key.ColumnIndex),
+			Int32Value(1).Level(0, value.MaxDefinitionLevel, value.ColumnIndex),
+			Int32Value(2).Level(value.MaxRepetitionLevel, value.MaxDefinitionLevel, value.ColumnIndex),
+		}})
+		type element struct {
+			X int32  `parquet:"x"`
+			Y int32  `parquet:"y"`
+			Z *int32 `parquet:"z,optional"`
+		}
+		type legacyRow struct {
+			Lists map[string][]element `parquet:"lists,optional"`
+		}
+		want := []legacyRow{{Lists: map[string][]element{"a": {{X: 1}, {X: 2}}}}}
+		if got := readGeneric[legacyRow](t, f); !reflect.DeepEqual(got, want) {
+			t.Errorf("got %#v, want %#v", got, want)
+		}
+	})
+	for _, test := range []struct {
+		name string
+		read func(*testing.T) []row
+	}{
+		{"generic", func(t *testing.T) []row {
+			r := NewGenericReader[row](bytes.NewReader(data))
+			defer r.Close()
+			batch := make([]row, 1)
+			var got []row
+			for range want {
+				n, err := r.Read(batch)
+				if n != 1 || (err != nil && err != io.EOF) {
+					t.Fatalf("read nested map values: n=%d err=%v", n, err)
+				}
+				got = append(got, batch[0])
+			}
+			return got
+		}},
+		{"file schema", func(t *testing.T) []row {
+			r := NewGenericReader[row](bytes.NewReader(data), f.Schema())
+			defer r.Close()
+			got := make([]row, len(want)+1)
+			n, err := r.Read(got)
+			if err != nil && err != io.EOF {
+				t.Fatal(err)
+			}
+			return got[:n]
+		}},
+		{"classic", func(t *testing.T) []row { return readClassic[row](t, f) }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			defer func() {
+				if err := recover(); err != nil {
+					t.Errorf("reading nested map values panicked: %v", err)
+				}
+			}()
+			if got := test.read(t); !reflect.DeepEqual(got, want) {
+				t.Errorf("got %#v, want %#v", got, want)
+			}
+		})
+	}
 }
