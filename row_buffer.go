@@ -470,17 +470,23 @@ func (r *repeatedRowBufferPageValueReader) ReadValues(values []Value) (n int, er
 	for n < len(values) && r.rowIndex < len(r.page.rows) {
 		row := r.page.rows[r.rowIndex]
 		for r.valueIndex < len(row) {
-			v := row[r.valueIndex]
+			i := r.valueIndex
 			r.valueIndex++
-			if v.columnIndex == r.columnIndex {
-				values[n] = v
+			if row[i].columnIndex == r.columnIndex {
+				values[n] = row[i]
 				n++
 				if n == len(values) {
 					break
 				}
-			} else if ordered && v.columnIndex < r.columnIndex {
+			} else if ordered && row[i].columnIndex < r.columnIndex {
 				r.valueIndex = len(row)
 				break
+			} else if !ordered {
+				i := r.valueIndex
+				for i < len(row) && row[i].columnIndex != r.columnIndex {
+					i++
+				}
+				r.valueIndex = i
 			}
 		}
 		if r.valueIndex >= len(row) {
