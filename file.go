@@ -1783,10 +1783,7 @@ func readLenPrefixed(r io.Reader, minLen, limit int64) ([]byte, error) {
 // Growth follows the bytes r returns, and stops at n.
 func readLenPrefixedGrow(r io.Reader, lenBuf [4]byte, n int) ([]byte, error) {
 	const chunk = 4096
-	capHint := n + 4
-	if capHint > chunk {
-		capHint = chunk
-	}
+	capHint := min(n+4, chunk)
 	envelope := make([]byte, 4, capHint)
 	copy(envelope, lenBuf[:])
 	lr := &io.LimitedReader{R: r, N: int64(n)}
@@ -1871,10 +1868,7 @@ func sectionLimit(r *bufio.Reader, section *io.SectionReader, fileBase, fileSize
 		return -1
 	}
 	buffered := int64(r.Buffered())
-	rem := section.Size() - pos + buffered
-	if rem < 0 {
-		rem = 0
-	}
+	rem := max(section.Size()-pos+buffered, 0)
 	if fileBase < 0 || fileSize < 0 {
 		return rem
 	}
