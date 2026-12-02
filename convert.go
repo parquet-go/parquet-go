@@ -525,7 +525,20 @@ func Convert(to, from Node) (conv Conversion, err error) {
 		if isMissingColumn {
 			missingRoot, missingMapping := from, sourceMapping
 			if normalized.root != nil {
-				missingRoot, missingMapping = normalized.root, normalized.mapping
+				// Use the layout matching the longest parent path. Explicit
+				// legacy targets still need the original repetition boundaries.
+				original, standard := sourceMapping, normalized.mapping
+				for _, name := range path[:len(path)-1] {
+					original, _ = original[name].(columnMappingGroup)
+					standard, _ = standard[name].(columnMappingGroup)
+					if standard == nil {
+						break
+					}
+					if original == nil {
+						missingRoot, missingMapping = normalized.root, normalized.mapping
+						break
+					}
+				}
 			}
 			missing, sourceIndex = missingProjectionOf(targetRoot, missingRoot, path, targetColumn, missingMapping)
 		} else {

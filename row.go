@@ -813,11 +813,14 @@ func reconstructFuncOf(columnIndex uint16, node Node) (uint16, reconstructFunc) 
 
 //go:noinline
 func reconstructFuncOfOptional(columnIndex uint16, node Node) (uint16, reconstructFunc) {
-	// We convert the optional func to required so that we eventually reach the
-	// leaf base-case.  We're still using the heuristics of optional in the
-	// returned closure (see levels.definitionLevel++), but we don't actually do
-	// deserialization here, that happens in the leaf function, hence this line.
-	nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, Required(node))
+	var nextColumnIndex uint16
+	var reconstruct reconstructFunc
+	if isList(node) {
+		// Required would hide the field name needed by the <name>_tuple rule.
+		nextColumnIndex, reconstruct = reconstructFuncOfList(columnIndex, node)
+	} else {
+		nextColumnIndex, reconstruct = reconstructFuncOf(columnIndex, Required(node))
+	}
 
 	return nextColumnIndex, func(value reflect.Value, levels columnLevels, columns [][]Value) error {
 		levels.definitionLevel++

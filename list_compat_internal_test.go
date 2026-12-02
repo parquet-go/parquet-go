@@ -332,6 +332,13 @@ func TestReadLegacyLists(t *testing.T) {
 				if !reflect.DeepEqual(got, want) {
 					t.Fatalf("got %#v", got)
 				}
+				wantAny := []any{
+					map[string]any{"my_list": []any{map[string]any{"str": "one"}}},
+					map[string]any{"my_list": []any{map[string]any{"str": "two"}, map[string]any{"str": "three"}}},
+				}
+				if got := readGeneric[any](t, f); !reflect.DeepEqual(got, wantAny) {
+					t.Fatalf("got %#v, want %#v", got, wantAny)
+				}
 			})
 		}
 	})
@@ -826,5 +833,124 @@ func TestReadMapWithMalformedListValue(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestReadLegacyListProjection(t *testing.T) {
+	for _, middle := range []string{"list", "bag"} {
+		for _, element := range []string{"element", "item"} {
+			for _, target := range [][2]string{{middle, element}, {"list", "element"}} {
+				t.Run(middle+"/"+element+"/"+target[0]+"/"+target[1], func(t *testing.T) {
+					from := Group{"l": Optional(listNode{Group{middle: Repeated(Group{element: Optional(Group{"x": Int(32)})})}})}
+					to := NewSchema("schema", Group{"l": Optional(listNode{Group{target[0]: Repeated(Group{target[1]: Optional(Group{
+						"x": Int(32), "y": Int(32), "z": Optional(Int(32)),
+					})})}})})
+					schema := NewSchema("schema", from)
+					x := mustLeaf(t, schema, "l", middle, element, "x")
+					input := []Row{
+						{Int32Value(11).Level(0, 3, 0), Int32Value(22).Level(1, 3, 0)},
+						{NullValue().Level(0, 1, 0)},
+						{NullValue().Level(0, 0, 0)},
+						{NullValue().Level(0, 2, 0), Int32Value(33).Level(1, 3, 0)},
+					}
+					if x.MaxDefinitionLevel != 3 || x.MaxRepetitionLevel != 1 || x.ColumnIndex != 0 {
+						t.Fatalf("unexpected input levels: %+v", x)
+					}
+					conv, err := Convert(to, schema)
+					if err != nil {
+						t.Fatal(err)
+					}
+					rows := make([]Row, len(input))
+					for i := range input {
+						rows[i] = input[i].Clone()
+					}
+					if n, err := conv.Convert(rows); n != len(rows) || err != nil {
+						t.Fatalf("converted %d rows: %v", n, err)
+					}
+					for i, row := range rows {
+						want := input[i].Clone()
+						for column := 1; column <= 2; column++ {
+							for _, parent := range input[i] {
+								value := NullValue()
+								if column == 1 && parent.DefinitionLevel() == 3 {
+									value = Int32Value(0)
+								}
+								want = append(want, value.Level(parent.RepetitionLevel(), parent.DefinitionLevel(), column))
+							}
+						}
+						if !row.Equal(want) {
+							t.Errorf("converted row %d: got %+v, want %+v", i, row, want)
+						}
+					}
+					f := writeTestFile(t, from, input)
+					r := NewGenericReader[any](f, to)
+					defer r.Close()
+					got := make([]any, len(input))
+					n, err := r.Read(got)
+					point := func(x int32) any { return map[string]any{"x": x, "y": int32(0), "z": nil} }
+					want := []any{
+						map[string]any{"l": []any{point(11), point(22)}},
+						map[string]any{"l": []any{}},
+						map[string]any{"l": nil},
+						map[string]any{"l": []any{nil, point(33)}},
+					}
+					if n != len(want) || (err != nil && err != io.EOF) || !reflect.DeepEqual(got, want) {
+						t.Errorf("reading projected list: n=%d err=%v got %#v, want %#v", n, err, got, want)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestReadNestedMapTupleValues(t *testing.T) {
+	for _, placement := range []string{"map value", "struct in map", "nested map", "list of maps"} {
+		for _, optional := range []bool{false, true} {
+			name := "required"
+			if optional {
+				name = "optional"
+			}
+			t.Run(placement+"/"+name, func(t *testing.T) {
+				listName := "value"
+				if placement == "struct in map" {
+					listName = "xs"
+				}
+				list := Node(listNode{Group{listName + "_tuple": Repeated(Group{"x": Int(32)})}})
+				if optional {
+					list = Optional(list)
+				}
+				var root Node
+				item := []any{map[string]any{"x": int32(42)}}
+				var want any
+				switch placement {
+				case "map value":
+					root = Group{"m": Map(String(), list)}
+					want = map[string]any{"m": map[string]any{"k": item}}
+				case "struct in map":
+					root = Group{"m": Map(String(), Group{"xs": list})}
+					want = map[string]any{"m": map[string]any{"k": map[string]any{"xs": item}}}
+				case "nested map":
+					root = Group{"m": Map(String(), Map(String(), list))}
+					want = map[string]any{"m": map[string]any{"k": map[string]any{"k": item}}}
+				case "list of maps":
+					root = Group{"m": List(Map(String(), list))}
+					want = map[string]any{"m": []any{map[string]any{"k": item}}}
+				}
+				schema := NewSchema("schema", root)
+				var row Row
+				for _, path := range schema.Columns() {
+					leaf := mustLeaf(t, schema, path...)
+					value := ByteArrayValue([]byte("k"))
+					if leaf.Node.Type().Kind() == Int32 {
+						value = Int32Value(42)
+					}
+					row = append(row, value.Level(0, leaf.MaxDefinitionLevel, leaf.ColumnIndex))
+				}
+				f := writeTestFile(t, root, []Row{row})
+				if got := readGeneric[any](t, f); !reflect.DeepEqual(got, []any{want}) {
+					t.Errorf("got %#v, want %#v", got, []any{want})
+				}
+			})
+		}
 	}
 }
