@@ -1966,11 +1966,38 @@ func TestMapWithListValue(t *testing.T) {
 }
 
 func TestColumnBufferNumericStringConversion(t *testing.T) {
+	// These strings are accepted by strconv.ParseFloat. FLOAT and DOUBLE must
+	// store the bits of ParseFloat at the column precision, in plain and
+	// dictionary encodings. 0x1.000001p0 and 0x1p-1074 are the cases where
+	// that precision changes the result: float32 rounds the first to 1 and
+	// underflows the second to +0, while float64 keeps both.
+	special := []string{
+		"NaN", "nan",
+		"+Inf", "-Inf", "Inf", "+Infinity", "-Infinity",
+		"-0", "-0.0",
+		"0x1p0", "0x1.8p1", "-0x1.0p-1", "-0x0p0", "0X1.8P+1",
+		"0x1p-149", "0x1.fffffep127", "0x1.000001p0", "0x1p-1074",
+	}
+	floatTexts := append([]string{}, special...)
+	doubleTexts := append([]string{}, special...)
+	doubleTexts = append(doubleTexts, "0x1p128", "0x1.fffffffffffffp1023")
+	floatInvalid := []string{
+		"not a number", "1.5x", "3.5e38", "-3.5e38",
+		"0x1.0", "0x", "0x1p", "+-Inf",
+		"0x1p128", "0x1.fffffffffffffp1023",
+	}
+	doubleInvalid := []string{
+		"not a number", "1.5x", "1.8e308", "-1.8e308",
+		"0x1.0", "0x", "0x1p", "+-Inf",
+		"0x1p1024",
+	}
 	for _, typ := range []struct {
-		name    string
-		node    Node
-		values  []any
-		invalid []string
+		name      string
+		node      Node
+		values    []any
+		texts     []string
+		precision int
+		invalid   []string
 	}{
 		{
 			name: "uint64",
@@ -1983,22 +2010,26 @@ func TestColumnBufferNumericStringConversion(t *testing.T) {
 			invalid: []string{"not a number", "-1", "18446744073709551616"},
 		},
 		{
-			name: "float",
-			node: Leaf(FloatType),
+			name:      "float",
+			node:      Leaf(FloatType),
+			precision: 32,
 			values: []any{
 				float32(0), float32(1.5), float32(-2), float32(-2.5), float32(4294967296),
 				float32(math.SmallestNonzeroFloat32), float32(math.MaxFloat32), float32(-math.MaxFloat32),
 			},
-			invalid: []string{"not a number", "1.5x", "3.5e38", "-3.5e38"},
+			texts:   floatTexts,
+			invalid: floatInvalid,
 		},
 		{
-			name: "double",
-			node: Leaf(DoubleType),
+			name:      "double",
+			node:      Leaf(DoubleType),
+			precision: 64,
 			values: []any{
 				float64(0), float64(1.5), float64(-2), float64(-2.5), float64(4294967296),
 				float64(math.SmallestNonzeroFloat64), float64(math.MaxFloat64), float64(-math.MaxFloat64),
 			},
-			invalid: []string{"not a number", "1.5x", "1.8e308", "-1.8e308"},
+			texts:   doubleTexts,
+			invalid: doubleInvalid,
 		},
 	} {
 		t.Run(typ.name, func(t *testing.T) {
@@ -2026,6 +2057,11 @@ func TestColumnBufferNumericStringConversion(t *testing.T) {
 									testNumericStringRoundTrip(t, schema, text, input.value(text), ValueOf(value))
 								})
 							}
+							for _, text := range typ.texts {
+								t.Run(text, func(t *testing.T) {
+									testNumericStringRoundTrip(t, schema, text, input.value(text), parsedNumericStringValue(t, text, typ.precision))
+								})
+							}
 							for _, text := range typ.invalid {
 								t.Run(text, func(t *testing.T) {
 									writer := NewGenericWriter[any](io.Discard, schema)
@@ -2042,6 +2078,25 @@ func TestColumnBufferNumericStringConversion(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+// parsedNumericStringValue is the value strconv.ParseFloat produces at the
+// column precision. FLOAT stores the float32 conversion of that result.
+func parsedNumericStringValue(t *testing.T, text string, precision int) Value {
+	t.Helper()
+	parsed, err := strconv.ParseFloat(text, precision)
+	if err != nil {
+		t.Fatalf("strconv.ParseFloat(%q, %d): %v", text, precision, err)
+	}
+	switch precision {
+	case 32:
+		return ValueOf(float32(parsed))
+	case 64:
+		return ValueOf(parsed)
+	default:
+		t.Fatalf("precision %d", precision)
+		return Value{}
 	}
 }
 
