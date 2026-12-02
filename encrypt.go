@@ -231,13 +231,19 @@ func decryptModule(key, aad, envelope []byte) ([]byte, error) {
 	if len(envelope) < 4 {
 		return nil, fmt.Errorf("parquet decryption: module envelope too short (%d bytes)", len(envelope))
 	}
-	moduleLen := int(binary.LittleEndian.Uint32(envelope[:4]))
-	if len(envelope) < 4+moduleLen {
-		return nil, fmt.Errorf("parquet decryption: envelope truncated: need %d bytes, have %d", 4+moduleLen, len(envelope))
+	// Compare in int64. On 32-bit, converting the length to int before the
+	// bounds check can wrap and the subsequent slice panics.
+	moduleLen64 := int64(binary.LittleEndian.Uint32(envelope[:4]))
+	if moduleLen64 < encNonceSize+encTagSize {
+		return nil, fmt.Errorf("parquet decryption: module too short to contain nonce+tag (%d bytes)", moduleLen64)
 	}
-	if moduleLen < encNonceSize+encTagSize {
-		return nil, fmt.Errorf("parquet decryption: module too short to contain nonce+tag (%d bytes)", moduleLen)
+	need := 4 + moduleLen64
+	if int64(len(envelope)) < need {
+		return nil, fmt.Errorf("parquet decryption: envelope truncated: need %d bytes, have %d", need, len(envelope))
 	}
+	// need is at most len(envelope), which fits in int, so the conversion
+	// cannot wrap.
+	moduleLen := int(moduleLen64)
 
 	block, err := aes.NewCipher(key)
 	if err != nil {

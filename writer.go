@@ -2396,12 +2396,21 @@ func (c *ColumnWriter) flushFilterPages() (err error) {
 		return fmt.Errorf("resetting parquet page buffer to the start expected offset zero but got %d", offset)
 	}
 
-	if _, ok := pageReader.(*os.File); ok {
-		rbuf, pool := getBufioReader(pageReader, 1024)
+	if f, ok := pageReader.(*os.File); ok {
+		end, err := f.Seek(0, io.SeekEnd)
+		if err != nil {
+			return err
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		rbuf, pool := getBufioReader(f, 1024)
 		defer func() {
 			putBufioReader(rbuf, pool)
 		}()
-		pageReader = rbuf
+		// end is every byte still in the buffer. The encrypted reader uses
+		// it to reject a module length that cannot fit.
+		pageReader = &io.LimitedReader{R: rbuf, N: end}
 	}
 
 	pbuf := (*buffer[byte])(nil)
@@ -2961,7 +2970,7 @@ func (c *ColumnWriter) writeDictionaryPage(output io.Writer, dict Dictionary) (e
 // AES_GCM_CTR_V1 page bodies are CTR and have no AAD.
 func (c *ColumnWriter) openPageBody(r io.Reader, module byte, ordinals ...int16) ([]byte, error) {
 	if c.ctrPages {
-		envelope, err := readEnvelope(r)
+		envelope, err := readCTREnvelope(r)
 		if err != nil {
 			return nil, err
 		}
