@@ -2,6 +2,7 @@ package parquet
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"reflect"
@@ -9,6 +10,7 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/parquet-go/parquet-go/encoding/thrift"
 	"github.com/parquet-go/parquet-go/format"
 
 	geom "github.com/twpayne/go-geom"
@@ -163,6 +165,175 @@ func TestWriteNullColumnPhysicalType(t *testing.T) {
 				t.Errorf("rows = %#v, want %#v", got, rows)
 			}
 		})
+	}
+}
+
+// legacyNullPhysicalType is the column chunk physical type older parquet-go
+// wrote for NULL columns. nullType.Kind is -1. The schema element stayed INT32.
+const legacyNullPhysicalType format.Type = -1
+
+// TestCopyLegacyNullColumnPhysicalType reads a file whose NULL column chunk
+// still has that legacy type. Merging or copying it into a new file must not
+// take the verbatim path, and the new footer must say INT32. Rows round-trip.
+//
+// The verbatim path copies a row group only when every column matches, so a
+// mismatch on the NULL column keeps the whole row group off that path. The
+// remarshaled INT32 case is the control: rewriting the footer without changing
+// the type still copies.
+func TestCopyLegacyNullColumnPhysicalType(t *testing.T) {
+	schema := NewSchema("record", Group{
+		"id":      Int(64),
+		"missing": Optional(Leaf(NullType)),
+		"name":    String(),
+	})
+	first := []map[string]any{
+		{"id": int64(1), "missing": nil, "name": "one"},
+		{"id": int64(2), "missing": nil, "name": "two"},
+	}
+	second := []map[string]any{
+		{"id": int64(3), "missing": nil, "name": "three"},
+	}
+	written := writeNullColumnRows(t, schema, first)
+	remarshaled := rewriteColumnChunkType(t, written, "missing", format.Int32)
+	legacyBytes := rewriteColumnChunkType(t, written, "missing", legacyNullPhysicalType)
+
+	legacy := openTestFile(t, legacyBytes)
+	assertNullChunkType(t, legacy, "missing", legacyNullPhysicalType, format.Int32)
+	if got, err := Read[any](bytes.NewReader(legacyBytes), int64(len(legacyBytes))); err != nil || !reflect.DeepEqual(got, []any{first[0], first[1]}) {
+		t.Fatalf("legacy file rows = %#v, %v", got, err)
+	}
+
+	t.Run("remarshaled INT32", func(t *testing.T) {
+		src := openTestFile(t, remarshaled)
+		out := writeRowGroupCopy(t, schema, src.RowGroups()[0], int64(len(schema.Columns())))
+		assertRewrittenNullColumn(t, out, []any{first[0], first[1]})
+	})
+
+	t.Run("WriteRowGroup", func(t *testing.T) {
+		out := writeRowGroupCopy(t, schema, legacy.RowGroups()[0], 0)
+		assertRewrittenNullColumn(t, out, []any{first[0], first[1]})
+	})
+
+	t.Run("MergeRowGroups", func(t *testing.T) {
+		other := openTestFile(t, rewriteColumnChunkType(t, writeNullColumnRows(t, schema, second), "missing", legacyNullPhysicalType))
+		merged, err := MergeRowGroups([]RowGroup{legacy.RowGroups()[0], other.RowGroups()[0]})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := writeRowGroupCopy(t, schema, merged, 0)
+		assertRewrittenNullColumn(t, out, []any{first[0], first[1], second[0]})
+	})
+}
+
+func writeNullColumnRows(t *testing.T, schema *Schema, rows []map[string]any) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := NewWriter(&buf, schema)
+	for _, row := range rows {
+		if err := w.Write(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// rewriteColumnChunkType returns a copy of a parquet file whose named column
+// chunk has physical type typ. The schema element is left as the writer
+// emitted it.
+func rewriteColumnChunkType(t *testing.T, data []byte, column string, typ format.Type) []byte {
+	t.Helper()
+	footerSize := int(binary.LittleEndian.Uint32(data[len(data)-8:]))
+	footerStart := len(data) - 8 - footerSize
+	var proto thrift.CompactProtocol
+	var meta format.FileMetaData
+	if err := thrift.Unmarshal(&proto, data[footerStart:footerStart+footerSize], &meta); err != nil {
+		t.Fatalf("unmarshal footer: %v", err)
+	}
+	found := false
+	for i := range meta.RowGroups {
+		for j := range meta.RowGroups[i].Columns {
+			col := &meta.RowGroups[i].Columns[j].MetaData
+			if len(col.PathInSchema) == 1 && col.PathInSchema[0] == column {
+				col.Type = typ
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("column %q not found in footer", column)
+	}
+	footer, err := thrift.Marshal(&proto, &meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := slices.Clone(data[:footerStart])
+	out = append(out, footer...)
+	out = binary.LittleEndian.AppendUint32(out, uint32(len(footer)))
+	out = append(out, "PAR1"...)
+	return out
+}
+
+func writeRowGroupCopy(t *testing.T, schema *Schema, rowGroup RowGroup, wantCopied int64) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := NewWriter(&buf, schema)
+	before := copyPathCounter.Load()
+	if _, err := w.WriteRowGroup(rowGroup); err != nil {
+		t.Fatal(err)
+	}
+	if got := copyPathCounter.Load() - before; got != wantCopied {
+		t.Errorf("copied %d columns, want %d", got, wantCopied)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func assertNullChunkType(t *testing.T, file *File, column string, chunkType, schemaType format.Type) {
+	t.Helper()
+	var saw bool
+	for i, col := range file.Metadata().RowGroups[0].Columns {
+		if len(col.MetaData.PathInSchema) != 1 || col.MetaData.PathInSchema[0] != column {
+			continue
+		}
+		saw = true
+		if got := col.MetaData.Type; got != chunkType {
+			t.Errorf("column chunk %s physical type = %v, want %v", column, got, chunkType)
+		}
+		if got := file.Metadata().Schema[i+1].Type.V; got != schemaType {
+			t.Errorf("schema %s physical type = %v, want %v", column, got, schemaType)
+		}
+	}
+	if !saw {
+		t.Fatalf("column %q not found", column)
+	}
+}
+
+func assertRewrittenNullColumn(t *testing.T, data []byte, rows []any) {
+	t.Helper()
+	file := openTestFile(t, data)
+	for _, group := range file.Metadata().RowGroups {
+		for i, column := range group.Columns {
+			want := file.Metadata().Schema[i+1].Type.V
+			got := column.MetaData.Type
+			if got != want {
+				t.Errorf("column %v physical type = %v, schema type = %v", column.MetaData.PathInSchema, got, want)
+			}
+			if len(column.MetaData.PathInSchema) == 1 && column.MetaData.PathInSchema[0] == "missing" && got != format.Int32 {
+				t.Errorf("NULL column physical type = %v, want INT32", got)
+			}
+		}
+	}
+	got, err := Read[any](bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, rows) {
+		t.Errorf("rows = %#v, want %#v", got, rows)
 	}
 }
 
