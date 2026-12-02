@@ -48,8 +48,8 @@ type File struct {
 	// legacyModules is set when a module authenticates with the AAD parquet-go
 	// wrote before the spec module-type fix. Later modules then skip the spec attempt.
 	legacyModules atomic.Bool
-	// ctrPages is set for AES_GCM_CTR_V1. Modules other than column pages stay
-	// AES-GCM; the page bodies use CTR, which this package does not decrypt.
+	// ctrPages is set for AES_GCM_CTR_V1. Modules other than column page bodies
+	// stay AES-GCM. Data and dictionary page bodies are decrypted with AES-CTR.
 	ctrPages bool
 }
 
@@ -1218,7 +1218,7 @@ func (c *FileColumnChunk) readBloomFilter(reader io.ReaderAt) (*FileBloomFilter,
 	var filter *FileBloomFilter
 
 	if c.decryptionKey != nil {
-		hdrPlain, err := decryptModuleReader(rbuf, c.decryptionKey, c.file.aadPrefix, c.file.fileUnique, bloomFilterHdrModule, &c.file.legacyModules, false, c.rowGroupOrdinal, c.columnOrdinal)
+		hdrPlain, err := decryptModuleReader(rbuf, c.decryptionKey, c.file.aadPrefix, c.file.fileUnique, bloomFilterHdrModule, &c.file.legacyModules, c.rowGroupOrdinal, c.columnOrdinal)
 		if err != nil {
 			return nil, fmt.Errorf("decrypting bloom filter header: %w", err)
 		}
@@ -1226,7 +1226,7 @@ func (c *FileColumnChunk) readBloomFilter(reader io.ReaderAt) (*FileBloomFilter,
 		if err := thrift.NewDecoder(compact.NewReaderFromBytes(hdrPlain)).Decode(&header); err != nil {
 			return nil, fmt.Errorf("decoding encrypted bloom filter header: %w", err)
 		}
-		bitsPlain, err := decryptModuleReader(rbuf, c.decryptionKey, c.file.aadPrefix, c.file.fileUnique, bloomFilterBitsModule, &c.file.legacyModules, false, c.rowGroupOrdinal, c.columnOrdinal)
+		bitsPlain, err := decryptModuleReader(rbuf, c.decryptionKey, c.file.aadPrefix, c.file.fileUnique, bloomFilterBitsModule, &c.file.legacyModules, c.rowGroupOrdinal, c.columnOrdinal)
 		if err != nil {
 			return nil, fmt.Errorf("decrypting bloom filter bitset: %w", err)
 		}
@@ -1568,7 +1568,7 @@ func (f *FilePages) readDictionary() error {
 		if err := validatePageHeader(header); err != nil {
 			return err
 		}
-		bodyPlain, err := d.readModule(rbuf, dictPageBodyModule, d.rowGroupOrdinal, d.columnOrdinal)
+		bodyPlain, err := d.readPageBody(rbuf, dictPageBodyModule, header.CompressedPageSize, header.CRC, d.rowGroupOrdinal, d.columnOrdinal)
 		if err != nil {
 			return err
 		}
@@ -1726,13 +1726,10 @@ func readDecryptedEnvelopeFrom(r io.Reader, key, aad []byte) ([]byte, error) {
 	return decryptModule(key, aad, envelope)
 }
 
-// decryptModuleReader reads one module and decrypts it, retrying with the
-// legacy AAD when spec authentication fails. ctrPages rejects column page
-// bodies, which AES_GCM_CTR_V1 encrypts with CTR rather than GCM.
-func decryptModuleReader(r io.Reader, key, prefix, fileUnique []byte, module byte, legacy *atomic.Bool, ctrPages bool, ordinals ...int16) ([]byte, error) {
-	if ctrPages && (module == dataPageBodyModule || module == dictPageBodyModule) {
-		return nil, errCTRPage()
-	}
+// decryptModuleReader reads one AES-GCM module and decrypts it, retrying with
+// the legacy AAD when spec authentication fails. Column page bodies of an
+// AES_GCM_CTR_V1 file are not GCM modules; readPageBody decrypts those.
+func decryptModuleReader(r io.Reader, key, prefix, fileUnique []byte, module byte, legacy *atomic.Bool, ordinals ...int16) ([]byte, error) {
 	envelope, err := readEnvelope(r)
 	if err != nil {
 		return nil, err
@@ -1741,7 +1738,42 @@ func decryptModuleReader(r io.Reader, key, prefix, fileUnique []byte, module byt
 }
 
 func (d *filePagesDecryptionState) readModule(r io.Reader, module byte, ordinals ...int16) ([]byte, error) {
-	return decryptModuleReader(r, d.key, d.aadPrefix, d.fileUnique, module, d.legacy, d.ctrPages, ordinals...)
+	return decryptModuleReader(r, d.key, d.aadPrefix, d.fileUnique, module, d.legacy, ordinals...)
+}
+
+// readPageBody reads a column page body. AES_GCM_CTR_V1 bodies are CTR; the
+// compressed size and checksum are taken from the GCM-authenticated page
+// header, because the CTR length prefix itself is not authenticated.
+func (d *filePagesDecryptionState) readPageBody(r io.Reader, module byte, compressedSize, pageCRC int32, ordinals ...int16) ([]byte, error) {
+	if d.ctrPages && ctrPageModule(module) {
+		return readDecryptedCTRPage(r, d.key, compressedSize, pageCRC)
+	}
+	return d.readModule(r, module, ordinals...)
+}
+
+// readDecryptedCTRPage reads one CTR page body of compressedSize bytes.
+// compressedSize is the authenticated page header value, so a tampered
+// length prefix cannot enlarge the read. A non-zero page checksum is the
+// CRC-32 of those bytes (PageHeader: CRC is computed after encryption).
+func readDecryptedCTRPage(r io.Reader, key []byte, compressedSize, pageCRC int32) ([]byte, error) {
+	if compressedSize < 4+encNonceSize {
+		return nil, fmt.Errorf("parquet decryption: CTR page compressed size %d is too small", compressedSize)
+	}
+	envelope := make([]byte, compressedSize)
+	if _, err := io.ReadFull(r, envelope); err != nil {
+		return nil, fmt.Errorf("parquet decryption: reading CTR page: %w", err)
+	}
+	moduleLen := binary.LittleEndian.Uint32(envelope[:4])
+	if moduleLen != uint32(compressedSize-4) {
+		return nil, fmt.Errorf("parquet decryption: CTR page length %d does not match compressed page size %d", moduleLen, compressedSize)
+	}
+	if pageCRC != 0 {
+		sum := crc32.ChecksumIEEE(envelope)
+		if sum != uint32(pageCRC) {
+			return nil, fmt.Errorf("parquet decryption: CTR page checksum mismatch: want=0x%08X got=0x%08X: %w", uint32(pageCRC), sum, ErrCorrupted)
+		}
+	}
+	return decryptCTRPage(key, envelope)
 }
 
 // readEncryptedPage reads one page (header + body) from the encrypted stream.
@@ -1783,7 +1815,7 @@ func (f *FilePages) readEncryptedPage() (*format.PageHeader, *buffer[byte], erro
 		return nil, nil, err
 	}
 
-	bodyPlain, err := d.readModule(f.rbuf, bodyModuleType, ordinals...)
+	bodyPlain, err := d.readPageBody(f.rbuf, bodyModuleType, header.CompressedPageSize, header.CRC, ordinals...)
 	if err != nil {
 		return nil, nil, err
 	}

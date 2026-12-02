@@ -887,6 +887,7 @@ func newConcurrentRowGroupWriter(w *writer, config *WriterConfig) *ConcurrentRow
 
 		if enc := w.encryption; enc != nil {
 			c.encKey = enc.columnKeyFor(columnPathString(c.columnPath))
+			c.ctrPages = enc.ctrPages
 			c.columnOrdinal = int16(columnIndex)
 			c.rowGroupOrdinal = ordinal
 			c.fileUnique = enc.fileUnique
@@ -1420,6 +1421,22 @@ func (w *writer) encryptColumnMetadata(meta *format.ColumnMetaData, key []byte, 
 	return encMeta, nil
 }
 
+// encryptionAlgorithm is the EncryptionAlgorithm union stored in
+// FileCryptoMetaData or FileMetaData. AES_GCM_CTR_V1 carries the same AAD
+// fields as AES_GCM_V1; only page bodies use CTR.
+func encryptionAlgorithm(enc *fileEncryptionState) format.EncryptionAlgorithm {
+	if enc.ctrPages {
+		return format.EncryptionAlgorithm{Value: &format.AesGcmCtrV1{
+			AadFileUnique: enc.fileUnique,
+			AadPrefix:     enc.cfg.AadPrefix,
+		}}
+	}
+	return format.EncryptionAlgorithm{Value: &format.AesGcmV1{
+		AadFileUnique: enc.fileUnique,
+		AadPrefix:     enc.cfg.AadPrefix,
+	}}
+}
+
 // columnMetadataKey returns the key that seals a plaintext-footer column chunk.
 // A column key takes precedence; every other column uses the footer key.
 func columnMetadataKey(enc *fileEncryptionState, chunk *format.ColumnChunk) []byte {
@@ -1561,12 +1578,7 @@ func (w *writer) writeFileFooter() error {
 
 	if w.encryption != nil {
 		enc := w.encryption
-		algo := format.EncryptionAlgorithm{
-			Value: &format.AesGcmV1{
-				AadFileUnique: enc.fileUnique,
-				AadPrefix:     enc.cfg.AadPrefix,
-			},
-		}
+		algo := encryptionAlgorithm(enc)
 
 		if enc.cfg.EncryptedFooter {
 			// Encrypted footer mode: write FileCryptoMetaData + encrypted footer + size + "PARE".
@@ -2197,6 +2209,7 @@ type ColumnWriter struct {
 
 	// Encryption state; nil encKey means column is not encrypted.
 	encKey          []byte
+	ctrPages        bool // page bodies use AES-CTR (AES_GCM_CTR_V1); headers stay GCM
 	rowGroupOrdinal int16
 	columnOrdinal   int16
 	fileUnique      []byte
@@ -2398,8 +2411,9 @@ func (c *ColumnWriter) flushFilterPages() (err error) {
 		}
 	}()
 
-	// For encrypted columns the page buffer contains AES-GCM envelopes, not
-	// plain thrift.  Decrypt each page before decoding it.
+	// For encrypted columns the page buffer contains encrypted envelopes, not
+	// plain thrift. Decrypt each page before decoding it. Page bodies are CTR
+	// when the file uses AES_GCM_CTR_V1; headers stay GCM.
 	if c.encKey != nil {
 		for i := range c.numPages {
 			pageOrd := int16(i)
@@ -2413,8 +2427,7 @@ func (c *ColumnWriter) flushFilterPages() (err error) {
 			if err := thrift.NewDecoder(pr).Decode(header); err != nil {
 				return fmt.Errorf("bloom filter: decoding encrypted page header: %w", err)
 			}
-			bodyAAD := makeAAD(c.aadPrefix, c.fileUnique, dataPageBodyModule, c.rowGroupOrdinal, c.columnOrdinal, pageOrd)
-			bodyPlain, err := readDecryptedEnvelopeFrom(pageReader, c.encKey, bodyAAD)
+			bodyPlain, err := c.openPageBody(pageReader, dataPageBodyModule, c.rowGroupOrdinal, c.columnOrdinal, pageOrd)
 			if err != nil {
 				return err
 			}
@@ -2738,8 +2751,14 @@ func (c *ColumnWriter) writeDataPage(page Page) (int64, error) {
 		body = append(body, buf.repetitions...)
 		body = append(body, buf.definitions...)
 		body = append(body, buf.page...)
-		bodyAAD := makeAAD(c.aadPrefix, c.fileUnique, dataPageBodyModule, c.rowGroupOrdinal, c.columnOrdinal, pageOrd)
-		encBody, err := encryptModule(c.encKey, bodyAAD, body)
+		var encBody []byte
+		var err error
+		if c.ctrPages {
+			encBody, err = encryptCTRPage(c.encKey, body)
+		} else {
+			bodyAAD := makeAAD(c.aadPrefix, c.fileUnique, dataPageBodyModule, c.rowGroupOrdinal, c.columnOrdinal, pageOrd)
+			encBody, err = encryptModule(c.encKey, bodyAAD, body)
+		}
 		if err != nil {
 			return 0, fmt.Errorf("encrypting data page body: %w", err)
 		}
@@ -2816,13 +2835,16 @@ func (c *ColumnWriter) writeEncryptedPages(output io.Writer, bufferedOrdinal int
 		if err := thrift.NewDecoder(c.header.protocol.NewReaderFromBytes(headerBytes)).Decode(&header); err != nil {
 			return err
 		}
-		bodyAAD := makeAAD(c.aadPrefix, c.fileUnique, dataPageBodyModule, bufferedOrdinal, c.columnOrdinal, pageOrdinal)
-		body, err := readDecryptedEnvelopeFrom(c.pageBuffer, c.encKey, bodyAAD)
+		body, err := c.openPageBody(c.pageBuffer, dataPageBodyModule, bufferedOrdinal, c.columnOrdinal, pageOrdinal)
 		if err != nil {
 			return err
 		}
-		bodyAAD = makeAAD(c.aadPrefix, c.fileUnique, dataPageBodyModule, c.rowGroupOrdinal, c.columnOrdinal, pageOrdinal)
-		body, err = encryptModule(c.encKey, bodyAAD, body)
+		if c.ctrPages {
+			body, err = encryptCTRPage(c.encKey, body)
+		} else {
+			bodyAAD := makeAAD(c.aadPrefix, c.fileUnique, dataPageBodyModule, c.rowGroupOrdinal, c.columnOrdinal, pageOrdinal)
+			body, err = encryptModule(c.encKey, bodyAAD, body)
+		}
 		if err != nil {
 			return err
 		}
@@ -2892,8 +2914,13 @@ func (c *ColumnWriter) writeDictionaryPage(output io.Writer, dict Dictionary) (e
 	if c.encKey != nil {
 		plainHeaderLen := int32(c.header.buffer.Len())
 		plainBodyLen := c.header.dict.CompressedPageSize
-		bodyAAD := makeAAD(c.aadPrefix, c.fileUnique, dictPageBodyModule, c.rowGroupOrdinal, c.columnOrdinal)
-		encBody, err := encryptModule(c.encKey, bodyAAD, buf.page)
+		var encBody []byte
+		if c.ctrPages {
+			encBody, err = encryptCTRPage(c.encKey, buf.page)
+		} else {
+			bodyAAD := makeAAD(c.aadPrefix, c.fileUnique, dictPageBodyModule, c.rowGroupOrdinal, c.columnOrdinal)
+			encBody, err = encryptModule(c.encKey, bodyAAD, buf.page)
+		}
 		if err != nil {
 			return fmt.Errorf("encrypting dictionary page body: %w", err)
 		}
@@ -2928,6 +2955,19 @@ func (c *ColumnWriter) writeDictionaryPage(output io.Writer, dict Dictionary) (e
 	}
 	c.recordPageStats(int32(c.header.buffer.Len()), &c.header.dict, nil, Value{}, Value{}, false)
 	return nil
+}
+
+// openPageBody decrypts a page body buffered by this column writer.
+// AES_GCM_CTR_V1 page bodies are CTR and have no AAD.
+func (c *ColumnWriter) openPageBody(r io.Reader, module byte, ordinals ...int16) ([]byte, error) {
+	if c.ctrPages {
+		envelope, err := readEnvelope(r)
+		if err != nil {
+			return nil, err
+		}
+		return decryptCTRPage(c.encKey, envelope)
+	}
+	return readDecryptedEnvelopeFrom(r, c.encKey, makeAAD(c.aadPrefix, c.fileUnique, module, ordinals...))
 }
 
 // patchEncryptedCompressedSize adjusts TotalCompressedSize after recordPageStats

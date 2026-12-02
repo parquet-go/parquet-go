@@ -51,10 +51,6 @@ func errSupplyAADPrefix() error {
 	return errors.New("parquet decryption: file requires an AAD prefix that is not stored in the file")
 }
 
-func errCTRPage() error {
-	return errors.New("parquet decryption: AES_GCM_CTR_V1 page encryption is not supported")
-}
-
 const (
 	encNonceSize = 12
 	encTagSize   = 16
@@ -159,14 +155,17 @@ func (o *writerEncryptionOption) ConfigureWriter(c *WriterConfig) { c.Encryption
 // fileEncryptionState is the per-file encryption context used during writing.
 type fileEncryptionState struct {
 	cfg        *EncryptionConfig
-	fileUnique []byte // 8-byte random per-file identifier stored in AesGcmV1.AadFileUnique
+	fileUnique []byte // 8-byte random per-file identifier stored in the algorithm's AadFileUnique
+	// ctrPages selects AES-CTR for data and dictionary page bodies. Every
+	// other module stays AES-GCM. Set from EncryptionConfig.Algorithm.
+	ctrPages bool
 }
 
 func newFileEncryptionState(cfg *EncryptionConfig) (*fileEncryptionState, error) {
-	if cfg.Algorithm == AES_GCM_CTR_V1 {
-		return nil, fmt.Errorf("parquet encryption: AES_GCM_CTR_V1 is not yet implemented; use AES_GCM_V1")
+	s := &fileEncryptionState{
+		cfg:      cfg,
+		ctrPages: cfg.Algorithm == AES_GCM_CTR_V1,
 	}
-	s := &fileEncryptionState{cfg: cfg}
 	if len(cfg.FileIdentifier) > 0 {
 		s.fileUnique = cfg.FileIdentifier
 	} else {
@@ -256,6 +255,80 @@ func decryptModule(key, aad, envelope []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errGCMAuth, err)
 	}
+	return plaintext, nil
+}
+
+// ctrPageModule reports whether module is a column page body.
+// AES_GCM_CTR_V1 encrypts data pages and dictionary pages with CTR. Page
+// headers are separate modules and stay AES-GCM, as do footer, column
+// metadata, page index, and bloom filter modules (Encryption.md 4.2.2 and
+// the module-type table in section 4.4).
+func ctrPageModule(module byte) bool {
+	return module == dataPageBodyModule || module == dictPageBodyModule
+}
+
+// ctrIV is the 16-byte AES-CTR IV: the 12-byte nonce followed by a 4-byte
+// counter whose first 31 bits are 0 and whose last bit is 1. CTR has no AAD.
+// Go's cipher.CTR increments this block as a big-endian integer, which is
+// the NIST SP 800-38A counter and the IV parquet-java and Arrow pass in.
+func ctrIV(nonce []byte) [aes.BlockSize]byte {
+	var iv [aes.BlockSize]byte
+	copy(iv[:encNonceSize], nonce)
+	iv[aes.BlockSize-1] = 1
+	return iv
+}
+
+// encryptCTRPage encrypts a column page body with AES-CTR.
+//
+// Wire format (Encryption.md 5.1): 4-byte little-endian length, then
+// nonce || ciphertext. The length counts the nonce and the ciphertext.
+// There is no GCM tag and no padding, so the ciphertext is the same length
+// as plaintext.
+func encryptCTRPage(key, plaintext []byte) ([]byte, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, fmt.Errorf("parquet encryption: creating AES cipher: %w", err)
+	}
+	var nonce [encNonceSize]byte
+	if _, err := io.ReadFull(rand.Reader, nonce[:]); err != nil {
+		return nil, fmt.Errorf("parquet encryption: generating nonce: %w", err)
+	}
+	moduleLen := encNonceSize + len(plaintext)
+	out := make([]byte, 4+moduleLen)
+	binary.LittleEndian.PutUint32(out[:4], uint32(moduleLen))
+	copy(out[4:4+encNonceSize], nonce[:])
+	iv := ctrIV(nonce[:])
+	cipher.NewCTR(block, iv[:]).XORKeyStream(out[4+encNonceSize:], plaintext)
+	return out, nil
+}
+
+// decryptCTRPage decrypts an AES_GCM_CTR_V1 page body. CTR does not
+// authenticate, so a modified ciphertext decrypts to different bytes; a
+// truncated buffer or a length that cannot hold the nonce returns an error.
+func decryptCTRPage(key, envelope []byte) ([]byte, error) {
+	if len(envelope) < 4 {
+		return nil, fmt.Errorf("parquet decryption: CTR page envelope too short (%d bytes)", len(envelope))
+	}
+	// Compare in int64. On 32-bit, converting the length to int before the
+	// bounds check can wrap and the subsequent slice panics.
+	moduleLen64 := int64(binary.LittleEndian.Uint32(envelope[:4]))
+	if moduleLen64 < encNonceSize {
+		return nil, fmt.Errorf("parquet decryption: CTR page too short to contain nonce (%d bytes)", moduleLen64)
+	}
+	need := 4 + moduleLen64
+	if int64(len(envelope)) < need {
+		return nil, fmt.Errorf("parquet decryption: envelope truncated: need %d bytes, have %d", need, len(envelope))
+	}
+	moduleLen := int(moduleLen64)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, fmt.Errorf("parquet decryption: creating AES cipher: %w", err)
+	}
+	nonce := envelope[4 : 4+encNonceSize]
+	ciphertext := envelope[4+encNonceSize : 4+moduleLen]
+	iv := ctrIV(nonce)
+	plaintext := make([]byte, len(ciphertext))
+	cipher.NewCTR(block, iv[:]).XORKeyStream(plaintext, ciphertext)
 	return plaintext, nil
 }
 

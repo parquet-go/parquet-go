@@ -352,21 +352,404 @@ func TestEncryptionPlaintextFooterColumnEncoding(t *testing.T) {
 	assertRowsEqual(t, testRows, got)
 }
 
-// TestEncryptionCTRAlgorithmRejected verifies that requesting AES_GCM_CTR_V1
-// (not yet implemented) causes the writer to panic immediately rather than
-// silently emitting a GCM-encrypted file labelled as CTR.
-func TestEncryptionCTRAlgorithmRejected(t *testing.T) {
-	defer func() {
-		if r := recover(); r == nil {
-			t.Fatal("expected panic when AES_GCM_CTR_V1 is requested, got none")
+// ctrRow exercises dictionary pages, repeated values, and nulls in one file.
+type ctrRow struct {
+	Name   string  `parquet:"name,dict"`
+	Value  int64   `parquet:"value"`
+	Values []int64 `parquet:"values,list"`
+	Note   *string `parquet:"note,optional"`
+}
+
+func ctrRows(n int) []ctrRow {
+	rows := make([]ctrRow, n)
+	names := []string{"", "alpha", "beta", "alpha"}
+	for i := range rows {
+		rows[i].Name = names[i%len(names)]
+		rows[i].Value = int64(i)
+		switch i % 3 {
+		case 0:
+			// Empty list and a null note. The reader reports a missing list as
+			// an empty slice, so the fixture uses that rather than nil.
+			rows[i].Values = []int64{}
+		case 1:
+			rows[i].Values = []int64{int64(i), int64(i) + 1}
+			note := fmt.Sprintf("note-%d", i)
+			rows[i].Note = &note
+		default:
+			rows[i].Values = []int64{int64(i)}
+			note := ""
+			rows[i].Note = &note
 		}
-	}()
+	}
+	return rows
+}
+
+func ctrConfig(footer byte, encrypted bool) *parquet.EncryptionConfig {
+	return &parquet.EncryptionConfig{
+		FooterKey:       aes128Key(footer),
+		Algorithm:       parquet.AES_GCM_CTR_V1,
+		EncryptedFooter: encrypted,
+		FileIdentifier:  []byte{1, 2, 3, 4, 5, 6, 7, 8},
+		AadPrefix:       []byte("ctr"),
+		ColumnKeys: map[string][]byte{
+			"name": aes128Key(footer + 1),
+		},
+	}
+}
+
+func writeCTRRows(t *testing.T, rows []ctrRow, cfg *parquet.EncryptionConfig, opts ...parquet.WriterOption) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := parquet.NewGenericWriter[ctrRow](&buf, append([]parquet.WriterOption{parquet.WithEncryption(cfg)}, opts...)...)
+	// One row at a time, so a small page buffer flushes more than one page.
+	// A single Write of every row is one column-buffer fill and one page.
+	for i := range rows {
+		if _, err := w.Write(rows[i : i+1]); err != nil {
+			t.Fatalf("write row %d: %v", i, err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close writer: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func readCTRRows(t *testing.T, data []byte, keys parquet.KeyRetriever) []ctrRow {
+	t.Helper()
+	f, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)), parquet.WithDecryption(keys))
+	if err != nil {
+		t.Fatalf("open file: %v", err)
+	}
+	r := parquet.NewGenericReader[ctrRow](f)
+	defer r.Close()
+	out := make([]ctrRow, 0)
+	buf := make([]ctrRow, 16)
+	for {
+		n, err := r.Read(buf)
+		out = append(out, buf[:n]...)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("read rows: %v", err)
+		}
+	}
+	return out
+}
+
+func ctrKeys(footer byte) *staticKeyRetriever {
+	return &staticKeyRetriever{
+		footerKey: aes128Key(footer),
+		columnKeys: map[string][]byte{
+			"name": aes128Key(footer + 1),
+		},
+	}
+}
+
+// TestAESGCMCTRV1RoundTrip writes AES_GCM_CTR_V1 files and reads them back.
+// Zero, one, and many rows, both footer modes, and both data page versions
+// are covered. Many-row files include nulls, empty lists, and repeated values.
+func TestAESGCMCTRV1RoundTrip(t *testing.T) {
+	for _, n := range []int{0, 1, 40} {
+		for _, encryptedFooter := range []bool{true, false} {
+			for _, version := range []int{1, 2} {
+				t.Run(fmt.Sprintf("rows=%d/footer=%t/v%d", n, encryptedFooter, version), func(t *testing.T) {
+					rows := ctrRows(n)
+					opts := []parquet.WriterOption{parquet.DataPageVersion(version)}
+					if n > 1 {
+						opts = append(opts, parquet.PageBufferSize(64))
+					}
+					data := writeCTRRows(t, rows, ctrConfig(0x21, encryptedFooter), opts...)
+					if bytes.Contains(data, []byte("note-1")) {
+						t.Fatal("plaintext note leaked into the file")
+					}
+					got := readCTRRows(t, data, ctrKeys(0x21))
+					assertRowsEqual(t, rows, got)
+					if n == 0 {
+						return
+					}
+					f, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)), parquet.WithDecryption(ctrKeys(0x21)))
+					if err != nil {
+						t.Fatal(err)
+					}
+					name := f.Metadata().RowGroups[0].Columns[0].MetaData
+					if name.DictionaryPageOffset == 0 {
+						t.Fatal("dictionary page was not written")
+					}
+					if n > 1 {
+						// The dictionary column's data pages stay small. The
+						// plain int64 column is what crosses the page buffer.
+						oi, err := f.RowGroups()[0].ColumnChunks()[1].OffsetIndex()
+						if err != nil || oi == nil || oi.NumPages() < 2 {
+							nPages := 0
+							if oi != nil {
+								nPages = oi.NumPages()
+							}
+							t.Fatalf("value column pages = %d, err = %v", nPages, err)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestAESGCMCTRV1WriterReset keeps CTR across a writer reset, including a file
+// with no rows followed by a file with rows and the reverse.
+func TestAESGCMCTRV1WriterReset(t *testing.T) {
+	cfg := ctrConfig(0x31, true)
+	keys := ctrKeys(0x31)
+	for _, order := range [][2]int{{0, 5}, {5, 0}} {
+		t.Run(fmt.Sprintf("%d-then-%d", order[0], order[1]), func(t *testing.T) {
+			var buf bytes.Buffer
+			w := parquet.NewGenericWriter[ctrRow](&buf, parquet.WithEncryption(cfg))
+			for i, n := range order {
+				if i > 0 {
+					buf.Reset()
+					w.Reset(&buf)
+				}
+				rows := ctrRows(n)
+				if n > 0 {
+					if _, err := w.Write(rows); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := w.Close(); err != nil {
+					t.Fatal(err)
+				}
+				got := readCTRRows(t, buf.Bytes(), keys)
+				assertRowsEqual(t, rows, got)
+			}
+		})
+	}
+}
+
+func TestAESGCMCTRV1MultipleRowGroups(t *testing.T) {
+	rows := ctrRows(3)
+	for _, encryptedFooter := range []bool{true, false} {
+		t.Run(fmt.Sprintf("footer=%t", encryptedFooter), func(t *testing.T) {
+			data := writeCTRRows(t, rows, ctrConfig(0x41, encryptedFooter), parquet.MaxRowsPerRowGroup(1))
+			got := readCTRRows(t, data, ctrKeys(0x41))
+			assertRowsEqual(t, rows, got)
+			f, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)), parquet.WithDecryption(ctrKeys(0x41)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(f.RowGroups()) != 3 {
+				t.Fatalf("row groups = %d, want 3", len(f.RowGroups()))
+			}
+		})
+	}
+}
+
+func TestAESGCMCTRV1AES256(t *testing.T) {
+	key := bytes.Repeat([]byte{0x5A}, 32)
+	rows := ctrRows(4)
+	cfg := ctrConfig(0x11, true)
+	cfg.FooterKey = key
+	cfg.ColumnKeys = map[string][]byte{"name": bytes.Repeat([]byte{0x5B}, 32)}
+	data := writeCTRRows(t, rows, cfg)
+	got := readCTRRows(t, data, &staticKeyRetriever{
+		footerKey:  key,
+		columnKeys: map[string][]byte{"name": cfg.ColumnKeys["name"]},
+	})
+	assertRowsEqual(t, rows, got)
+}
+
+// TestAESGCMCTRV1BloomFilterFromPages builds the filter by decrypting page
+// bodies at flush. The filter is not sized ahead of time and the column is
+// not dictionary-encoded, so those bodies are the CTR pages in the buffer.
+func TestAESGCMCTRV1BloomFilterFromPages(t *testing.T) {
+	rows := make([]encryptionTestRow, 24)
+	for i := range rows {
+		rows[i] = encryptionTestRow{Name: fmt.Sprintf("name-%04d", i), Value: int64(i)}
+	}
+	key := aes128Key(0x91)
+	var buf bytes.Buffer
+	w := parquet.NewGenericWriter[encryptionTestRow](&buf,
+		parquet.WithEncryption(&parquet.EncryptionConfig{
+			FooterKey:       key,
+			Algorithm:       parquet.AES_GCM_CTR_V1,
+			EncryptedFooter: true,
+			FileIdentifier:  []byte{3, 3, 3, 3, 4, 4, 4, 4},
+		}),
+		parquet.PageBufferSize(48),
+		parquet.BloomFilters(parquet.SplitBlockFilter(10, "name")),
+	)
+	for i := range rows {
+		if _, err := w.Write(rows[i : i+1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	keys := &staticKeyRetriever{footerKey: key}
+	f, err := parquet.OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()), parquet.WithDecryption(keys))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bf := f.RowGroups()[0].ColumnChunks()[0].BloomFilter()
+	if err := checkBloom(t, bf, parquet.ValueOf(rows[0].Name), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkBloom(t, bf, parquet.ValueOf("other"), false); err != nil {
+		t.Fatal(err)
+	}
+	assertRowsEqual(t, rows, readDecrypted(t, buf.Bytes(), keys))
+}
+
+func TestAESGCMCTRV1BloomFilter(t *testing.T) {
+	rows := ctrRows(20)
+	for _, encryptedFooter := range []bool{true, false} {
+		t.Run(fmt.Sprintf("footer=%t", encryptedFooter), func(t *testing.T) {
+			data := writeCTRRows(t, rows, ctrConfig(0x51, encryptedFooter),
+				parquet.BloomFilters(parquet.SplitBlockFilter(10, "name")),
+			)
+			f, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)), parquet.WithDecryption(ctrKeys(0x51)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			bf := f.RowGroups()[0].ColumnChunks()[0].BloomFilter()
+			if bf == nil {
+				t.Fatal("missing bloom filter")
+			}
+			if err := checkBloom(t, bf, parquet.ValueOf("alpha"), true); err != nil {
+				t.Fatal(err)
+			}
+			if err := checkBloom(t, bf, parquet.ValueOf("missing"), false); err != nil {
+				t.Fatal(err)
+			}
+			assertRowsEqual(t, rows, readCTRRows(t, data, ctrKeys(0x51)))
+		})
+	}
+}
+
+func TestAESGCMCTRV1Seek(t *testing.T) {
+	const n = 200
+	rows := make([]encryptionTestRow, n)
+	for i := range rows {
+		rows[i] = encryptionTestRow{Name: strings.Repeat("x", 20), Value: int64(i)}
+	}
 	cfg := &parquet.EncryptionConfig{
-		FooterKey: aes128Key(0x11),
-		Algorithm: parquet.AES_GCM_CTR_V1,
+		FooterKey:       aes128Key(0x61),
+		Algorithm:       parquet.AES_GCM_CTR_V1,
+		EncryptedFooter: true,
+		FileIdentifier:  []byte{9, 8, 7, 6, 5, 4, 3, 2},
 	}
 	var buf bytes.Buffer
-	_ = parquet.NewGenericWriter[encryptionTestRow](&buf, parquet.WithEncryption(cfg))
+	w := parquet.NewGenericWriter[encryptionTestRow](&buf,
+		parquet.WithEncryption(cfg),
+		parquet.PageBufferSize(512),
+	)
+	if _, err := w.Write(rows); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	keys := &staticKeyRetriever{footerKey: aes128Key(0x61)}
+	f, err := parquet.OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()), parquet.WithDecryption(keys))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := parquet.NewGenericReader[encryptionTestRow](f)
+	defer r.Close()
+	const target = 150
+	if err := r.SeekToRow(target); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]encryptionTestRow, 1)
+	if n, err := r.Read(got); n != 1 || (err != nil && !errors.Is(err, io.EOF)) {
+		t.Fatalf("read after seek: n=%d err=%v", n, err)
+	}
+	if got[0].Value != target {
+		t.Fatalf("value = %d, want %d", got[0].Value, target)
+	}
+}
+
+func TestAESGCMCTRV1RowGroupOrdinalRewrite(t *testing.T) {
+	for _, version := range []int{1, 2} {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			key := aes128Key(0x71)
+			var buf bytes.Buffer
+			w := parquet.NewGenericWriter[encryptionTestRow](&buf,
+				parquet.DataPageVersion(version),
+				parquet.WithEncryption(&parquet.EncryptionConfig{
+					FooterKey:       key,
+					Algorithm:       parquet.AES_GCM_CTR_V1,
+					EncryptedFooter: true,
+					FileIdentifier:  []byte{4, 4, 4, 4, 5, 5, 5, 5},
+				}),
+			)
+			first, second := w.BeginGenericRowGroup(), w.BeginGenericRowGroup()
+			if _, err := first.Write(testRows); err != nil {
+				t.Fatal(err)
+			}
+			if err := first.ColumnWriters()[0].Flush(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := second.Write(testRows); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := second.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := first.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			got := readDecrypted(t, buf.Bytes(), &staticKeyRetriever{footerKey: key})
+			want := append(slices.Clone(testRows), testRows...)
+			assertRowsEqual(t, want, got)
+		})
+	}
+}
+
+func TestAESGCMCTRV1TamperedPage(t *testing.T) {
+	rows := ctrRows(8)
+	data := writeCTRRows(t, rows, ctrConfig(0x81, true), parquet.PageBufferSize(64))
+	keys := ctrKeys(0x81)
+	f, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)), parquet.WithDecryption(keys))
+	if err != nil {
+		t.Fatal(err)
+	}
+	off := f.Metadata().RowGroups[0].Columns[1].MetaData.DataPageOffset
+	if off <= 0 || int(off)+4 > len(data) {
+		t.Fatalf("data page offset %d", off)
+	}
+	hdrLen := binary.LittleEndian.Uint32(data[off : off+4])
+	body := off + 4 + int64(hdrLen)
+	if body <= off || int(body)+16 > len(data) {
+		t.Fatalf("page body offset %d header length %d", body, hdrLen)
+	}
+
+	t.Run("length", func(t *testing.T) {
+		tampered := bytes.Clone(data)
+		tampered[body] ^= 0xff
+		f, err := parquet.OpenFile(bytes.NewReader(tampered), int64(len(tampered)), parquet.WithDecryption(keys))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = f.RowGroups()[0].ColumnChunks()[1].Pages().ReadPage()
+		if err == nil {
+			t.Fatal("tampered CTR page length was accepted")
+		}
+	})
+	t.Run("ciphertext", func(t *testing.T) {
+		tampered := bytes.Clone(data)
+		tampered[body+4] ^= 0xff
+		f, err := parquet.OpenFile(bytes.NewReader(tampered), int64(len(tampered)), parquet.WithDecryption(keys))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = f.RowGroups()[0].ColumnChunks()[1].Pages().ReadPage()
+		if err == nil {
+			t.Fatal("tampered CTR page ciphertext was accepted")
+		}
+	})
 }
 
 // TestEncryptionSeekToRow verifies that SeekToRow works correctly on encrypted
@@ -1747,5 +2130,79 @@ func TestEncryptionConcurrentRowGroupWriteError(t *testing.T) {
 				t.Fatalf("Commit error = %v, want %v", err, want)
 			}
 		})
+	}
+}
+
+func aesGCMBenchRows() []encryptionTestRow {
+	rows := make([]encryptionTestRow, 4096)
+	for i := range rows {
+		rows[i] = encryptionTestRow{Name: fmt.Sprintf("name-%04d", i), Value: int64(i)}
+	}
+	return rows
+}
+
+func BenchmarkAESGCMV1Write(b *testing.B) {
+	rows := aesGCMBenchRows()
+	cfg := &parquet.EncryptionConfig{
+		FooterKey:       aes128Key(0x11),
+		EncryptedFooter: true,
+		FileIdentifier:  []byte{1, 2, 3, 4, 5, 6, 7, 8},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		var buf bytes.Buffer
+		w := parquet.NewGenericWriter[encryptionTestRow](&buf,
+			parquet.WithEncryption(cfg),
+			parquet.PageBufferSize(4096),
+		)
+		if _, err := w.Write(rows); err != nil {
+			b.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkAESGCMV1Read(b *testing.B) {
+	rows := aesGCMBenchRows()
+	cfg := &parquet.EncryptionConfig{
+		FooterKey:       aes128Key(0x11),
+		EncryptedFooter: true,
+		FileIdentifier:  []byte{1, 2, 3, 4, 5, 6, 7, 8},
+	}
+	var buf bytes.Buffer
+	w := parquet.NewGenericWriter[encryptionTestRow](&buf,
+		parquet.WithEncryption(cfg),
+		parquet.PageBufferSize(4096),
+	)
+	if _, err := w.Write(rows); err != nil {
+		b.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		b.Fatal(err)
+	}
+	data := buf.Bytes()
+	keys := &staticKeyRetriever{footerKey: aes128Key(0x11)}
+	scratch := make([]encryptionTestRow, 128)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		f, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)), parquet.WithDecryption(keys))
+		if err != nil {
+			b.Fatal(err)
+		}
+		r := parquet.NewGenericReader[encryptionTestRow](f)
+		for {
+			_, err := r.Read(scratch)
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+		r.Close()
 	}
 }
