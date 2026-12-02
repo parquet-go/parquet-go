@@ -55,12 +55,15 @@ func (t floatType) EstimateDecodeSize(numValues int, src []byte, enc encoding.En
 
 func (t floatType) AssignValue(dst reflect.Value, src Value) error {
 	v := src.float()
-	switch {
-	case dst.Kind() == reflect.Float32 && dst.CanSet():
-		// Store at the field's own precision, including for named float32 types.
-		// Widening to float64 and back would quiet a signaling NaN.
-		*(*float32)(dst.Addr().UnsafePointer()) = v
-	case dst.Kind() == reflect.Float64:
+	switch dst.Kind() {
+	case reflect.Float32:
+		if v != v && dst.CanSet() {
+			// Widening a signaling NaN to float64 would quiet it.
+			*(*float32)(dst.Addr().UnsafePointer()) = v
+			break
+		}
+		fallthrough
+	case reflect.Float64:
 		dst.SetFloat(float64(v))
 	default:
 		dst.Set(reflect.ValueOf(v))
