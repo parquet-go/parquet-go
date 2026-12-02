@@ -947,9 +947,13 @@ func newConcurrentRowGroupWriter(w *writer, config *WriterConfig) *ConcurrentRow
 	rg.offsetIndex = make([]format.OffsetIndex, len(rg.columns))
 
 	for i, c := range rg.columns {
+		physicalType := format.Type(c.columnType.Kind())
+		if t := c.columnType.PhysicalType(); t != nil {
+			physicalType = *t
+		}
 		rg.columnChunk[i] = format.ColumnChunk{
 			MetaData: format.ColumnMetaData{
-				Type:             format.Type(c.columnType.Kind()),
+				Type:             physicalType,
 				Encoding:         c.encodings,
 				PathInSchema:     thrift.Slice[string](c.columnPath),
 				Codec:            c.compression.CompressionCodec(),

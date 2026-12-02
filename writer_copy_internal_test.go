@@ -96,6 +96,76 @@ func TestWriteRowGroupCopyFastPath(t *testing.T) {
 	}
 }
 
+func TestWriteNullColumnPhysicalType(t *testing.T) {
+	schema := NewSchema("record", Group{
+		"id":      Int(64),
+		"missing": Optional(Leaf(NullType)),
+		"name":    String(),
+	})
+	rows := []map[string]any{
+		{"id": int64(1), "missing": nil, "name": "one"},
+		{"id": int64(2), "missing": nil, "name": "two"},
+	}
+	for _, mode := range []string{"Writer", "GenericWriter", "WriteRowGroup"} {
+		t.Run(mode, func(t *testing.T) {
+			var output bytes.Buffer
+			switch mode {
+			case "Writer":
+				w := NewWriter(&output, schema)
+				for _, row := range rows {
+					if err := w.Write(row); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := w.Close(); err != nil {
+					t.Fatal(err)
+				}
+			case "GenericWriter", "WriteRowGroup":
+				w := NewGenericWriter[map[string]any](&output, schema)
+				if _, err := w.Write(rows); err != nil {
+					t.Fatal(err)
+				}
+				if err := w.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "WriteRowGroup" {
+					src := openTestFile(t, output.Bytes())
+					var copied bytes.Buffer
+					w := NewWriter(&copied, schema)
+					before := copyPathCounter.Load()
+					if _, err := w.WriteRowGroup(src.RowGroups()[0]); err != nil {
+						t.Fatal(err)
+					}
+					if got := copyPathCounter.Load() - before; got != int64(len(schema.Columns())) {
+						t.Errorf("copied %d columns, want %d", got, len(schema.Columns()))
+					}
+					if err := w.Close(); err != nil {
+						t.Fatal(err)
+					}
+					output = copied
+				}
+			}
+			file := openTestFile(t, output.Bytes())
+			for i, column := range file.Metadata().RowGroups[0].Columns {
+				want := file.Metadata().Schema[i+1].Type.V
+				if got := column.MetaData.Type; got != want {
+					t.Errorf("column %v physical type = %v, schema type = %v", column.MetaData.PathInSchema, got, want)
+				}
+				if column.MetaData.PathInSchema[0] == "missing" && want != format.Int32 {
+					t.Errorf("NULL schema physical type = %v, want INT32", want)
+				}
+			}
+			got, err := Read[any](bytes.NewReader(output.Bytes()), int64(output.Len()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, []any{rows[0], rows[1]}) {
+				t.Errorf("rows = %#v, want %#v", got, rows)
+			}
+		})
+	}
+}
+
 func TestWriteRowGroupCopiesGeospatialStatistics(t *testing.T) {
 	type row struct {
 		Geometry geom.T `parquet:"geometry,geometry(OGC:CRS84)"`
