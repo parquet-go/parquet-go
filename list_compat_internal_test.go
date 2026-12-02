@@ -954,3 +954,98 @@ func TestReadNestedMapTupleValues(t *testing.T) {
 		}
 	}
 }
+
+func TestReadNestedListTuples(t *testing.T) {
+	tuple := func(name string) Node {
+		return listNode{Group{name + "_tuple": Repeated(Group{"x": Int(32)})}}
+	}
+	for _, test := range []struct {
+		name string
+		node Node
+	}{
+		{"required element", List(tuple("element"))},
+		{"optional item", listNode{Group{"bag": Repeated(Group{"item": Optional(tuple("item"))})}}},
+		{"legacy repeated list", listNode{Group{"groups": Repeated(tuple("groups"))}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := Group{"m": Map(String(), test.node)}
+			want := map[string]any{"m": map[string]any{"k": []any{[]any{map[string]any{"x": int32(42)}}}}}
+			schema := NewSchema("schema", root)
+			var row Row
+			for _, path := range schema.Columns() {
+				leaf := mustLeaf(t, schema, path...)
+				value := ByteArrayValue([]byte("k"))
+				if leaf.Node.Type().Kind() == Int32 {
+					value = Int32Value(42)
+				}
+				row = append(row, value.Level(0, leaf.MaxDefinitionLevel, leaf.ColumnIndex))
+			}
+			f := writeTestFile(t, root, []Row{row})
+			if got := readGeneric[any](t, f); !reflect.DeepEqual(got, []any{want}) {
+				t.Errorf("got %#v, want %#v", got, []any{want})
+			}
+		})
+	}
+}
+
+func TestReadNestedOptionalListTuples(t *testing.T) {
+	inner := listNode{Group{"item_tuple": Repeated(Group{"x": Int(32)})}}
+	root := Group{"m": Map(String(), listNode{Group{"bag": Repeated(Group{"item": Optional(inner)})}})}
+	schema := NewSchema("schema", root)
+	key := mustLeaf(t, schema, "m", "key_value", "key")
+	x := mustLeaf(t, schema, "m", "key_value", "value", "bag", "item", "item_tuple", "x")
+	if x.MaxDefinitionLevel != 4 || x.MaxRepetitionLevel != 3 {
+		t.Fatalf("unexpected levels: %+v", x)
+	}
+	f := writeTestFile(t, root, []Row{
+		{
+			ByteArrayValue([]byte("k")).Level(0, key.MaxDefinitionLevel, key.ColumnIndex),
+			NullValue().Level(0, 2, x.ColumnIndex),
+			NullValue().Level(2, 3, x.ColumnIndex),
+			Int32Value(42).Level(2, 4, x.ColumnIndex),
+			Int32Value(43).Level(2, 4, x.ColumnIndex),
+			Int32Value(44).Level(3, 4, x.ColumnIndex),
+		},
+		{
+			ByteArrayValue([]byte("k")).Level(0, key.MaxDefinitionLevel, key.ColumnIndex),
+			Int32Value(9).Level(0, 4, x.ColumnIndex),
+		},
+	})
+	want := []any{
+		map[string]any{"m": map[string]any{"k": []any{nil, []any{}, []any{map[string]any{"x": int32(42)}}, []any{map[string]any{"x": int32(43)}, map[string]any{"x": int32(44)}}}}},
+		map[string]any{"m": map[string]any{"k": []any{[]any{map[string]any{"x": int32(9)}}}}},
+	}
+	if got := readGeneric[any](t, f); !reflect.DeepEqual(got, want) {
+		t.Errorf("got %#v, want %#v", got, want)
+	}
+	type point struct {
+		X int32 `parquet:"x"`
+	}
+	type record struct {
+		M map[string][][]point `parquet:"m"`
+	}
+	r := NewGenericReader[record](f, f.Schema())
+	defer r.Close()
+	got := make([]record, len(want))
+	n, err := r.Read(got)
+	wantTyped := []record{
+		{M: map[string][][]point{"k": {nil, {}, {{42}}, {{43}, {44}}}}},
+		{M: map[string][][]point{"k": {{{9}}}}},
+	}
+	if n != len(wantTyped) || (err != nil && err != io.EOF) || !reflect.DeepEqual(got, wantTyped) {
+		t.Errorf("n=%d err=%v got %#v, want %#v", n, err, got, wantTyped)
+	}
+}
+
+func TestReconstructLegacyListRoot(t *testing.T) {
+	root := Group{"xs": listNode{Group{"xs_tuple": Repeated(Group{"x": Int(32)})}}}.Fields()[0]
+	schema := NewSchema("schema", root)
+	leaf := mustLeaf(t, schema, "xs_tuple", "x")
+	var got any
+	if err := schema.Reconstruct(&got, Row{Int32Value(42).Level(0, leaf.MaxDefinitionLevel, leaf.ColumnIndex)}); err != nil {
+		t.Fatal(err)
+	}
+	if want := []any{map[string]any{"x": int32(42)}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("got %#v, want %#v", got, want)
+	}
+}

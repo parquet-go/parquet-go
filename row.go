@@ -794,14 +794,15 @@ func deconstructFuncOfLeaf(columnIndex uint16, node Node) (uint16, deconstructFu
 
 type reconstructFunc func(reflect.Value, columnLevels, [][]Value) error
 
-func reconstructFuncOf(columnIndex uint16, node Node) (uint16, reconstructFunc) {
+// name stays with the physical node when repetition wrappers hide Field.Name.
+func reconstructFuncOf(columnIndex uint16, node Node, name string) (uint16, reconstructFunc) {
 	switch {
 	case node.Optional():
-		return reconstructFuncOfOptional(columnIndex, node)
+		return reconstructFuncOfOptional(columnIndex, node, name)
 	case node.Repeated():
-		return reconstructFuncOfRepeated(columnIndex, Required(node))
+		return reconstructFuncOfRepeated(columnIndex, Required(node), name)
 	case isList(node):
-		return reconstructFuncOfList(columnIndex, node)
+		return reconstructFuncOfList(columnIndex, node, name)
 	case isMap(node):
 		return reconstructFuncOfMap(columnIndex, node)
 	case isVariant(node):
@@ -812,15 +813,8 @@ func reconstructFuncOf(columnIndex uint16, node Node) (uint16, reconstructFunc) 
 }
 
 //go:noinline
-func reconstructFuncOfOptional(columnIndex uint16, node Node) (uint16, reconstructFunc) {
-	var nextColumnIndex uint16
-	var reconstruct reconstructFunc
-	if isList(node) {
-		// Required would hide the field name needed by the <name>_tuple rule.
-		nextColumnIndex, reconstruct = reconstructFuncOfList(columnIndex, node)
-	} else {
-		nextColumnIndex, reconstruct = reconstructFuncOf(columnIndex, Required(node))
-	}
+func reconstructFuncOfOptional(columnIndex uint16, node Node, name string) (uint16, reconstructFunc) {
+	nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, Required(node), name)
 
 	return nextColumnIndex, func(value reflect.Value, levels columnLevels, columns [][]Value) error {
 		levels.definitionLevel++
@@ -868,8 +862,8 @@ func setNullSlice(v reflect.Value) reflect.Value {
 }
 
 //go:noinline
-func reconstructFuncOfRepeated(columnIndex uint16, node Node) (uint16, reconstructFunc) {
-	nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, node)
+func reconstructFuncOfRepeated(columnIndex uint16, node Node, name string) (uint16, reconstructFunc) {
+	nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, node, name)
 	return nextColumnIndex, func(value reflect.Value, levels columnLevels, columns [][]Value) error {
 		levels.repetitionDepth++
 		levels.definitionLevel++
@@ -950,16 +944,12 @@ func reconstructFuncOfRequired(columnIndex uint16, node Node) (uint16, reconstru
 	}
 }
 
-func reconstructFuncOfList(columnIndex uint16, node Node) (uint16, reconstructFunc) {
-	elem := listElementOf(node)
-	// If the list element is optional (e.g., from `parquet-element:",optional"`),
-	// we need to handle it specially because the normal path through
-	// reconstructFuncOfRepeated would wrap the node with Required() which
-	// hides the Optional property.
-	if elem.Optional() {
-		return reconstructFuncOfRepeated(columnIndex, elem)
+func reconstructFuncOfList(columnIndex uint16, node Node, name string) (uint16, reconstructFunc) {
+	elem, elemName, ok := listLogicalElement(node, name)
+	if !ok {
+		panic("node with logical type LIST does not match a supported list shape")
 	}
-	return reconstructFuncOf(columnIndex, Repeated(elem))
+	return reconstructFuncOfRepeated(columnIndex, elem, elemName)
 }
 
 //go:noinline
@@ -984,7 +974,7 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 		}
 	}
 	if !hasCollections || EqualNodes(Required(keyValue), keyValueSchema) {
-		nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, keyValueSchema)
+		nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, keyValueSchema, "")
 		return nextColumnIndex, (&mapReconstructor{keyValueElem, reconstruct, keyInteger, keyUnsigned, keyBits}).reconstruct
 	}
 
@@ -1186,7 +1176,7 @@ func reconstructFuncOfGroup(columnIndex uint16, node Node) (uint16, reconstructF
 	firstColumnIndex := columnIndex
 
 	for i, field := range fields {
-		columnIndex, funcs[i] = reconstructFuncOf(columnIndex, field)
+		columnIndex, funcs[i] = reconstructFuncOf(columnIndex, field, field.Name())
 		columnOffsets[i] = columnIndex - firstColumnIndex
 	}
 
