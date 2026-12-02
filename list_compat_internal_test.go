@@ -719,21 +719,34 @@ func TestReadNestedMapValues(t *testing.T) {
 		})
 	}
 	t.Run("integer keys", func(t *testing.T) {
-		root := Group{"m": Map(Int(32), List(Int(32)))}
-		schema := NewSchema("schema", root)
-		key := mustLeaf(t, schema, "m", "key_value", "key")
-		value := mustLeaf(t, schema, "m", "key_value", "value", "list", "element")
-		f := writeTestFile(t, root, []Row{{
-			Int32Value(7).Level(0, key.MaxDefinitionLevel, key.ColumnIndex),
-			Int32Value(1).Level(0, value.MaxDefinitionLevel, value.ColumnIndex),
-			Int32Value(2).Level(value.MaxRepetitionLevel, value.MaxDefinitionLevel, value.ColumnIndex),
-		}})
-		want := []any{obj{"m": obj{"7": []any{int32(1), int32(2)}}}}
-		if got := readGeneric[any](t, f); !reflect.DeepEqual(got, want) {
-			t.Errorf("got %#v, want %#v", got, want)
+		for _, test := range []struct {
+			name string
+			key  Node
+			data Value
+			text string
+		}{
+			{"int32", Int(32), Int32Value(7), "7"},
+			{"int64", Int(64), Int64Value(-1), "-1"},
+			{"uint32", Uint(32), Int32Value(-1), "4294967295"},
+			{"uint64", Uint(64), Int64Value(-1), "18446744073709551615"},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				root := Group{"m": Map(test.key, List(Int(32)))}
+				schema := NewSchema("schema", root)
+				key := mustLeaf(t, schema, "m", "key_value", "key")
+				value := mustLeaf(t, schema, "m", "key_value", "value", "list", "element")
+				f := writeTestFile(t, root, []Row{{
+					test.data.Level(0, key.MaxDefinitionLevel, key.ColumnIndex),
+					Int32Value(1).Level(0, value.MaxDefinitionLevel, value.ColumnIndex),
+					Int32Value(2).Level(value.MaxRepetitionLevel, value.MaxDefinitionLevel, value.ColumnIndex),
+				}})
+				want := []any{obj{"m": obj{test.text: []any{int32(1), int32(2)}}}}
+				if got := readGeneric[any](t, f); !reflect.DeepEqual(got, want) {
+					t.Errorf("got %#v, want %#v", got, want)
+				}
+			})
 		}
 	})
-
 }
 
 func TestReadMapWithMalformedListValue(t *testing.T) {
