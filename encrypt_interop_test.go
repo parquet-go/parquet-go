@@ -203,18 +203,24 @@ func TestEncryptionInteropPlaintextColumnsWithoutColumnKeys(t *testing.T) {
 	}
 }
 
+func TestEncryptionInteropCTR(t *testing.T) {
+	files := []string{
+		"testdata/encryption/interop/encrypt_columns_and_footer_ctr.parquet.encrypted",
+		"testdata/encryption/interop/encrypt_columns_plaintext_footer_ctr.parquet.encrypted",
+	}
+	for _, path := range files {
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			f := openEncrypted(t, path, arrowAES128Keys())
+			if f.NumRows() != 50 {
+				t.Fatalf("rows = %d, want 50", f.NumRows())
+			}
+			assertArrowColumns(t, f)
+			assertPageIndexPresent(t, f)
+		})
+	}
+}
+
 func TestEncryptionInteropUnsupportedFiles(t *testing.T) {
-	t.Run("ctr", func(t *testing.T) {
-		f := openEncrypted(t, "testdata/encryption/interop/encrypt_columns_and_footer_ctr.parquet.encrypted", arrowAES128Keys())
-		bools := readColumn(t, f, 0)
-		if len(bools) != 50 {
-			t.Fatalf("plaintext boolean values = %d", len(bools))
-		}
-		_, err := f.RowGroups()[0].ColumnChunks()[4].Pages().ReadPage()
-		if err == nil || !strings.Contains(err.Error(), "AES_GCM_CTR_V1") {
-			t.Fatalf("ctr page error = %v", err)
-		}
-	})
 	t.Run("disable-aad-storage", func(t *testing.T) {
 		data, err := os.ReadFile("testdata/encryption/interop/encrypt_columns_and_footer_disable_aad_storage.parquet.encrypted")
 		if err != nil {
