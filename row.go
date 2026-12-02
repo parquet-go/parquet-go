@@ -969,6 +969,9 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 	// Check if the value field of the map is a LIST type
 	valueNode := fieldByName(keyValue, "value")
 	valueIsList := valueNode != nil && isList(valueNode)
+	// File schemas expose INT32 and INT64 keys as signed Go types, so the
+	// logical type is what says an unsigned key must not be formatted as signed.
+	keyInteger, keyUnsigned, keyBits := mapKeyIntegerFormat(fieldByName(keyValue, "key"))
 
 	return nextColumnIndex, func(value reflect.Value, levels columnLevels, columns [][]Value) error {
 		levels.repetitionDepth++
@@ -1047,7 +1050,7 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 
 			mapKey := elem.Field(0)
 			if mapKey.Type() != k {
-				mapKey = mapKey.Convert(k)
+				mapKey = convertReconstructedMapKey(mapKey, k, keyInteger, keyUnsigned, keyBits)
 			}
 			mapValue := elem.Field(1)
 
@@ -1068,6 +1071,74 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 		b.release()
 		return nil
 	}
+}
+
+// mapKeyIntegerFormat reports whether key is an integer column. Unsigned
+// logical types also return the bit width of the stored value. Other columns
+// keep reflect.Value.Convert, including string keys.
+func mapKeyIntegerFormat(key Node) (integer, unsigned bool, bits uint) {
+	if key == nil {
+		return false, false, 0
+	}
+	switch t := key.Type().(type) {
+	case *intType:
+		if t == nil {
+			return false, false, 0
+		}
+		if !t.IsSigned && t.BitWidth > 0 && t.BitWidth <= 64 {
+			return true, true, uint(t.BitWidth)
+		}
+		return true, false, 0
+	case int32Type, int64Type:
+		return true, false, 0
+	default:
+		return false, false, 0
+	}
+}
+
+// convertReconstructedMapKey converts a reconstructed map key to dst.
+// Integer keys destined for a string are decimal text. Go's conversion of an
+// integer to a string yields a rune, so 1114112 and 1114113 would both become
+// "\uFFFD" and one map entry would be lost.
+func convertReconstructedMapKey(key reflect.Value, dst reflect.Type, integer, unsigned bool, bits uint) reflect.Value {
+	if integer && dst.Kind() == reflect.String {
+		if text, ok := formatIntegerMapKey(key, unsigned, bits); ok {
+			if dst.Name() == "" {
+				return reflect.ValueOf(text)
+			}
+			return reflect.ValueOf(text).Convert(dst)
+		}
+	}
+	return key.Convert(dst)
+}
+
+func formatIntegerMapKey(key reflect.Value, unsigned bool, bits uint) (string, bool) {
+	switch key.Kind() {
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return strconv.FormatUint(key.Uint(), 10), true
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		value := key.Int()
+		if !unsigned {
+			return strconv.FormatInt(value, 10), true
+		}
+		if bits == 0 || bits > 64 {
+			bits = 64
+		}
+		return strconv.FormatUint(unsignedLowBits(value, bits), 10), true
+	default:
+		return "", false
+	}
+}
+
+// unsignedLowBits reinterprets the low bits of a signed Go value as unsigned.
+// key.Int sign-extends, so an INT32 bit pattern of 0xFFFFFFFF is -1 until it
+// is masked back to 32 bits.
+func unsignedLowBits(value int64, bits uint) uint64 {
+	u := uint64(value)
+	if bits >= 64 {
+		return u
+	}
+	return u & ((uint64(1) << bits) - 1)
 }
 
 // convertListWrapperToSlice converts a LIST wrapper struct to a slice.
