@@ -982,7 +982,7 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 	}
 	if !hasCollections || EqualNodes(Required(keyValue), keyValueSchema) {
 		nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, keyValueSchema)
-		return nextColumnIndex, mapReconstructor{keyValueElem, reconstruct, keyInteger, keyUnsigned, keyBits}.reconstruct
+		return nextColumnIndex, (&mapReconstructor{keyValueElem, reconstruct, keyInteger, keyUnsigned, keyBits}).reconstruct
 	}
 
 	// Keep logical collection types while addressing the temporary entry by
@@ -1001,7 +1001,7 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 			t = reflect.TypeFor[map[string]any]()
 		}
 		entryType := makeKeyValueType(keyValueElem, keyValueElem.Field(0).Type, t.Elem())
-		return (mapReconstructor{entryType, reconstruct, keyInteger, keyUnsigned, keyBits}).reconstruct(value, levels, columns)
+		return (&mapReconstructor{entryType, reconstruct, keyInteger, keyUnsigned, keyBits}).reconstruct(value, levels, columns)
 	}
 }
 
@@ -1013,7 +1013,7 @@ type mapReconstructor struct {
 	keyBits          uint
 }
 
-func (r mapReconstructor) reconstruct(value reflect.Value, levels columnLevels, columns [][]Value) error {
+func (r *mapReconstructor) reconstruct(value reflect.Value, levels columnLevels, columns [][]Value) error {
 	levels.repetitionDepth++
 	levels.definitionLevel++
 
