@@ -974,9 +974,18 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 	keyInteger, keyUnsigned, keyBits := mapKeyIntegerFormat(fieldByName(keyValue, "key"))
 	valueNode := fieldByName(keyValue, "value")
 	var hasCollections bool
+	var hasKeyOnlyMap bool
 	var invalidList bool
 	forEachNodeOf("value", valueNode, func(name string, child Node) {
 		hasCollections = hasCollections || isList(child) || isMap(child)
+		if isMap(child) {
+			mapNode := child
+			if child.Repeated() {
+				mapNode = Required(child)
+			}
+			entry := lookupMapKeyValue(mapNode)
+			hasKeyOnlyMap = hasKeyOnlyMap || entry != nil && len(entry.Fields()) == 1
+		}
 		if isList(child) {
 			_, _, ok := listLogicalElement(child, name)
 			invalidList = invalidList || !ok
@@ -992,6 +1001,16 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 		return nextColumnIndex, (&mapReconstructor{keyValueElem, reconstruct, keyInteger, keyUnsigned, keyBits}).reconstruct
 	}
 
+	// The MAP writer uses this Go-derived schema. Keep physical wrappers in
+	// values containing key-only MAPs so decoded values can be written back.
+	if hasKeyOnlyMap {
+		forEachNodeOf("value", valueNode, func(_ string, child Node) {
+			if isMap(child) {
+				mapKeyValueOf(Required(child))
+			}
+		})
+		valueNode = fieldByName(keyValueSchema, "value")
+	}
 	keyNode := fieldByName(keyValue, "key")
 	valueColumnIndex, reconstructKey := reconstructFuncOf(columnIndex, keyNode, "key")
 	nextColumnIndex, reconstructValue := reconstructFuncOf(valueColumnIndex, valueNode, "value")

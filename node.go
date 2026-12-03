@@ -515,6 +515,13 @@ func listElementOf(node Node) Node {
 }
 
 func mapKeyValueOf(node Node) Node {
+	if keyValue := lookupMapKeyValue(node); keyValue != nil {
+		return keyValue
+	}
+	panic("node with logical type MAP is not composed of a repeated .key_value group (or .map group) with a required key field and, if present, a value field")
+}
+
+func lookupMapKeyValue(node Node) Node {
 	if !node.Leaf() && (node.Required() || node.Optional()) {
 		for _, kv_name := range []string{"key_value", "map"} {
 			if keyValue := fieldByName(node, kv_name); keyValue != nil && !keyValue.Leaf() && keyValue.Repeated() {
@@ -526,7 +533,7 @@ func mapKeyValueOf(node Node) Node {
 			}
 		}
 	}
-	panic("node with logical type MAP is not composed of a repeated .key_value group (or .map group) with a required key field and, if present, a value field")
+	return nil
 }
 
 // canWriteKeyOnlyMapKey excludes nested MAPs whose Go-type round trip loses
