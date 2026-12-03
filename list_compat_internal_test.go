@@ -2,10 +2,12 @@ package parquet
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -1080,5 +1082,90 @@ func TestConvertMissingFieldInNonComparableList(t *testing.T) {
 	want := []Row{{Int32Value(0).Level(0, 1, 0)}}
 	if !reflect.DeepEqual(rows, want) {
 		t.Fatalf("got %v, want %v", rows, want)
+	}
+}
+
+func TestKeyOnlyMapNestedCollections(t *testing.T) {
+	t.Run("matching Go schema", func(t *testing.T) {
+		type row struct {
+			Key map[string]map[string]int32 `parquet:"key"`
+		}
+		key := SchemaOf(row{}).Fields()[0]
+		schema := NewSchema("schema", Group{"m": mapNode{Group{"key_value": Repeated(Group{"key": key})}}})
+		want := []any{map[string]any{"m": []any{map[string]any{"outer": map[string]any{"inner": int32(5)}}}}}
+		var buf bytes.Buffer
+		w := NewGenericWriter[any](&buf, schema)
+		if _, err := w.Write(want); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if got := readGeneric[any](t, openTestFile(t, buf.Bytes())); !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %#v, want %#v", got, want)
+		}
+	})
+	for _, test := range []struct {
+		name string
+		key  Node
+		row  Row
+		want any
+	}{
+		{"list value", Map(String(), List(Int(32))), Row{
+			ByteArrayValue([]byte("inner")).Level(0, 2, 0),
+			Int32Value(2).Level(0, 3, 1),
+			Int32Value(3).Level(3, 3, 1),
+		}, map[string]any{"inner": []any{int32(2), int32(3)}}},
+		{"group key", Group{"nested": Map(String(), List(Int(32)))}, Row{
+			ByteArrayValue([]byte("inner")).Level(0, 2, 0),
+			Int32Value(2).Level(0, 3, 1),
+			Int32Value(3).Level(3, 3, 1),
+		}, map[string]any{"nested": map[string]any{"inner": []any{int32(2), int32(3)}}}},
+		{"map value", Map(String(), Map(String(), Int(32))), Row{
+			ByteArrayValue([]byte("outer")).Level(0, 2, 0),
+			ByteArrayValue([]byte("inner")).Level(0, 3, 1),
+			Int32Value(5).Level(0, 3, 2),
+		}, map[string]any{"outer": map[string]any{"inner": int32(5)}}},
+	} {
+		for _, entry := range []string{"key_value", "map"} {
+			for _, optional := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/optional=%t", test.name, entry, optional), func(t *testing.T) {
+					var node Node = mapNode{Group{entry: Repeated(Group{"key": test.key})}}
+					row := test.row.Clone()
+					if optional {
+						node = Optional(node)
+						for i := range row {
+							row[i].definitionLevel++
+						}
+					}
+					root := Group{"m": node}
+					file := writeTestFile(t, root, []Row{row})
+					want := map[string]any{"m": []any{test.want}}
+					if got := readGeneric[any](t, file); !reflect.DeepEqual(got, []any{want}) {
+						t.Fatalf("read got %#v, want %#v", got, want)
+					}
+					// These key schemas are readable, but the MAP writer's
+					// Go-type round trip cannot preserve their nested values.
+					for _, op := range []string{"deconstruct", "write"} {
+						t.Run(op, func(t *testing.T) {
+							defer func() {
+								if err := recover(); err == nil || !strings.Contains(fmt.Sprint(err), "unsupported nested MAP schema") {
+									t.Errorf("%s: got %v, want unsupported nested MAP schema", op, err)
+								}
+							}()
+							if op == "deconstruct" {
+								file.Schema().Deconstruct(nil, want)
+							} else {
+								w := NewGenericWriter[any](io.Discard, file.Schema())
+								defer w.Close()
+								if _, err := w.Write([]any{want}); err != nil {
+									t.Fatal(err)
+								}
+							}
+						})
+					}
+				})
+			}
+		}
 	}
 }
