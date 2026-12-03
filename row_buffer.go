@@ -192,7 +192,7 @@ func (buf *RowBuffer[T]) WriteRows(rows []Row) (int, error) {
 		for j := 1; j < len(row); j++ {
 			if row[j-1].columnIndex < row[j].columnIndex {
 				slices.SortStableFunc(row, func(a, b Value) int {
-					return a.Column() - b.Column()
+					return int(b.columnIndex) - int(a.columnIndex)
 				})
 				break
 			}
