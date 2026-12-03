@@ -1851,22 +1851,32 @@ func TestPrimitiveTypesBypassJSON(t *testing.T) {
 	})
 }
 
+type mapWithListValueRecord struct {
+	ID  int64               `parquet:"id"`
+	Map map[string][]string `parquet:"map" parquet-value:",list"`
+}
+
+func mapWithListValues() []mapWithListValueRecord {
+	return []mapWithListValueRecord{
+		{ID: 1, Map: map[string][]string{
+			"fruits":     {"apple", "banana", "cherry"},
+			"vegetables": {"carrot", "potato"},
+		}},
+		{ID: 2, Map: map[string][]string{"colors": {"red", "green", "blue"}}},
+	}
+}
+
 // TestMapWithListValue tests that maps with slice values using the parquet-value list tag
 // can be written and read correctly. This is a regression test for issues #267 and #268.
 // Issue #267: panic when writing a map with parquet-value:",list" tag
 // Issue #268: panic when reading a map with slice values from a LIST schema
 func TestMapWithListValue(t *testing.T) {
-	type Record struct {
-		ID  int64               `parquet:"id"`
-		Map map[string][]string `parquet:"map" parquet-value:",list"`
-	}
-
 	t.Run("WriteNilMap", func(t *testing.T) {
 		// This reproduced the panic from issue #267
-		record := Record{ID: 1, Map: nil}
+		record := mapWithListValueRecord{ID: 1, Map: nil}
 		buf := new(bytes.Buffer)
-		writer := NewGenericWriter[Record](buf)
-		_, err := writer.Write([]Record{record})
+		writer := NewGenericWriter[mapWithListValueRecord](buf)
+		_, err := writer.Write([]mapWithListValueRecord{record})
 		if err != nil {
 			t.Fatalf("failed to write record with nil map: %v", err)
 		}
@@ -1876,10 +1886,10 @@ func TestMapWithListValue(t *testing.T) {
 	})
 
 	t.Run("WriteEmptyMap", func(t *testing.T) {
-		record := Record{ID: 1, Map: map[string][]string{}}
+		record := mapWithListValueRecord{ID: 1, Map: map[string][]string{}}
 		buf := new(bytes.Buffer)
-		writer := NewGenericWriter[Record](buf)
-		_, err := writer.Write([]Record{record})
+		writer := NewGenericWriter[mapWithListValueRecord](buf)
+		_, err := writer.Write([]mapWithListValueRecord{record})
 		if err != nil {
 			t.Fatalf("failed to write record with empty map: %v", err)
 		}
@@ -1889,24 +1899,10 @@ func TestMapWithListValue(t *testing.T) {
 	})
 
 	t.Run("WriteAndReadMap", func(t *testing.T) {
-		original := []Record{
-			{
-				ID: 1,
-				Map: map[string][]string{
-					"fruits":     {"apple", "banana", "cherry"},
-					"vegetables": {"carrot", "potato"},
-				},
-			},
-			{
-				ID: 2,
-				Map: map[string][]string{
-					"colors": {"red", "green", "blue"},
-				},
-			},
-		}
+		original := mapWithListValues()
 
 		buf := new(bytes.Buffer)
-		writer := NewGenericWriter[Record](buf)
+		writer := NewGenericWriter[mapWithListValueRecord](buf)
 		if _, err := writer.Write(original); err != nil {
 			t.Fatalf("failed to write: %v", err)
 		}
@@ -1915,7 +1911,7 @@ func TestMapWithListValue(t *testing.T) {
 		}
 
 		// This reproduced the panic from issue #268
-		result, err := Read[Record](bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+		result, err := Read[mapWithListValueRecord](bytes.NewReader(buf.Bytes()), int64(buf.Len()))
 		if err != nil {
 			t.Fatalf("failed to read: %v", err)
 		}
@@ -1935,7 +1931,7 @@ func TestMapWithListValue(t *testing.T) {
 	})
 
 	t.Run("WriteMapWithEmptySliceValue", func(t *testing.T) {
-		record := Record{
+		record := mapWithListValueRecord{
 			ID: 1,
 			Map: map[string][]string{
 				"empty": {},
@@ -1943,15 +1939,15 @@ func TestMapWithListValue(t *testing.T) {
 			},
 		}
 		buf := new(bytes.Buffer)
-		writer := NewGenericWriter[Record](buf)
-		if _, err := writer.Write([]Record{record}); err != nil {
+		writer := NewGenericWriter[mapWithListValueRecord](buf)
+		if _, err := writer.Write([]mapWithListValueRecord{record}); err != nil {
 			t.Fatalf("failed to write: %v", err)
 		}
 		if err := writer.Close(); err != nil {
 			t.Fatalf("failed to close writer: %v", err)
 		}
 
-		result, err := Read[Record](bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+		result, err := Read[mapWithListValueRecord](bytes.NewReader(buf.Bytes()), int64(buf.Len()))
 		if err != nil {
 			t.Fatalf("failed to read: %v", err)
 		}
@@ -1963,6 +1959,50 @@ func TestMapWithListValue(t *testing.T) {
 			t.Errorf("map mismatch\nexpected: %v\ngot: %v", record.Map, result[0].Map)
 		}
 	})
+}
+
+func BenchmarkReadMapWithListValue(b *testing.B) {
+	input := make([]mapWithListValueRecord, 1024)
+	samples := mapWithListValues()
+	for i := range input {
+		input[i] = samples[i%len(samples)]
+	}
+	var data bytes.Buffer
+	w := NewGenericWriter[mapWithListValueRecord](&data)
+	if _, err := w.Write(input); err != nil {
+		b.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		b.Fatal(err)
+	}
+	r := NewGenericReader[mapWithListValueRecord](bytes.NewReader(data.Bytes()))
+	defer r.Close()
+	rows := make([]mapWithListValueRecord, 128)
+	read := func(check bool) {
+		r.Reset()
+		count := 0
+		for {
+			n, err := r.Read(rows)
+			if check && !reflect.DeepEqual(rows[:n], input[count:count+n]) {
+				b.Fatal("read values differ from input")
+			}
+			count += n
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+		if count != len(input) {
+			b.Fatalf("read %d rows, want %d", count, len(input))
+		}
+	}
+	read(true)
+	b.ReportAllocs()
+	for b.Loop() {
+		read(false)
+	}
 }
 
 func TestColumnBufferNumericStringConversion(t *testing.T) {

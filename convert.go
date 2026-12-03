@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"reflect"
 	"strconv"
 	"time"
 
@@ -386,7 +387,11 @@ func Convert(to, from Node) (conv Conversion, err error) {
 	// the "list"/"element" paths of a Go schema. Resolve them before the
 	// missing-column path, which would otherwise copy the sibling levels and
 	// replace the values with zeros.
-	var normalized normalizedLists
+	var normalized normalizedCollections
+	var mapListTarget Node
+	var mapListMapping columnMappingGroup
+	var mapListColumns [][]string
+	mapListsReady := false
 
 	// Helper function to get or build field map for a node
 	getFieldMap := func(cache map[Node]map[string]Field, node Node) map[string]Field {
@@ -402,6 +407,43 @@ func Convert(to, from Node) (conv Conversion, err error) {
 		return fieldMap
 	}
 
+	getField := func(cache map[Node]map[string]Field, node Node, name string) Field {
+		if reflect.TypeOf(node).Kind() != reflect.Pointer && !reflect.ValueOf(node).Comparable() {
+			return fieldByName(node, name)
+		}
+		return getFieldMap(cache, node)[name]
+	}
+
+	// Only a repeated Go value below a MAP can need the LIST-shaped target.
+	// Missing fields elsewhere must not trigger a traversal of both schemas.
+	needsMapListTarget := func(path columnPath) bool {
+		var target Node = to
+		inMap := false
+		for i := 0; ; i++ {
+			inMap = inMap || (!target.Leaf() && isMap(target))
+			if inMap && target.Repeated() {
+				source, mapping := normalized.root, normalized.mapping
+				if mapping.descend(path[:i]) == nil {
+					return false
+				}
+				for _, name := range path[:i] {
+					source = getField(sourceFieldCache, source, name)
+					if source == nil {
+						break
+					}
+				}
+				if source != nil && isList(source) {
+					_, _, ok := listLogicalElement(source, "")
+					return ok
+				}
+			}
+			if i == len(path) || target.Leaf() || (!inMap && i+1 == len(path)) {
+				return false
+			}
+			target = getField(targetFieldCache, target, path[i])
+		}
+	}
+
 	for i, path := range targetColumns {
 		if cc, ok := variantColumns[i]; ok {
 			columns[i] = cc
@@ -410,11 +452,30 @@ func Convert(to, from Node) (conv Conversion, err error) {
 
 		targetColumn := targetMapping.lookup(path)
 		sourceColumn := sourceMapping.lookup(path)
+		targetRoot := to
 		sourceRoot := from
 		if sourceColumn.node == nil {
 			if col, root, found := normalized.lookup(from, path); found {
 				sourceColumn = col
 				sourceRoot = root
+			} else {
+				if !mapListsReady && normalized.root != nil && targetColumn.maxRepetitionLevel > 0 && needsMapListTarget(path) {
+					mapListsReady = true
+					if root := mapListConversionTarget(to, normalized.root, false); root != to {
+						mapListTarget = root
+						mapListMapping, mapListColumns = columnMappingOf(root)
+					}
+				}
+				if mapListTarget != nil {
+					targetRoot = mapListTarget
+					path = mapListColumns[i]
+					targetColumn = mapListMapping.lookup(path)
+					sourceColumn = sourceMapping.lookup(path)
+					if col, root, found := normalized.lookup(from, path); found {
+						sourceColumn = col
+						sourceRoot = root
+					}
+				}
 			}
 		}
 
@@ -432,7 +493,7 @@ func Convert(to, from Node) (conv Conversion, err error) {
 			targetDefinitionLevel := byte(0)
 			sourceRepetitionLevel := byte(0)
 			sourceDefinitionLevel := byte(0)
-			targetNode := to
+			targetNode := targetRoot
 			sourceNode := sourceRoot
 
 			levelsOK := true
@@ -496,7 +557,24 @@ func Convert(to, from Node) (conv Conversion, err error) {
 		var missing *missingProjection
 		sourceIndex := -1
 		if isMissingColumn {
-			missing, sourceIndex = missingProjectionOf(to, from, path, targetColumn, sourceMapping)
+			missingRoot, missingMapping := from, sourceMapping
+			if normalized.root != nil {
+				// Use the layout matching the longest parent path. Explicit
+				// legacy targets still need the original repetition boundaries.
+				original, standard := sourceMapping, normalized.mapping
+				for _, name := range path[:len(path)-1] {
+					original, _ = original[name].(columnMappingGroup)
+					standard, _ = standard[name].(columnMappingGroup)
+					if standard == nil {
+						break
+					}
+					if original == nil {
+						missingRoot, missingMapping = normalized.root, normalized.mapping
+						break
+					}
+				}
+			}
+			missing, sourceIndex = missingProjectionOf(targetRoot, missingRoot, path, targetColumn, missingMapping)
 		} else {
 			sourceIndex = int(sourceColumn.columnIndex)
 		}

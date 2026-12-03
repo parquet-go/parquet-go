@@ -603,6 +603,23 @@ func TestReconstructMapInInterface(t *testing.T) {
 	if len(reconstructedMap) != 0 {
 		t.Errorf("expected empty map, got %#v", reconstructedMap)
 	}
+
+	t.Run("nested Go value", func(t *testing.T) {
+		type mapValue struct {
+			Names []string `parquet:",list"`
+		}
+		value := mapValue{Names: []string{"first", "second"}}
+		type record struct{ M map[string]mapValue }
+		schema := parquet.SchemaOf(record{})
+		row := schema.Deconstruct(nil, record{M: map[string]mapValue{"key": value}})
+		var result S
+		if err := schema.Reconstruct(&result, row); err != nil {
+			t.Fatal(err)
+		}
+		if want := map[string]any{"key": value}; !reflect.DeepEqual(result.M, want) {
+			t.Errorf("got %#v, want %#v", result.M, want)
+		}
+	})
 }
 
 func TestReconstructMapReuse(t *testing.T) {

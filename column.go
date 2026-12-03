@@ -194,6 +194,10 @@ func (c *Column) GoType() reflect.Type { return goTypeOf(c) }
 // Value returns the sub-value in base for the child column at the given
 // index.
 func (c *Column) Value(base reflect.Value) reflect.Value {
+	if base.Kind() != reflect.Map {
+		field := groupField{name: c.schema.Name}
+		return field.Value(base)
+	}
 	return base.MapIndex(reflect.ValueOf(&c.schema.Name).Elem())
 }
 
