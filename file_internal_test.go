@@ -1110,3 +1110,294 @@ func readPageColumn[T any](t *testing.T, pages *FilePages, value func(Value) T) 
 		Release(page)
 	}
 }
+
+type recordedRead struct {
+	off int64
+	n   int
+}
+
+type recordingReaderAt struct {
+	reader io.ReaderAt
+	reads  []recordedRead
+	errAt  func(off int64, n int) (int, error)
+}
+
+func (r *recordingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	r.reads = append(r.reads, recordedRead{off: off, n: len(p)})
+	if r.errAt != nil {
+		return r.errAt(off, len(p))
+	}
+	return r.reader.ReadAt(p, off)
+}
+
+func TestOptimisticFileReaderAt(t *testing.T) {
+	data := []byte("0123456789abcdefghij") // 20 bytes
+	const offset = 12
+
+	newReader := func() (*optimisticFileReaderAt, *recordingReaderAt) {
+		rec := &recordingReaderAt{reader: bytes.NewReader(data)}
+		return &optimisticFileReaderAt{
+			reader: rec,
+			offset: offset,
+			footer: data[offset:],
+		}, rec
+	}
+
+	t.Run("inside footer", func(t *testing.T) {
+		r, rec := newReader()
+		buf := make([]byte, 4)
+		n, err := r.ReadAt(buf, 14)
+		if err != nil || n != 4 || string(buf) != "efgh" {
+			t.Fatalf("ReadAt = (%d, %q, %v), want (4, %q, nil)", n, buf, err, "efgh")
+		}
+		if len(rec.reads) != 0 {
+			t.Fatalf("underlying reads = %v, want none", rec.reads)
+		}
+	})
+
+	t.Run("inside footer past eof", func(t *testing.T) {
+		r, rec := newReader()
+		buf := make([]byte, 8)
+		n, err := r.ReadAt(buf, 16)
+		if err != io.EOF || n != 4 || string(buf[:n]) != "ghij" {
+			t.Fatalf("ReadAt = (%d, %q, %v), want (4, %q, io.EOF)", n, buf[:n], err, "ghij")
+		}
+		if len(rec.reads) != 0 {
+			t.Fatalf("underlying reads = %v, want none", rec.reads)
+		}
+	})
+
+	t.Run("at or past eof", func(t *testing.T) {
+		r, rec := newReader()
+		buf := make([]byte, 4)
+		for _, off := range []int64{20, 25} {
+			n, err := r.ReadAt(buf, off)
+			if err != io.EOF || n != 0 {
+				t.Fatalf("ReadAt(off=%d) = (%d, %v), want (0, io.EOF)", off, n, err)
+			}
+		}
+		if len(rec.reads) != 0 {
+			t.Fatalf("underlying reads = %v, want none", rec.reads)
+		}
+	})
+
+	t.Run("before footer", func(t *testing.T) {
+		r, rec := newReader()
+		buf := make([]byte, 8)
+		n, err := r.ReadAt(buf, 4)
+		if err != nil || n != 8 || string(buf) != "456789ab" {
+			t.Fatalf("ReadAt = (%d, %q, %v), want (8, %q, nil)", n, buf, err, "456789ab")
+		}
+		wantReads := []recordedRead{{off: 4, n: 8}}
+		if len(rec.reads) != 1 || rec.reads[0] != wantReads[0] {
+			t.Fatalf("underlying reads = %v, want %v", rec.reads, wantReads)
+		}
+	})
+
+	t.Run("straddling offset within eof", func(t *testing.T) {
+		r, rec := newReader()
+		buf := make([]byte, 10)
+		n, err := r.ReadAt(buf, 8)
+		if err != nil || n != 10 || string(buf) != "89abcdefgh" {
+			t.Fatalf("ReadAt = (%d, %q, %v), want (10, %q, nil)", n, buf, err, "89abcdefgh")
+		}
+		wantReads := []recordedRead{{off: 8, n: 4}}
+		if len(rec.reads) != 1 || rec.reads[0] != wantReads[0] {
+			t.Fatalf("underlying reads = %v, want %v", rec.reads, wantReads)
+		}
+	})
+
+	t.Run("straddling offset past eof", func(t *testing.T) {
+		r, rec := newReader()
+		buf := make([]byte, 16)
+		n, err := r.ReadAt(buf, 8)
+		if err != io.EOF || n != 12 || string(buf[:n]) != "89abcdefghij" {
+			t.Fatalf("ReadAt = (%d, %q, %v), want (12, %q, io.EOF)", n, buf[:n], err, "89abcdefghij")
+		}
+		wantReads := []recordedRead{{off: 8, n: 4}}
+		if len(rec.reads) != 1 || rec.reads[0] != wantReads[0] {
+			t.Fatalf("underlying reads = %v, want %v", rec.reads, wantReads)
+		}
+	})
+
+	t.Run("straddling offset underlying error", func(t *testing.T) {
+		sentinel := errors.New("disk read failed")
+		rec := &recordingReaderAt{
+			errAt: func(off int64, n int) (int, error) {
+				return 2, sentinel
+			},
+		}
+		r := &optimisticFileReaderAt{
+			reader: rec,
+			offset: offset,
+			footer: data[offset:],
+		}
+		buf := bytes.Repeat([]byte{'X'}, 10)
+		n, err := r.ReadAt(buf, 8)
+		if !errors.Is(err, sentinel) || n != 2 {
+			t.Fatalf("ReadAt = (%d, %v), want (2, %v)", n, err, sentinel)
+		}
+		if string(buf[4:]) != "XXXXXX" {
+			t.Fatalf("suffix buffer was modified on error: %q", buf[4:])
+		}
+	})
+
+	t.Run("negative offset", func(t *testing.T) {
+		r, rec := newReader()
+		buf := make([]byte, 4)
+		_, err := r.ReadAt(buf, -1)
+		if err == nil {
+			t.Fatal("ReadAt(off=-1) = nil, want error")
+		}
+		wantReads := []recordedRead{{off: -1, n: 4}}
+		if len(rec.reads) != 1 || rec.reads[0] != wantReads[0] {
+			t.Fatalf("underlying reads = %v, want %v", rec.reads, wantReads)
+		}
+	})
+}
+
+type sectionRange struct {
+	set    bool
+	offset int64
+	length int64
+}
+
+type sectionRecordingReaderAt struct {
+	reader       io.ReaderAt
+	reads        []recordedRead
+	magicFooter  sectionRange
+	footer       sectionRange
+	columnIndex  sectionRange
+	offsetIndex  sectionRange
+	bloomFilters []sectionRange
+}
+
+func (r *sectionRecordingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	r.reads = append(r.reads, recordedRead{off: off, n: len(p)})
+	return r.reader.ReadAt(p, off)
+}
+
+func (r *sectionRecordingReaderAt) SetMagicFooterSection(offset, length int64) {
+	r.magicFooter = sectionRange{set: true, offset: offset, length: length}
+}
+
+func (r *sectionRecordingReaderAt) SetFooterSection(offset, length int64) {
+	r.footer = sectionRange{set: true, offset: offset, length: length}
+}
+
+func (r *sectionRecordingReaderAt) SetColumnIndexSection(offset, length int64) {
+	r.columnIndex = sectionRange{set: true, offset: offset, length: length}
+}
+
+func (r *sectionRecordingReaderAt) SetOffsetIndexSection(offset, length int64) {
+	r.offsetIndex = sectionRange{set: true, offset: offset, length: length}
+}
+
+func (r *sectionRecordingReaderAt) SetBloomFilterSection(offset, length int64) {
+	r.bloomFilters = append(r.bloomFilters, sectionRange{set: true, offset: offset, length: length})
+}
+
+func TestOpenFileOptimisticReadSectionHooksAndSuffixReuse(t *testing.T) {
+	type row struct {
+		ID   int64  `parquet:"id"`
+		Name string `parquet:"name"`
+	}
+
+	var buf bytes.Buffer
+	w := NewGenericWriter[row](&buf,
+		PageBufferSize(64),
+		BloomFilters(SplitBlockFilter(10, "name")),
+	)
+	for i := range 200 {
+		if _, err := w.Write([]row{{ID: int64(i), Name: "value"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data := buf.Bytes()
+	size := int64(len(data))
+
+	baseline := &sectionRecordingReaderAt{reader: bytes.NewReader(data)}
+	if _, err := OpenFile(baseline, size, SkipMagicBytes(true)); err != nil {
+		t.Fatalf("baseline OpenFile: %v", err)
+	}
+	if !baseline.magicFooter.set || !baseline.footer.set || !baseline.columnIndex.set || !baseline.offsetIndex.set || len(baseline.bloomFilters) == 0 {
+		t.Fatalf("expected all sections to be recorded in baseline: magic=%+v footer=%+v colIdx=%+v offIdx=%+v bloom=%+v",
+			baseline.magicFooter, baseline.footer, baseline.columnIndex, baseline.offsetIndex, baseline.bloomFilters)
+	}
+
+	// Pick buffer sizes that exercise:
+	// 1. Entire file covered by optimistic read (footer + indexes + bloom filter all in buffer).
+	// 2. Partial footer coverage (footer fallback straddles optimistic offset).
+	// 3. Partial column-index coverage (footer in buffer, column index straddles optimistic offset).
+	partialFooterBuf := int(baseline.footer.length/2) + 8
+	if partialFooterBuf <= 8 || int64(partialFooterBuf) >= baseline.footer.length+8 {
+		t.Fatalf("unexpected footer length %d for partial footer test", baseline.footer.length)
+	}
+	partialColIdxBuf := int(size - (baseline.columnIndex.offset + baseline.columnIndex.length/2))
+	if partialColIdxBuf <= int(baseline.footer.length+8) || int64(partialColIdxBuf) >= size {
+		t.Fatalf("unexpected column index layout: colIdx=%+v size=%d", baseline.columnIndex, size)
+	}
+
+	cases := []struct {
+		name           string
+		readBufferSize int
+	}{
+		{name: "full_file_buffer", readBufferSize: int(size)},
+		{name: "partial_footer_buffer", readBufferSize: partialFooterBuf},
+		{name: "partial_column_index_buffer", readBufferSize: partialColIdxBuf},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &sectionRecordingReaderAt{reader: bytes.NewReader(data)}
+			f, err := OpenFile(rec, size,
+				OptimisticRead(true),
+				SkipMagicBytes(true),
+				ReadBufferSize(tc.readBufferSize),
+			)
+			if err != nil {
+				t.Fatalf("OpenFile: %v", err)
+			}
+
+			if rec.magicFooter != baseline.magicFooter {
+				t.Errorf("SetMagicFooterSection = %+v, want %+v", rec.magicFooter, baseline.magicFooter)
+			}
+			if rec.footer != baseline.footer {
+				t.Errorf("SetFooterSection = %+v, want %+v", rec.footer, baseline.footer)
+			}
+			if rec.columnIndex != baseline.columnIndex {
+				t.Errorf("SetColumnIndexSection = %+v, want %+v", rec.columnIndex, baseline.columnIndex)
+			}
+			if rec.offsetIndex != baseline.offsetIndex {
+				t.Errorf("SetOffsetIndexSection = %+v, want %+v", rec.offsetIndex, baseline.offsetIndex)
+			}
+			if len(rec.bloomFilters) != len(baseline.bloomFilters) || rec.bloomFilters[0] != baseline.bloomFilters[0] {
+				t.Errorf("SetBloomFilterSection = %+v, want %+v", rec.bloomFilters, baseline.bloomFilters)
+			}
+
+			// First read is the optimistic tail read [optimisticOffset, size).
+			optimisticOffset := size - int64(tc.readBufferSize)
+			if len(rec.reads) == 0 || rec.reads[0] != (recordedRead{off: optimisticOffset, n: tc.readBufferSize}) {
+				t.Fatalf("first read = %v, want {off:%d n:%d}", rec.reads, optimisticOffset, tc.readBufferSize)
+			}
+			// No subsequent read should re-read bytes already fetched in [optimisticOffset, size).
+			for i, rd := range rec.reads[1:] {
+				if rd.off+int64(rd.n) > optimisticOffset {
+					t.Errorf("read[%d] = {off:%d n:%d} overlaps already-fetched tail starting at %d",
+						i+1, rd.off, rd.n, optimisticOffset)
+				}
+			}
+
+			// Sanity-check that opened metadata, page indexes, and rows are intact.
+			if got := f.NumRows(); got != 200 {
+				t.Errorf("NumRows() = %d, want 200", got)
+			}
+			if len(f.ColumnIndexes()) != 2 || len(f.OffsetIndexes()) != 2 {
+				t.Errorf("page indexes = (%d, %d), want (2, 2)", len(f.ColumnIndexes()), len(f.OffsetIndexes()))
+			}
+		})
+	}
+}
