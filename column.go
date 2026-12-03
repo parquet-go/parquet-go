@@ -410,8 +410,13 @@ func (cl *columnLoader) open(file *File, metadata *format.FileMetaData, columnIn
 		}
 
 		if cl.columnOrderIndex < len(metadata.ColumnOrders) {
-			if !c.ignoreOrder {
-				c.order = &metadata.ColumnOrders[cl.columnOrderIndex]
+			order := &metadata.ColumnOrders[cl.columnOrderIndex]
+			if _, ok := order.Value.(*format.TypeDefinedOrder); !ok {
+				// The Parquet spec requires ignoring min/max statistics when
+				// a column uses a ColumnOrder the reader does not support.
+				c.ignoreOrder = true
+			} else if !c.ignoreOrder {
+				c.order = order
 			}
 			cl.columnOrderIndex++
 		}
