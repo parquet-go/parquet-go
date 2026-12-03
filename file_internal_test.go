@@ -1344,10 +1344,47 @@ func TestOpenFileOptimisticReadSectionHooksAndSuffixReuse(t *testing.T) {
 	cases := []struct {
 		name           string
 		readBufferSize int
+		checkReads     func(t *testing.T, optimisticOffset int64, reads []recordedRead)
 	}{
-		{name: "full_file_buffer", readBufferSize: int(size)},
-		{name: "partial_footer_buffer", readBufferSize: partialFooterBuf},
-		{name: "partial_column_index_buffer", readBufferSize: partialColIdxBuf},
+		{
+			name:           "full_file_buffer",
+			readBufferSize: int(size),
+			checkReads: func(t *testing.T, optimisticOffset int64, reads []recordedRead) {
+				// All sections (footer, column index, offset index, bloom filter)
+				// are served from the single optimistic read with no follow-up reads.
+				if len(reads) != 1 {
+					t.Errorf("reads = %v, want only the single optimistic read", reads)
+				}
+			},
+		},
+		{
+			name:           "partial_footer_buffer",
+			readBufferSize: partialFooterBuf,
+			checkReads: func(t *testing.T, optimisticOffset int64, reads []recordedRead) {
+				wantFooterPrefix := recordedRead{
+					off: baseline.footer.offset,
+					n:   int(optimisticOffset - baseline.footer.offset),
+				}
+				if len(reads) < 2 || reads[1] != wantFooterPrefix {
+					t.Errorf("footer fallback read = %v, want %+v", reads[1:], wantFooterPrefix)
+				}
+			},
+		},
+		{
+			name:           "partial_column_index_buffer",
+			readBufferSize: partialColIdxBuf,
+			checkReads: func(t *testing.T, optimisticOffset int64, reads []recordedRead) {
+				// Footer and offset index are fully inside the optimistic buffer;
+				// the first follow-up read must be the unbuffered column-index prefix.
+				wantColIdxPrefix := recordedRead{
+					off: baseline.columnIndex.offset,
+					n:   int(optimisticOffset - baseline.columnIndex.offset),
+				}
+				if len(reads) < 2 || reads[1] != wantColIdxPrefix {
+					t.Errorf("column index read = %v, want first follow-up %+v", reads[1:], wantColIdxPrefix)
+				}
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -1383,6 +1420,7 @@ func TestOpenFileOptimisticReadSectionHooksAndSuffixReuse(t *testing.T) {
 			if len(rec.reads) == 0 || rec.reads[0] != (recordedRead{off: optimisticOffset, n: tc.readBufferSize}) {
 				t.Fatalf("first read = %v, want {off:%d n:%d}", rec.reads, optimisticOffset, tc.readBufferSize)
 			}
+			tc.checkReads(t, optimisticOffset, rec.reads)
 			// No subsequent read should re-read bytes already fetched in [optimisticOffset, size).
 			for i, rd := range rec.reads[1:] {
 				if rd.off+int64(rd.n) > optimisticOffset {
