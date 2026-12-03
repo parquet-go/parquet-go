@@ -6,11 +6,125 @@ import (
 	"encoding/json"
 	"io"
 	"math/rand"
+	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/parquet-go/parquet-go/encoding/thrift"
 	"github.com/parquet-go/parquet-go/format"
 )
+
+func TestWriterOffsetIndexUnencodedByteArraySizes(t *testing.T) {
+	type record struct {
+		Plain *string `parquet:"plain,optional"`
+		Dict  *string `parquet:"dict,optional,dict"`
+		Fixed [2]byte `parquet:"fixed"`
+	}
+	a, accent, emoji, chinese, empty, b := "a", "é", "🙂", "中文", "", "b"
+	groups := [][][]*string{
+		{{&a, &accent, &a}, {nil, nil}, {&emoji, &empty}},
+		{{&chinese, &chinese}, {nil, &b}, {&empty}},
+	}
+	wantSizes := [][]int64{{4, 0, 4}, {12, 1, 0}}
+
+	var encoded bytes.Buffer
+	writer := NewGenericWriter[record](&encoded)
+	var allRows []record
+	for _, pages := range groups {
+		for _, values := range pages {
+			rows := make([]record, 0, len(values))
+			for _, value := range values {
+				rows = append(rows, record{Plain: value, Dict: value, Fixed: [2]byte{'o', 'k'}})
+			}
+			if _, err := writer.Write(rows); err != nil {
+				t.Fatal(err)
+			}
+			for _, column := range writer.ColumnWriters() {
+				if err := column.Flush(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			allRows = append(allRows, rows...)
+		}
+		if err := writer.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(t *testing.T, output *bytes.Buffer, wantPageSizes [][]int64) *File {
+		t.Helper()
+		file, err := OpenFile(bytes.NewReader(output.Bytes()), int64(output.Len()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotRows, err := Read[record](bytes.NewReader(output.Bytes()), int64(output.Len()))
+		if err != nil || !reflect.DeepEqual(gotRows, allRows) {
+			t.Fatalf("round trip returned %d rows, want %d: %v", len(gotRows), len(allRows), err)
+		}
+		if got := len(file.Metadata().RowGroups); got != len(groups) {
+			t.Fatalf("got %d row groups, want %d", got, len(groups))
+		}
+		for g, group := range file.Metadata().RowGroups {
+			for col, chunk := range group.Columns {
+				name := chunk.MetaData.PathInSchema[0]
+				index := file.OffsetIndexes()[g*len(group.Columns)+col]
+				if len(index.PageLocations) != len(groups[g]) {
+					t.Fatalf("row group %d column %s: got %d page locations, want %d", g, name, len(index.PageLocations), len(groups[g]))
+				}
+				var firstRow int64
+				for page, location := range index.PageLocations {
+					if location.FirstRowIndex != firstRow {
+						t.Errorf("row group %d column %s page %d: first row = %d, want %d", g, name, page, location.FirstRowIndex, firstRow)
+					}
+					firstRow += int64(len(groups[g][page]))
+				}
+				got := index.UnencodedByteArrayDataBytes
+				if chunk.MetaData.Type != format.ByteArray {
+					if got != nil {
+						t.Errorf("row group %d column %s: got byte sizes %v, want unset", g, name, got)
+					}
+					continue
+				}
+				want := wantPageSizes[g]
+				if !slices.Equal(got, want) || want == nil && got != nil {
+					t.Errorf("row group %d column %s: got byte sizes %#v, want %#v", g, name, got, want)
+				}
+				var total int64
+				for _, size := range wantSizes[g] {
+					total += size
+				}
+				if got := chunk.MetaData.SizeStatistics.UnencodedByteArrayDataBytes; got != total {
+					t.Errorf("row group %d column %s: chunk byte size = %d, want %d", g, name, got, total)
+				}
+			}
+		}
+		return file
+	}
+	source := check(t, &encoded, wantSizes)
+
+	// A source written without optional per-page byte counts still has page locations.
+	for i := range len(source.Metadata().RowGroups[1].Columns) {
+		source.OffsetIndexes()[len(source.Metadata().RowGroups[0].Columns)+i].UnencodedByteArrayDataBytes = nil
+	}
+	before := copyPathCounter.Load()
+	var copied bytes.Buffer
+	copyWriter := NewGenericWriter[record](&copied)
+	for _, group := range source.RowGroups() {
+		if _, err := copyWriter.WriteRowGroup(group); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := copyWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := copyPathCounter.Load() - before; got != 6 {
+		t.Fatalf("expected all six column chunks to be copied verbatim, got %d", got)
+	}
+	check(t, &copied, [][]int64{wantSizes[0], nil})
+}
 
 func TestWriterStatistics(t *testing.T) {
 	type Record struct {
