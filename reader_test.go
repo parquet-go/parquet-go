@@ -1345,3 +1345,97 @@ func TestIssue566ByteSliceDecimalRead(t *testing.T) {
 		}
 	})
 }
+
+func TestReadMapWithoutValues(t *testing.T) {
+	defer func() {
+		if err := recover(); err != nil {
+			t.Fatalf("reading key-only MAP panicked: %v", err)
+		}
+	}()
+
+	// parquet-rs 53.2.0 fixture from apache/parquet-testing. PyArrow reads
+	// the MAP without a value field as lists of keys.
+	f, err := os.Open("testdata/map_no_value.parquet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	r := parquet.NewGenericReader[any](f)
+	defer r.Close()
+	want := [][]any{{int32(1), int32(2), int32(3)}, {int32(4), int32(5), int32(6)}, {int32(7), int32(8), int32(9)}}
+	rows := make([]any, len(want))
+	if n, err := r.Read(rows); n != len(want) || (err != nil && err != io.EOF) {
+		t.Fatalf("read: got %d rows, %v; want %d rows", n, err, len(want))
+	}
+	for i, row := range rows {
+		if got := row.(map[string]any)["my_map_no_v"]; !reflect.DeepEqual(got, want[i]) {
+			t.Errorf("row %d keys: got %v, want %v", i, got, want[i])
+		}
+	}
+
+	// Exercise the same schema directly, including its lazy deconstructor.
+	if err := r.SeekToRow(0); err != nil {
+		t.Fatal(err)
+	}
+	raw := make([]parquet.Row, len(want))
+	if n, err := r.ReadRows(raw); n != len(want) || (err != nil && err != io.EOF) {
+		t.Fatalf("read rows: got %d rows, %v; want %d rows", n, err, len(want))
+	}
+	for i, row := range raw {
+		var got any
+		if err := r.Schema().Reconstruct(&got, row); err != nil {
+			t.Fatal(err)
+		}
+		if keys := got.(map[string]any)["my_map_no_v"]; !reflect.DeepEqual(keys, want[i]) {
+			t.Errorf("reconstructed row %d keys: got %v, want %v", i, keys, want[i])
+		}
+	}
+}
+
+func TestKeyOnlyMapRoundTrip(t *testing.T) {
+	f, err := os.Open("testdata/map_no_value.parquet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := parquet.OpenFile(f, info.Size())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keyOnly parquet.Node
+	for _, field := range file.Schema().Fields() {
+		if field.Name() == "my_map_no_v" {
+			keyOnly = field
+		}
+	}
+	for _, optional := range []bool{false, true} {
+		t.Run(fmt.Sprintf("optional=%t", optional), func(t *testing.T) {
+			node := keyOnly
+			if optional {
+				node = parquet.Optional(node)
+			}
+			schema := parquet.NewSchema("keys", parquet.Group{"keys": node})
+			want := []any{
+				map[string]any{"keys": []any{int32(1), int32(2)}},
+				map[string]any{"keys": []any{}},
+				map[string]any{"keys": []any{int32(3)}},
+			}
+			if optional {
+				want = append(want, map[string]any{"keys": nil})
+			}
+			var buf bytes.Buffer
+			w := parquet.NewGenericWriter[any](&buf, schema)
+			if _, err := w.Write(want); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			testReconstructMapReuse[any](t, schema, buf.Bytes(), want)
+		})
+	}
+}
