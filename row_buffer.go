@@ -187,20 +187,22 @@ func (buf *RowBuffer[T]) WriteRows(rows []Row) (int, error) {
 		buf.values = append(buf.values, rows[i]...)
 		end := len(buf.values)
 		row := buf.values[off:end:end]
-		if !slices.IsSortedFunc(row, compareValueColumns) {
-			slices.SortStableFunc(row, compareValueColumns)
-		}
 		buf.alloc.capture(row)
+		// Column scans stop at the first value belonging to a later column.
+		for j := 1; j < len(row); j++ {
+			if row[j-1].columnIndex < row[j].columnIndex {
+				slices.SortStableFunc(row, func(a, b Value) int {
+					return a.Column() - b.Column()
+				})
+				break
+			}
+		}
 		buf.rows = append(buf.rows, row)
 	}
 	if len(rows) > 0 && buf.order.checked {
 		buf.order.invalidate()
 	}
 	return len(rows), nil
-}
-
-func compareValueColumns(a, b Value) int {
-	return a.Column() - b.Column()
 }
 
 type rowBufferColumnChunk struct{ page rowBufferPage }
@@ -437,18 +439,22 @@ type rowBufferPageValueReader struct {
 
 func (r *rowBufferPageValueReader) ReadValues(values []Value) (n int, err error) {
 	for n < len(values) && r.rowIndex < len(r.page.rows) {
-		for n < len(values) && r.valueIndex < len(r.page.rows[r.rowIndex]) {
-			v := r.page.rows[r.rowIndex][r.valueIndex]
-			if v.columnIndex == r.columnIndex {
-				values[n] = v
+		row := r.page.rows[r.rowIndex]
+		for r.valueIndex < len(row) {
+			i := r.valueIndex
+			r.valueIndex++
+			if row[i].columnIndex == r.columnIndex {
+				values[n] = row[i]
 				n++
-			} else if v.columnIndex < r.columnIndex {
-				r.valueIndex = len(r.page.rows[r.rowIndex])
+				if n == len(values) {
+					break
+				}
+			} else if row[i].columnIndex < r.columnIndex {
+				r.valueIndex = len(row)
 				break
 			}
-			r.valueIndex++
 		}
-		if r.valueIndex >= len(r.page.rows[r.rowIndex]) {
+		if r.valueIndex >= len(row) {
 			r.rowIndex++
 			r.valueIndex = 0
 		}
