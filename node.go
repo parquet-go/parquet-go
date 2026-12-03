@@ -529,6 +529,29 @@ func mapKeyValueOf(node Node) Node {
 	panic("node with logical type MAP is not composed of a repeated .key_value group (or .map group) with a required key field and, if present, a value field")
 }
 
+// canWriteKeyOnlyMapKey excludes nested MAPs whose Go-type round trip loses
+// collection annotations. Such keys can still be reconstructed from raw rows.
+func canWriteKeyOnlyMapKey(key Node) bool {
+	if isMap(key) {
+		entry := mapKeyValueOf(Required(key))
+		if len(entry.Fields()) > 1 {
+			var hasCollections bool
+			forEachNodeOf("", entry, func(_ string, child Node) {
+				hasCollections = hasCollections || isMap(child) || isList(child)
+			})
+			if hasCollections && !EqualNodes(Required(entry), schemaOf(entry.GoType().Elem())) {
+				return false
+			}
+		}
+	}
+	for _, field := range key.Fields() {
+		if !canWriteKeyOnlyMapKey(field) {
+			return false
+		}
+	}
+	return true
+}
+
 func encodingOf(node Node, defaultEncodings map[Kind]encoding.Encoding) encoding.Encoding {
 	encoding := node.Encoding()
 	kind := node.Type().Kind()

@@ -517,7 +517,14 @@ func makeKeyValueType(keyValueElem reflect.Type, actualKey, actualVal reflect.Ty
 func deconstructFuncOfMap(columnIndex uint16, node Node) (uint16, deconstructFunc) {
 	keyValue := mapKeyValueOf(node)
 	if len(keyValue.Fields()) == 1 {
-		return deconstructFuncOfRepeated(columnIndex, fieldByName(keyValue, "key"))
+		key := fieldByName(keyValue, "key")
+		if !canWriteKeyOnlyMapKey(key) {
+			// Defer rejection: readers also initialize the deconstructor.
+			return columnIndex + numLeafColumnsOf(key), func([][]Value, columnLevels, reflect.Value) {
+				panic("cannot write key-only MAP: key contains an unsupported nested MAP schema")
+			}
+		}
+		return deconstructFuncOfRepeated(columnIndex, key)
 	}
 	keyValueType := keyValue.GoType()
 	keyValueElem := keyValueType.Elem()

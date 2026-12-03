@@ -544,7 +544,11 @@ func writeValueFuncOfList(columnIndex uint16, node Node) (uint16, writeValueFunc
 func writeValueFuncOfMap(columnIndex uint16, node Node) (uint16, writeValueFunc) {
 	keyValue := mapKeyValueOf(node)
 	if len(keyValue.Fields()) == 1 {
-		return writeValueFuncOfRepeated(columnIndex, fieldByName(keyValue, "key"))
+		key := fieldByName(keyValue, "key")
+		if !canWriteKeyOnlyMapKey(key) {
+			panic("cannot write key-only MAP: key contains an unsupported nested MAP schema")
+		}
+		return writeValueFuncOfRepeated(columnIndex, key)
 	}
 	keyValueType := keyValue.GoType()
 	keyValueElem := keyValueType.Elem()
