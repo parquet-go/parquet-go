@@ -543,6 +543,9 @@ func writeValueFuncOfList(columnIndex uint16, node Node) (uint16, writeValueFunc
 
 func writeValueFuncOfMap(columnIndex uint16, node Node) (uint16, writeValueFunc) {
 	keyValue := mapKeyValueOf(node)
+	if len(keyValue.Fields()) == 1 {
+		return writeValueFuncOfRepeated(columnIndex, fieldByName(keyValue, "key"))
+	}
 	keyValueType := keyValue.GoType()
 	keyValueElem := keyValueType.Elem()
 	nextColumnIndex, writeValue := writeValueFuncOf(columnIndex, schemaOf(keyValueElem))

@@ -516,6 +516,9 @@ func makeKeyValueType(keyValueElem reflect.Type, actualKey, actualVal reflect.Ty
 //go:noinline
 func deconstructFuncOfMap(columnIndex uint16, node Node) (uint16, deconstructFunc) {
 	keyValue := mapKeyValueOf(node)
+	if len(keyValue.Fields()) == 1 {
+		return deconstructFuncOfRepeated(columnIndex, fieldByName(keyValue, "key"))
+	}
 	keyValueType := keyValue.GoType()
 	keyValueElem := keyValueType.Elem()
 	nextColumnIndex, deconstruct := deconstructFuncOf(columnIndex, schemaOf(keyValueElem))
@@ -955,6 +958,10 @@ func reconstructFuncOfList(columnIndex uint16, node Node, name string) (uint16, 
 //go:noinline
 func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFunc) {
 	keyValue := mapKeyValueOf(node)
+	// A MAP without a value field is represented as a list of keys.
+	if len(keyValue.Fields()) == 1 {
+		return reconstructFuncOfRepeated(columnIndex, fieldByName(keyValue, "key"), "key")
+	}
 	keyValueElem := keyValue.GoType().Elem()
 	keyValueSchema := schemaOf(keyValueElem)
 	keyInteger, keyUnsigned, keyBits := mapKeyIntegerFormat(fieldByName(keyValue, "key"))

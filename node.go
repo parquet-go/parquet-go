@@ -520,13 +520,13 @@ func mapKeyValueOf(node Node) Node {
 			if keyValue := fieldByName(node, kv_name); keyValue != nil && !keyValue.Leaf() && keyValue.Repeated() {
 				k := fieldByName(keyValue, "key")
 				v := fieldByName(keyValue, "value")
-				if k != nil && v != nil && k.Required() {
+				if k != nil && k.Required() && (v != nil || len(keyValue.Fields()) == 1) {
 					return keyValue
 				}
 			}
 		}
 	}
-	panic("node with logical type MAP is not composed of a repeated .key_value group (or .map group) with key and value fields")
+	panic("node with logical type MAP is not composed of a repeated .key_value group (or .map group) with a required key field and, if present, a value field")
 }
 
 func encodingOf(node Node, defaultEncodings map[Kind]encoding.Encoding) encoding.Encoding {
