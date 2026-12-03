@@ -978,24 +978,103 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 		return nextColumnIndex, (&mapReconstructor{keyValueElem, reconstruct, keyInteger, keyUnsigned, keyBits}).reconstruct
 	}
 
-	// Keep logical collection types while addressing the temporary entry by
-	// field index, rather than using the file schema's map-field lookup.
-	entrySchema := &structNode{
-		gotype: keyValueElem,
-		fields: []structField{
-			{Node: fieldByName(keyValue, "key"), name: "key", index: []int{0}},
-			{Node: valueNode, name: "value", index: []int{1}},
-		},
+	keyNode := fieldByName(keyValue, "key")
+	valueColumnIndex, reconstructKey := reconstructFuncOf(columnIndex, keyNode, "key")
+	nextColumnIndex, reconstructValue := reconstructFuncOf(valueColumnIndex, valueNode, "value")
+	return nextColumnIndex, (&collectionMapReconstructor{
+		keyType:          keyValueElem.Field(0).Type,
+		keyColumns:       int(valueColumnIndex - columnIndex),
+		reconstructKey:   reconstructKey,
+		reconstructValue: reconstructValue,
+		keyInteger:       keyInteger,
+		keyUnsigned:      keyUnsigned,
+		keyBits:          keyBits,
+	}).reconstruct
+}
+
+type collectionMapReconstructor struct {
+	keyType          reflect.Type
+	keyColumns       int
+	reconstructKey   reconstructFunc
+	reconstructValue reconstructFunc
+	keyInteger       bool
+	keyUnsigned      bool
+	keyBits          uint
+}
+
+func (r *collectionMapReconstructor) reconstruct(value reflect.Value, levels columnLevels, columns [][]Value) error {
+	levels.repetitionDepth++
+	levels.definitionLevel++
+
+	t := value.Type()
+	if t.Kind() == reflect.Interface {
+		t = reflect.TypeFor[map[string]any]()
 	}
-	nextColumnIndex, reconstruct := reconstructFuncOfGroup(columnIndex, entrySchema)
-	return nextColumnIndex, func(value reflect.Value, levels columnLevels, columns [][]Value) error {
-		t := value.Type()
-		if t.Kind() == reflect.Interface {
-			t = reflect.TypeFor[map[string]any]()
+	if columns[0][0].definitionLevel < levels.definitionLevel {
+		value.Set(reflect.MakeMap(t))
+		return nil
+	}
+
+	b := acquireValuesSliceBuffer()
+	values := b.reserve(len(columns))
+	for i, column := range columns {
+		values[i] = column[0:0:len(column)]
+	}
+
+	n := 0
+	for i := 0; i < len(columns[0]); {
+		i++
+		n++
+		for i < len(columns[0]) && columns[0][i].repetitionLevel > levels.repetitionDepth {
+			i++
 		}
-		entryType := makeKeyValueType(keyValueElem, keyValueElem.Field(0).Type, t.Elem())
-		return (&mapReconstructor{entryType, reconstruct, keyInteger, keyUnsigned, keyBits}).reconstruct(value, levels, columns)
 	}
+
+	// The key keeps its source type until conversion. Values use the actual
+	// destination type, without constructing a combined entry type per row.
+	key := reflect.New(r.keyType).Elem()
+	elem := reflect.New(t.Elem()).Elem()
+	m := reflect.MakeMapWithSize(t, n)
+	value.Set(m)
+	for range n {
+		for j, column := range values {
+			column = column[:cap(column)]
+			k := 1
+			for k < len(column) && column[k].repetitionLevel > levels.repetitionDepth {
+				k++
+			}
+			values[j] = column[:k]
+		}
+
+		if err := r.reconstructKey(key, levels, values[:r.keyColumns:r.keyColumns]); err != nil {
+			key.SetZero()
+			elem.SetZero()
+			b.release()
+			return fmt.Errorf("key → %w", err)
+		}
+		if err := r.reconstructValue(elem, levels, values[r.keyColumns:len(values):len(values)]); err != nil {
+			key.SetZero()
+			elem.SetZero()
+			b.release()
+			return fmt.Errorf("value → %w", err)
+		}
+
+		for j, column := range values {
+			values[j] = column[len(column):len(column):cap(column)]
+		}
+
+		mapKey := key
+		if mapKey.Type() != t.Key() {
+			mapKey = convertReconstructedMapKey(mapKey, t.Key(), r.keyInteger, r.keyUnsigned, r.keyBits)
+		}
+		m.SetMapIndex(mapKey, elem)
+		key.SetZero()
+		elem.SetZero()
+		levels.repetitionLevel = levels.repetitionDepth
+	}
+
+	b.release()
+	return nil
 }
 
 type mapReconstructor struct {

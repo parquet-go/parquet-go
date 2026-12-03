@@ -1720,3 +1720,46 @@ func TestReconstructAfterError(t *testing.T) {
 		}
 	}
 }
+
+func TestReconstructMapKeyError(t *testing.T) {
+	type payload struct{ N int }
+	type key struct {
+		Name string
+		Data payload `parquet:",json"`
+	}
+	type record struct {
+		M map[key][]string `parquet-value:",list"`
+	}
+	schema := parquet.SchemaOf(record{})
+	var output record
+	row := parquet.Row{
+		parquet.ByteArrayValue([]byte("one")).Level(0, 1, 0),
+		parquet.ByteArrayValue([]byte("bad")).Level(1, 1, 0),
+		parquet.ByteArrayValue([]byte(`{"N":1}`)).Level(0, 1, 1),
+		parquet.ByteArrayValue([]byte(`{`)).Level(1, 1, 1),
+		parquet.ByteArrayValue([]byte("kept")).Level(0, 2, 2),
+		parquet.ByteArrayValue([]byte("rejected")).Level(1, 2, 2),
+	}
+	if err := schema.Reconstruct(&output, row); err == nil || !strings.Contains(err.Error(), "unexpected end of JSON input") {
+		t.Fatalf("expected invalid JSON key error, got %v", err)
+	}
+	want := record{M: map[key][]string{{Name: "one", Data: payload{N: 1}}: {"kept"}}}
+	if !reflect.DeepEqual(output, want) {
+		t.Fatalf("got %#v, want %#v", output, want)
+	}
+	retained := output
+	row = parquet.Row{
+		parquet.ByteArrayValue([]byte("two")).Level(0, 1, 0),
+		parquet.ByteArrayValue([]byte(`{}`)).Level(0, 1, 1),
+		parquet.NullValue().Level(0, 1, 2),
+	}
+	if err := schema.Reconstruct(&output, row); err != nil {
+		t.Fatal(err)
+	}
+	if want := (record{M: map[key][]string{{Name: "two"}: {}}}); !reflect.DeepEqual(output, want) {
+		t.Errorf("got %#v, want %#v", output, want)
+	}
+	if !reflect.DeepEqual(retained, want) {
+		t.Errorf("changed retained map: got %#v, want %#v", retained, want)
+	}
+}
