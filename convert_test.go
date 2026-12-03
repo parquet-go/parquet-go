@@ -2673,6 +2673,26 @@ func BenchmarkConvertLargeSchemaDifferent(b *testing.B) {
 	}
 }
 
+func BenchmarkConvertMissingRequiredInRepeatedGroup(b *testing.B) {
+	for _, width := range []int{1, 24} {
+		b.Run(fmt.Sprint(width), func(b *testing.B) {
+			from, to := make(parquet.Group), make(parquet.Group)
+			for i := range width {
+				name := fmt.Sprintf("items_%02d", i)
+				from[name] = parquet.Repeated(parquet.Group{"x": parquet.Int(32)})
+				to[name] = parquet.Repeated(parquet.Group{"x": parquet.Int(32), "y": parquet.Int(32)})
+			}
+			fromSchema := parquet.NewSchema("source", from)
+			toSchema := parquet.NewSchema("target", to)
+			for b.Loop() {
+				if _, err := parquet.Convert(toSchema, fromSchema); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func shreddedVariant(node parquet.Node) parquet.Node {
 	n, err := parquet.ShreddedVariant(node)
 	if err != nil {

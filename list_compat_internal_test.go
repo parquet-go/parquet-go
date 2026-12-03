@@ -1049,3 +1049,36 @@ func TestReconstructLegacyListRoot(t *testing.T) {
 		t.Errorf("got %#v, want %#v", got, want)
 	}
 }
+
+type nonComparableListField struct {
+	Field
+	unused []byte
+}
+
+type singleFieldNode struct {
+	Node
+	field Field
+}
+
+func (n singleFieldNode) Fields() []Field { return []Field{n.field} }
+
+func TestConvertMissingFieldInNonComparableList(t *testing.T) {
+	from := NewSchema("source", Group{"items": List(Group{"x": Int(32)})})
+	group := Group{"items": List(Group{"y": Int(32)})}
+	to := NewSchema("target", singleFieldNode{
+		Node:  group,
+		field: nonComparableListField{Field: group.Fields()[0]},
+	})
+	conversion, err := Convert(to, from)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := []Row{{Int32Value(42).Level(0, 1, 0)}}
+	if n, err := conversion.Convert(rows); err != nil || n != 1 {
+		t.Fatalf("Convert: n=%d err=%v", n, err)
+	}
+	want := []Row{{Int32Value(0).Level(0, 1, 0)}}
+	if !reflect.DeepEqual(rows, want) {
+		t.Fatalf("got %v, want %v", rows, want)
+	}
+}

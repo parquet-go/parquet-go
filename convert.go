@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"reflect"
 	"strconv"
 	"time"
 
@@ -406,6 +407,43 @@ func Convert(to, from Node) (conv Conversion, err error) {
 		return fieldMap
 	}
 
+	getField := func(cache map[Node]map[string]Field, node Node, name string) Field {
+		if reflect.TypeOf(node).Kind() != reflect.Pointer && !reflect.ValueOf(node).Comparable() {
+			return fieldByName(node, name)
+		}
+		return getFieldMap(cache, node)[name]
+	}
+
+	// Only a repeated Go value below a MAP can need the LIST-shaped target.
+	// Missing fields elsewhere must not trigger a traversal of both schemas.
+	needsMapListTarget := func(path columnPath) bool {
+		var target Node = to
+		inMap := false
+		for i := 0; ; i++ {
+			inMap = inMap || (!target.Leaf() && isMap(target))
+			if inMap && target.Repeated() {
+				source, mapping := normalized.root, normalized.mapping
+				if mapping.descend(path[:i]) == nil {
+					return false
+				}
+				for _, name := range path[:i] {
+					source = getField(sourceFieldCache, source, name)
+					if source == nil {
+						break
+					}
+				}
+				if source != nil && isList(source) {
+					_, _, ok := listLogicalElement(source, "")
+					return ok
+				}
+			}
+			if i == len(path) || target.Leaf() || (!inMap && i+1 == len(path)) {
+				return false
+			}
+			target = getField(targetFieldCache, target, path[i])
+		}
+	}
+
 	for i, path := range targetColumns {
 		if cc, ok := variantColumns[i]; ok {
 			columns[i] = cc
@@ -421,13 +459,9 @@ func Convert(to, from Node) (conv Conversion, err error) {
 				sourceColumn = col
 				sourceRoot = root
 			} else {
-				if !mapListsReady && targetColumn.maxRepetitionLevel > 0 {
+				if !mapListsReady && normalized.root != nil && targetColumn.maxRepetitionLevel > 0 && needsMapListTarget(path) {
 					mapListsReady = true
-					source := normalized.root
-					if source == nil {
-						source = from
-					}
-					if root := mapListConversionTarget(to, source, false); root != to {
+					if root := mapListConversionTarget(to, normalized.root, false); root != to {
 						mapListTarget = root
 						mapListMapping, mapListColumns = columnMappingOf(root)
 					}
