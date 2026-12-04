@@ -174,10 +174,17 @@ func TestMapKeyValueOf(t *testing.T) {
 			t.Fatalf("got %#v, want %#v", got, want)
 		}
 	})
+	type listValue struct {
+		Items []int32 `parquet:"items,list"`
+	}
+	type mapKey struct {
+		Key map[string]listValue `parquet:"key"`
+	}
 	for name, key := range map[string]Node{
-		"MAP key with LIST values": Map(String(), List(Int(32))),
-		"group containing MAP key": Group{"nested": Map(String(), List(Int(32)))},
-		"MAP key with MAP values":  Map(String(), Map(String(), Int(32))),
+		"MAP key with LIST values":      Map(String(), List(Int(32))),
+		"typed MAP key with LIST field": SchemaOf(mapKey{}).Fields()[0],
+		"group containing MAP key":      Group{"nested": Map(String(), List(Int(32)))},
+		"MAP key with MAP values":       Map(String(), Map(String(), Int(32))),
 	} {
 		t.Run(name, func(t *testing.T) {
 			defer func() {

@@ -526,13 +526,12 @@ func mapKeyValueOf(node Node) (keyValue Node, keyOnly bool) {
 							if isMap(child) {
 								entry, keyOnly := mapKeyValueOf(Required(child))
 								if !keyOnly {
-									var collections bool
+									// Go tags may not survive writing the schema to a file.
 									forEachNodeOf("", entry, func(_ string, node Node) {
-										collections = collections || isMap(node) || isList(node)
+										if isMap(node) || isList(node) {
+											panic("cannot use key-only MAP: key contains an unsupported nested MAP schema")
+										}
 									})
-									if collections && !EqualNodes(Required(entry), schemaOf(entry.GoType().Elem())) {
-										panic("cannot use key-only MAP: key contains an unsupported nested MAP schema")
-									}
 								}
 							}
 						})
