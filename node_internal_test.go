@@ -174,6 +174,14 @@ func TestMapKeyValueOf(t *testing.T) {
 			t.Fatalf("got %#v, want %#v", got, want)
 		}
 	})
+	t.Run("MAP key with primitive values", func(t *testing.T) {
+		key := Map(String(), Int(32))
+		schema := NewSchema("schema", Group{"m": mapNode{Group{"key_value": Repeated(Group{"key": key})}}})
+		w := NewGenericWriter[any](io.Discard, schema)
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
 	type listValue struct {
 		Items []int32 `parquet:"items,list"`
 	}
