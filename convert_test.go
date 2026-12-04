@@ -723,7 +723,7 @@ func testConvertSeekSequential(t *testing.T, conv parquet.Conversion, input []pa
 		if n < 0 || n > len(buf) {
 			t.Fatalf("ReadRows = %d", n)
 		}
-		for i := 0; i < n; i++ {
+		for i := range n {
 			if !buf[i].Equal(input[pos+i]) {
 				t.Fatalf("row %d: got %v want %v", pos+i, buf[i], input[pos+i])
 			}
@@ -871,7 +871,7 @@ func TestConvertRowReaderSeekErrorRows(t *testing.T) {
 			var gotErr error
 			for {
 				n, err := reader.ReadRows(buf)
-				for i := 0; i < n; i++ {
+				for i := range n {
 					got = append(got, buf[i][0].Int64())
 				}
 				if err != nil {
@@ -987,7 +987,7 @@ func readConvertedCount(t *testing.T, reader parquet.RowReader, input []parquet.
 		if n < 0 || n > k {
 			t.Fatalf("ReadRows = %d", n)
 		}
-		for i := 0; i < n; i++ {
+		for i := range n {
 			if !buf[i].Equal(input[got+i]) {
 				t.Fatalf("row %d: got %v want %v", got+i, buf[i], input[got+i])
 			}
@@ -1011,7 +1011,7 @@ func readConvertedAll(t *testing.T, reader parquet.RowReader, batch, width int) 
 	var got []parquet.Row
 	for {
 		n, err := reader.ReadRows(buf)
-		for i := 0; i < n; i++ {
+		for i := range n {
 			got = append(got, buf[i].Clone())
 		}
 		if err != nil {
@@ -1029,10 +1029,7 @@ func readConvertedAll(t *testing.T, reader parquet.RowReader, batch, width int) 
 func assertConvertSeekSuffix(t *testing.T, reader parquet.RowReader, input []parquet.Row, batch, target int) {
 	t.Helper()
 	got := readConvertedAll(t, reader, batch, seekRowWidth(input))
-	start := target
-	if start > len(input) {
-		start = len(input)
-	}
+	start := min(target, len(input))
 	want := input[start:]
 	if len(got) != len(want) {
 		t.Fatalf("got %d rows, want %d starting at %d", len(got), len(want), start)
