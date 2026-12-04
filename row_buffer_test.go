@@ -257,6 +257,233 @@ func testRowBufferAny(t *testing.T, node parquet.Node, buffer *parquet.RowBuffer
 	}
 }
 
+func TestRowBufferReadValues(t *testing.T) {
+	type row struct {
+		Head   int32
+		Values []int32
+		Tail   string
+	}
+	t.Run("repeated", func(t *testing.T) {
+		for _, numRows := range []int{1, 2, 5, 100} {
+			for _, length := range []int{0, 1, 2, 3, 5} {
+				buffer := parquet.NewRowBuffer[row]()
+				var rows []parquet.Row
+				for i := range numRows {
+					r := row{Head: int32(i), Tail: fmt.Sprint(i)}
+					for j := range length {
+						r.Values = append(r.Values, int32(10*i+j))
+					}
+					rows = append(rows, buffer.Schema().Deconstruct(nil, &r))
+				}
+				if _, err := buffer.WriteRows(rows); err != nil {
+					t.Fatal(err)
+				}
+				for column, chunk := range buffer.ColumnChunks() {
+					var want []parquet.Value
+					for _, r := range rows {
+						for _, v := range r {
+							if v.Column() == column {
+								want = append(want, v)
+							}
+						}
+					}
+					pages := chunk.Pages()
+					page, err := pages.ReadPage()
+					if err != nil {
+						t.Fatal(err)
+					}
+					pages.Close()
+					for _, size := range []int{1, 2, 3, 4, 7, 16, 42, 64, 170} {
+						reader := page.Values()
+						values := make([]parquet.Value, size)
+						var got []parquet.Value
+						for {
+							n, err := reader.ReadValues(values)
+							got = append(got, values[:n]...)
+							if err == io.EOF {
+								break
+							}
+							if err != nil || n == 0 {
+								t.Fatalf("ReadValues: got %d, %v before EOF", n, err)
+							}
+						}
+						if len(got) != len(want) {
+							t.Fatalf("rows=%d length=%d buffer=%d column=%d: got %d values, want %d", numRows, length, size, column, len(got), len(want))
+						}
+						assertEqualValues(t, column, want, got)
+					}
+				}
+			}
+		}
+	})
+	for _, api := range []string{"page", "chunk"} {
+		t.Run(api, func(t *testing.T) {
+			type row struct {
+				Prefix []int32
+				Value  int32
+				Tail   int32
+			}
+			buffer := parquet.NewRowBuffer[row]()
+			buffer.Write([]row{{[]int32{1}, 7, 9}, {[]int32{2, 3, 4}, 7, 9}})
+			chunk := buffer.ColumnChunks()[1]
+			pages := chunk.Pages()
+			defer pages.Close()
+			page, err := pages.ReadPage()
+			if err != nil {
+				t.Fatal(err)
+			}
+			reader := page.Values()
+			if api == "chunk" {
+				r := parquet.NewColumnChunkValueReader(chunk)
+				defer r.Close()
+				reader = r
+			}
+			var values [1]parquet.Value
+			n, err := reader.ReadValues(values[:])
+			if n != 1 || err != nil {
+				t.Fatalf("ReadValues: got %d, %v before EOF", n, err)
+			}
+			got := append(parquet.Row(nil), values[:n]...)
+
+			// The retained reader must finish this column before returning,
+			// rather than resume its offset in the row swapped into its place.
+			ready, resume := make(chan struct{}), make(chan struct{})
+			type result struct {
+				values parquet.Row
+				err    error
+			}
+			done := make(chan result)
+			go func(r parquet.ValueReader) {
+				close(ready)
+				<-resume
+				var dst [8]parquet.Value
+				n, err := r.ReadValues(dst[:])
+				done <- result{dst[:n], err}
+			}(reader)
+			<-ready
+			buffer.Swap(0, 1)
+			close(resume)
+			next := <-done
+			if next.err != nil && next.err != io.EOF {
+				t.Fatal(next.err)
+			}
+			got = append(got, next.values...)
+			want := parquet.Int32Value(7).Level(0, 0, 1)
+			assertEqualValues(t, 1, []parquet.Value{want, want}, got)
+			if n, err := reader.ReadValues(values[:]); n != 0 || err != io.EOF {
+				t.Fatalf("ReadValues: got %d, %v after EOF", n, err)
+			}
+		})
+	}
+}
+
+func TestRowBufferRepeatedRowGroupReader(t *testing.T) {
+	rows := make([]repeatedInt32Column, 100)
+	for i := range rows {
+		rows[i].Values = []int32{int32(10 * i), int32(10*i + 1), int32(10*i + 2)}
+	}
+	buffer := parquet.NewRowBuffer[repeatedInt32Column]()
+	if _, err := buffer.Write(rows); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("row-group", func(t *testing.T) {
+		reader := parquet.NewRowGroupRowReader(buffer)
+		defer reader.Close()
+		got := make([]parquet.Row, len(rows))
+		n, err := reader.ReadRows(got)
+		if err != nil && err != io.EOF {
+			t.Fatal(err)
+		}
+		want := make([]parquet.Row, len(rows))
+		for i := range rows {
+			want[i] = buffer.Schema().Deconstruct(nil, &rows[i])
+		}
+		assertEqualRows(t, want, got[:n])
+	})
+
+	t.Run("async", func(t *testing.T) {
+		reader := parquet.NewGenericRowGroupReader[repeatedInt32Column](parquet.AsyncRowGroup(buffer))
+		defer reader.Close()
+		got := make([]repeatedInt32Column, len(rows))
+		n, err := reader.Read(got)
+		if err != nil && err != io.EOF {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(rows, got[:n]) {
+			t.Fatalf("rows mismatch: want=%v got=%v", rows, got[:n])
+		}
+	})
+	t.Run("seek", func(t *testing.T) {
+		for _, group := range []parquet.RowGroup{buffer, parquet.AsyncRowGroup(buffer)} {
+			reader := parquet.NewGenericRowGroupReader[repeatedInt32Column](group)
+			for _, index := range []int64{1, 56, 100, 0} {
+				if err := reader.SeekToRow(index); err != nil {
+					t.Fatal(err)
+				}
+				got := make([]repeatedInt32Column, len(rows))
+				n, err := reader.Read(got)
+				if err != nil && err != io.EOF {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(rows[index:], got[:n]) {
+					t.Fatalf("row %d: want=%v got=%v", index, rows[index:], got[:n])
+				}
+			}
+			if err := reader.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+}
+
+func TestRowBufferReadValuesUnordered(t *testing.T) {
+	buffer := parquet.NewRowBuffer[any](parquet.NewSchema("row", parquet.Group{
+		"head": parquet.Repeated(parquet.Int(32)),
+		"tail": parquet.Repeated(parquet.Int(32)),
+	}))
+	rows := []parquet.Row{
+		{parquet.Int32Value(10).Level(0, 1, 0), parquet.Int32Value(20).Level(0, 1, 1), parquet.Int32Value(11).Level(1, 1, 0)},
+		{parquet.Int32Value(30).Level(0, 1, 1), parquet.Int32Value(40).Level(0, 1, 0), parquet.Int32Value(31).Level(1, 1, 1)},
+	}
+	// Resume repeatedly through a longer run of interleaved columns.
+	var interleaved parquet.Row
+	for i := range 32 {
+		repetition := min(i, 1)
+		interleaved = append(interleaved,
+			parquet.Int32Value(int32(i)).Level(repetition, 1, 0),
+			parquet.Int32Value(int32(100+i)).Level(repetition, 1, 1))
+	}
+	rows = append(rows, interleaved)
+	if _, err := buffer.WriteRows(rows); err != nil {
+		t.Fatal(err)
+	}
+	for column, chunk := range buffer.ColumnChunks() {
+		reader := parquet.NewColumnChunkValueReader(chunk)
+		defer reader.Close()
+		var got, want []parquet.Value
+		for _, row := range rows {
+			for _, value := range row {
+				if value.Column() == column {
+					want = append(want, value)
+				}
+			}
+		}
+		var values [1]parquet.Value
+		for {
+			n, err := reader.ReadValues(values[:])
+			got = append(got, values[:n]...)
+			if err == io.EOF {
+				break
+			}
+			if err != nil || n == 0 {
+				t.Fatalf("ReadValues: got %d, %v before EOF", n, err)
+			}
+		}
+		assertEqualValues(t, column, want, got)
+	}
+}
+
 func BenchmarkSortRowBuffer(b *testing.B) {
 	type Row struct {
 		I0 int64
