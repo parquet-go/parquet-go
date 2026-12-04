@@ -156,125 +156,144 @@ func TestEncryptedRowGroupOrdinalBoundary(t *testing.T) {
 	}
 }
 
-func TestDecryptRejectsTooManyRowGroups(t *testing.T) {
+func TestReaderKeepsWrappedRowGroupOrdinal(t *testing.T) {
 	f := &File{decryption: &DecryptionConfig{}}
-	f.metadata.RowGroups = make([]format.RowGroup, math.MaxInt16+2)
-	err := f.decryptAllColumnMetadata()
-	var ordErr *aadOrdinalError
-	if !errors.As(err, &ordErr) {
-		t.Fatalf("err = %v", err)
-	}
-	if ordErr.kind != "row group" || ordErr.ordinal != int64(math.MaxInt16)+1 {
-		t.Fatalf("error = %+v", ordErr)
-	}
-
-	f.metadata.RowGroups = make([]format.RowGroup, math.MaxInt16+1)
+	n := math.MaxInt16 + 2
+	f.metadata.RowGroups = make([]format.RowGroup, n)
 	if err := f.decryptAllColumnMetadata(); err != nil {
-		t.Fatalf("max representable row groups: %v", err)
+		t.Fatal(err)
+	}
+	if got := f.metadata.RowGroups[n-1].Ordinal; got != legacyAADOrdinal(n-1) {
+		t.Fatalf("row group ordinal = %d, want %d", got, legacyAADOrdinal(n-1))
 	}
 }
 
-func TestDecryptRejectsColumnOrdinal(t *testing.T) {
-	f := &File{decryption: &DecryptionConfig{}}
-	cols := make([]format.ColumnChunk, math.MaxInt16+2)
-	cols[len(cols)-1].EncryptedColumnMetadata = []byte{1}
-	f.metadata.RowGroups = []format.RowGroup{{Columns: cols}}
-	err := f.decryptAllColumnMetadata()
-	var ordErr *aadOrdinalError
-	if !errors.As(err, &ordErr) {
-		t.Fatalf("err = %v", err)
-	}
-	if ordErr.kind != "column" || ordErr.ordinal != int64(math.MaxInt16)+1 {
-		t.Fatalf("error = %+v", ordErr)
-	}
-}
-
-func TestReadEncryptedPageOrdinalOverflow(t *testing.T) {
-	empty := &FilePages{dec: &filePagesDecryptionState{
-		dataPageOrd:      math.MaxInt16,
-		dataPageOverflow: true,
-	}}
-	empty.rbuf = bufio.NewReader(bytes.NewReader(nil))
-	_, _, err := empty.readEncryptedPage()
-	if !errors.Is(err, io.EOF) {
-		t.Fatalf("exhausted chunk err = %v, want EOF", err)
-	}
-
-	more := &FilePages{dec: &filePagesDecryptionState{
-		dataPageOrd:      math.MaxInt16,
-		dataPageOverflow: true,
-	}}
-	more.rbuf = bufio.NewReader(bytes.NewReader([]byte{0x01}))
-	_, _, err = more.readEncryptedPage()
-	var ordErr *aadOrdinalError
-	if !errors.As(err, &ordErr) || ordErr.kind != "page" || ordErr.ordinal != int64(math.MaxInt16)+1 {
-		t.Fatalf("err = %v", err)
-	}
-}
-
-func TestFileRowGroupInitRejectsColumnOrdinal(t *testing.T) {
+func TestFileRowGroupColumnOrdinalWraps(t *testing.T) {
 	n := math.MaxInt16 + 2
 	cols := make([]format.ColumnChunk, n)
-	cols[n-1].CryptoMetadata.Value = &format.EncryptionWithFooterKey{}
 	columns := make([]*Column, n)
 	for i := range columns {
 		columns[i] = &Column{}
 	}
 	f := &File{decryption: &DecryptionConfig{}}
 	g := &FileRowGroup{}
-	err := g.init(f, columns, &format.RowGroup{Columns: cols})
-	var ordErr *aadOrdinalError
-	if !errors.As(err, &ordErr) || ordErr.kind != "column" || ordErr.ordinal != int64(n-1) {
-		t.Fatalf("err = %v", err)
+	if err := g.init(f, columns, &format.RowGroup{Columns: cols}); err != nil {
+		t.Fatal(err)
+	}
+	got := g.columns[n-1].(*FileColumnChunk).columnOrdinal
+	if got != legacyAADOrdinal(n-1) {
+		t.Fatalf("column ordinal = %d, want %d", got, legacyAADOrdinal(n-1))
 	}
 }
 
-func TestSeekRejectsEncryptedPageOrdinal(t *testing.T) {
-	pages := make([]format.PageLocation, math.MaxInt16+2)
+func TestSeekWrappedPageOrdinal(t *testing.T) {
+	const past = math.MaxInt16 + 1
+	pages := make([]format.PageLocation, past+1)
 	for i := range pages {
 		pages[i].FirstRowIndex = int64(i)
 		pages[i].CompressedPageSize = 1
 	}
 	chunk := &FileColumnChunk{}
 	chunk.offsetIndex.Store(&FileOffsetIndex{index: &format.OffsetIndex{PageLocations: pages}})
-	f := &FilePages{
+
+	// A seek that cannot move the section leaves the previous position alone.
+	pages[past].Offset = -1
+	failed := &FilePages{
 		chunk: chunk,
 		dec:   &filePagesDecryptionState{},
+		index: 4,
+		skip:  9,
 	}
-	err := f.SeekToRow(int64(math.MaxInt16) + 1)
-	var ordErr *aadOrdinalError
-	if !errors.As(err, &ordErr) || ordErr.kind != "page" || ordErr.ordinal != int64(math.MaxInt16)+1 {
-		t.Fatalf("seek past max page ordinal: %v", err)
+	failed.rbuf = bufio.NewReader(bytes.NewReader(nil))
+	failed.section = *io.NewSectionReader(bytes.NewReader(make([]byte, 8)), 0, 8)
+	if err := failed.SeekToRow(past); err == nil {
+		t.Fatal("seek to a negative page offset succeeded")
 	}
-	if f.index != 0 || f.skip != 0 {
-		t.Fatalf("failed seek changed position: index=%d skip=%d", f.index, f.skip)
-	}
-	err = f.SeekToRow(int64(math.MaxInt16) + 1)
-	if !errors.As(err, &ordErr) {
-		t.Fatalf("second seek past max page ordinal: %v", err)
-	}
-	// A sequential read can leave f.index on a page whose ordinal does not
-	// fit. Seeking there must still fail instead of treating the position
-	// as already correct.
-	f.index = math.MaxInt16 + 1
-	err = f.SeekToRow(int64(math.MaxInt16) + 1)
-	if !errors.As(err, &ordErr) {
-		t.Fatalf("seek to current out-of-range page: %v", err)
+	if failed.index != 4 || failed.skip != 9 {
+		t.Fatalf("failed seek changed position: index=%d skip=%d", failed.index, failed.skip)
 	}
 
-	// The last representable page is accepted by the ordinal check. Seeking
-	// then fails because this FilePages has no column section to read.
-	inRange := &FilePages{
+	pages[past].Offset = 0
+	ok := &FilePages{
 		chunk: chunk,
 		dec:   &filePagesDecryptionState{},
 	}
-	inRange.rbuf = bufio.NewReader(bytes.NewReader(nil))
-	inRange.section = *io.NewSectionReader(bytes.NewReader(nil), 0, 0)
-	err = inRange.SeekToRow(int64(math.MaxInt16))
-	if errors.As(err, &ordErr) {
-		t.Fatalf("in-range seek returned ordinal error: %v", err)
+	ok.rbuf = bufio.NewReader(bytes.NewReader(nil))
+	ok.section = *io.NewSectionReader(bytes.NewReader(make([]byte, 8)), 0, 8)
+	if err := ok.SeekToRow(past); err != nil {
+		t.Fatal(err)
 	}
-	if inRange.dec.dataPageOrd != math.MaxInt16 || inRange.dec.dataPageOverflow {
-		t.Fatalf("dataPageOrd=%d overflow=%v", inRange.dec.dataPageOrd, inRange.dec.dataPageOverflow)
+	if ok.index != past || ok.dec.dataPageOrd != legacyAADOrdinal(past) {
+		t.Fatalf("index=%d dataPageOrd=%d, want page %d ordinal %d", ok.index, ok.dec.dataPageOrd, past, legacyAADOrdinal(past))
+	}
+}
+
+type ordinalTestKey struct{ key []byte }
+
+func (k ordinalTestKey) FooterKey([]byte) ([]byte, error) { return k.key, nil }
+func (k ordinalTestKey) ColumnKey([]string, []byte) ([]byte, error) {
+	return k.key, nil
+}
+
+// TestEncryptedLegacyWrappedPageOrdinals reads a file whose page AADs use the
+// int16 truncation released parquet-go writers produced past math.MaxInt16.
+func TestEncryptedLegacyWrappedPageOrdinals(t *testing.T) {
+	if legacyAADOrdinal(math.MaxInt16+1) != math.MinInt16 {
+		t.Fatalf("legacy ordinal %d = %d, want %d", math.MaxInt16+1, legacyAADOrdinal(math.MaxInt16+1), int16(math.MinInt16))
+	}
+	legacyEncryptAADOrdinals = true
+	t.Cleanup(func() { legacyEncryptAADOrdinals = false })
+
+	const pages = math.MaxInt16 + 4 // 0..32770, so 32768 is in the middle of the tail
+	type row struct {
+		V int64 `parquet:"v"`
+	}
+	var buf bytes.Buffer
+	w := NewGenericWriter[row](&buf, WithEncryption(testEncryptionConfig()))
+	for i := range pages {
+		if _, err := w.Write([]row{{V: int64(i)}}); err != nil {
+			t.Fatalf("write row %d: %v", i, err)
+		}
+		if err := w.ColumnWriters()[0].Flush(); err != nil {
+			t.Fatalf("flush row %d: %v", i, err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	f, err := OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()), WithDecryption(ordinalTestKey{key: testEncryptionConfig().FooterKey}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(f.OffsetIndexes()[0].PageLocations); got != pages {
+		t.Fatalf("pages = %d, want %d", got, pages)
+	}
+
+	r := NewGenericReader[row](f)
+	defer r.Close()
+	got := make([]row, pages)
+	n, err := r.Read(got)
+	if n != pages || (err != nil && !errors.Is(err, io.EOF)) {
+		t.Fatalf("read rows: n=%d err=%v", n, err)
+	}
+	for i := range got {
+		if got[i].V != int64(i) {
+			t.Fatalf("row %d = %d", i, got[i].V)
+		}
+	}
+
+	for _, target := range []int64{0, int64(pages / 2), math.MaxInt16, math.MaxInt16 + 1, int64(pages - 1)} {
+		if err := r.SeekToRow(target); err != nil {
+			t.Fatalf("SeekToRow(%d): %v", target, err)
+		}
+		var one [1]row
+		n, err := r.Read(one[:])
+		if n != 1 || (err != nil && !errors.Is(err, io.EOF)) {
+			t.Fatalf("read after SeekToRow(%d): n=%d err=%v", target, n, err)
+		}
+		if one[0].V != target {
+			t.Fatalf("SeekToRow(%d) = %d", target, one[0].V)
+		}
 	}
 }

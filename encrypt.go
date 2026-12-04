@@ -416,13 +416,28 @@ func errAADOrdinal(kind string, ordinal int64) error {
 	return &aadOrdinalError{kind: kind, ordinal: ordinal}
 }
 
-// aadOrdinal converts n into an int16 encryption-AAD ordinal.
+// legacyEncryptAADOrdinals makes aadOrdinal truncate with int16, which is how
+// parquet-go built AADs before the writer rejected ordinals above
+// math.MaxInt16. Tests set it to reproduce those files. Production leaves it
+// false.
+var legacyEncryptAADOrdinals bool
+
+// aadOrdinal converts n into an int16 encryption-AAD ordinal for a writer.
 // n must be in [0, math.MaxInt16]. kind is "row group", "column", or "page".
 func aadOrdinal(kind string, n int) (int16, error) {
+	if legacyEncryptAADOrdinals {
+		return legacyAADOrdinal(n), nil
+	}
 	if uint(n) > math.MaxInt16 {
 		return 0, errAADOrdinal(kind, int64(n))
 	}
 	return int16(n), nil
+}
+
+// legacyAADOrdinal is the int16 truncation older parquet-go writers stored in
+// an encryption AAD. Readers still use it so those files decrypt.
+func legacyAADOrdinal(n int) int16 {
+	return int16(n)
 }
 
 // makeAAD constructs the Additional Authenticated Data for a module.
