@@ -514,49 +514,35 @@ func listElementOf(node Node) Node {
 	return elem
 }
 
-func mapKeyValueOf(node Node) (Node, bool) {
-	if keyValue, keyOnly := lookupMapKeyValue(node); keyValue != nil {
-		return keyValue, keyOnly
-	}
-	panic("node with logical type MAP is not composed of a repeated .key_value group (or .map group) with a required key field and, if present, a value field")
-}
-
-func lookupMapKeyValue(node Node) (Node, bool) {
+func mapKeyValueOf(node Node) (keyValue Node, keyOnly bool) {
 	if !node.Leaf() && (node.Required() || node.Optional()) {
 		for _, kv_name := range []string{"key_value", "map"} {
 			if keyValue := fieldByName(node, kv_name); keyValue != nil && !keyValue.Leaf() && keyValue.Repeated() {
 				k := fieldByName(keyValue, "key")
 				v := fieldByName(keyValue, "value")
 				if k != nil && k.Required() && (v != nil || len(keyValue.Fields()) == 1) {
+					if v == nil {
+						forEachNodeOf("key", k, func(_ string, child Node) {
+							if isMap(child) {
+								entry, keyOnly := mapKeyValueOf(Required(child))
+								if !keyOnly {
+									var collections bool
+									forEachNodeOf("", entry, func(_ string, node Node) {
+										collections = collections || isMap(node) || isList(node)
+									})
+									if collections && !EqualNodes(Required(entry), schemaOf(entry.GoType().Elem())) {
+										panic("cannot use key-only MAP: key contains an unsupported nested MAP schema")
+									}
+								}
+							}
+						})
+					}
 					return keyValue, v == nil
 				}
 			}
 		}
 	}
-	return nil, false
-}
-
-// canWriteKeyOnlyMapKey excludes nested MAPs whose Go-type round trip loses
-// collection annotations. Such keys can still be reconstructed from raw rows.
-func canWriteKeyOnlyMapKey(key Node) bool {
-	if isMap(key) {
-		entry, keyOnly := mapKeyValueOf(Required(key))
-		if !keyOnly {
-			var hasCollections bool
-			forEachNodeOf("", entry, func(_ string, child Node) {
-				hasCollections = hasCollections || isMap(child) || isList(child)
-			})
-			if hasCollections && !EqualNodes(Required(entry), schemaOf(entry.GoType().Elem())) {
-				return false
-			}
-		}
-	}
-	for _, field := range key.Fields() {
-		if !canWriteKeyOnlyMapKey(field) {
-			return false
-		}
-	}
-	return true
+	panic("node with logical type MAP is not composed of a repeated .key_value group (or .map group) with a required key field and an optional value field")
 }
 
 func encodingOf(node Node, defaultEncodings map[Kind]encoding.Encoding) encoding.Encoding {

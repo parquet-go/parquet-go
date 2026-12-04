@@ -1,6 +1,11 @@
 package parquet
 
 import (
+	"bytes"
+	"fmt"
+	"io"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/parquet-go/parquet-go/deprecated"
@@ -155,17 +160,33 @@ func TestMapKeyValueOf(t *testing.T) {
 			mapKeyValueOf(mapNode{Group{"key_value": Repeated(Group{"key": key})}})
 		})
 	}
-	for name, key := range map[string]Node{"required": Int(32), "optional": Optional(Int(32)), "repeated": Repeated(Int(32))} {
-		t.Run("nested/"+name, func(t *testing.T) {
+	t.Run("legacy MAP value", func(t *testing.T) {
+		keyOnly := mapNode{Group{"map": Repeated(Group{"key": Int(32)})}}
+		schema := NewSchema("schema", Group{"m": Map(String(), keyOnly)})
+		want := []any{map[string]any{"m": map[string]any{
+			"outer": map[string]any{"map": []any{map[string]any{"key": int32(7)}}},
+		}}}
+		var buf bytes.Buffer
+		if err := Write(&buf, want, schema); err != nil {
+			t.Fatal(err)
+		}
+		if got := readGeneric[any](t, openTestFile(t, buf.Bytes())); !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %#v, want %#v", got, want)
+		}
+	})
+	for name, key := range map[string]Node{
+		"MAP key with LIST values": Map(String(), List(Int(32))),
+		"group containing MAP key": Group{"nested": Map(String(), List(Int(32)))},
+		"MAP key with MAP values":  Map(String(), Map(String(), Int(32))),
+	} {
+		t.Run(name, func(t *testing.T) {
 			defer func() {
-				if panicked := recover() != nil; panicked == key.Required() {
-					t.Errorf("map with %s sibling key: panic=%t", name, panicked)
+				if err := recover(); err == nil || !strings.Contains(fmt.Sprint(err), "unsupported nested MAP schema") {
+					t.Errorf("schema setup: got %v, want unsupported nested MAP schema", err)
 				}
 			}()
-			keyOnly := mapNode{Group{"key_value": Repeated(Group{"key": Int(32)})}}
-			sibling := mapNode{Group{"key_value": Repeated(Group{"key": key, "value": String()})}}
-			schema := NewSchema("schema", Group{"m": Map(String(), Group{"keys": keyOnly, "sibling": sibling})})
-			schema.lazyLoadFuncs()
+			schema := NewSchema("schema", Group{"m": mapNode{Group{"key_value": Repeated(Group{"key": key})}}})
+			NewGenericWriter[any](io.Discard, schema)
 		})
 	}
 }
