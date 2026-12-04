@@ -515,7 +515,10 @@ func makeKeyValueType(keyValueElem reflect.Type, actualKey, actualVal reflect.Ty
 
 //go:noinline
 func deconstructFuncOfMap(columnIndex uint16, node Node) (uint16, deconstructFunc) {
-	keyValue := mapKeyValueOf(node)
+	keyValue, keyOnly := mapKeyValueOf(node)
+	if keyOnly {
+		return deconstructFuncOfRepeated(columnIndex, fieldByName(keyValue, "key"))
+	}
 	keyValueType := keyValue.GoType()
 	keyValueElem := keyValueType.Elem()
 	nextColumnIndex, deconstruct := deconstructFuncOf(columnIndex, schemaOf(keyValueElem))
@@ -954,7 +957,10 @@ func reconstructFuncOfList(columnIndex uint16, node Node, name string) (uint16, 
 
 //go:noinline
 func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFunc) {
-	keyValue := mapKeyValueOf(node)
+	keyValue, keyOnly := mapKeyValueOf(node)
+	if keyOnly {
+		return reconstructFuncOfRepeated(columnIndex, fieldByName(keyValue, "key"), "key")
+	}
 	keyValueElem := keyValue.GoType().Elem()
 	keyValueSchema := schemaOf(keyValueElem)
 	keyInteger, keyUnsigned, keyBits := mapKeyIntegerFormat(fieldByName(keyValue, "key"))

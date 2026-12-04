@@ -514,19 +514,19 @@ func listElementOf(node Node) Node {
 	return elem
 }
 
-func mapKeyValueOf(node Node) Node {
+func mapKeyValueOf(node Node) (keyValue Node, keyOnly bool) {
 	if !node.Leaf() && (node.Required() || node.Optional()) {
 		for _, kv_name := range []string{"key_value", "map"} {
 			if keyValue := fieldByName(node, kv_name); keyValue != nil && !keyValue.Leaf() && keyValue.Repeated() {
 				k := fieldByName(keyValue, "key")
 				v := fieldByName(keyValue, "value")
-				if k != nil && v != nil && k.Required() {
-					return keyValue
+				if k != nil && k.Required() && (v != nil || len(keyValue.Fields()) == 1) {
+					return keyValue, v == nil
 				}
 			}
 		}
 	}
-	panic("node with logical type MAP is not composed of a repeated .key_value group (or .map group) with key and value fields")
+	panic("node with logical type MAP is not composed of a repeated .key_value group (or .map group) with a required key field and a required, optional, or absent value field")
 }
 
 func encodingOf(node Node, defaultEncodings map[Kind]encoding.Encoding) encoding.Encoding {

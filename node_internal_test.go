@@ -143,3 +143,19 @@ func TestListElementOfWithOpenColumns(t *testing.T) {
 		t.Errorf("expected element name %q, got %q", "array_element", name)
 	}
 }
+
+func TestMapKeyValueOf(t *testing.T) {
+	for name, key := range map[string]Node{
+		"required": Int(32), "optional": Optional(Int(32)), "repeated": Repeated(Int(32)),
+		"required MAP with LIST values": Map(String(), List(Int(32))),
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if panicked := recover() != nil; panicked == key.Required() {
+					t.Errorf("map with %s key: panic=%t", name, panicked)
+				}
+			}()
+			mapKeyValueOf(mapNode{Group{"key_value": Repeated(Group{"key": key})}})
+		})
+	}
+}
