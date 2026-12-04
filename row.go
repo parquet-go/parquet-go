@@ -266,7 +266,7 @@ func (r *forwardRowSeeker) ReadRows(rows []Row) (int, error) {
 				continue
 			}
 
-			for i, j := 0, int(skip); j < n; i++ {
+			for i, j := 0, int(skip); j < n; i, j = i+1, j+1 {
 				rows[i] = append(rows[i][:0], rows[j]...)
 			}
 

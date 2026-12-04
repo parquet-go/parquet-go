@@ -486,6 +486,74 @@ func TestConvert(t *testing.T) {
 	}
 }
 
+func TestConvertRowReaderSeek(t *testing.T) {
+	type record struct{ Values []int64 }
+	schema := parquet.SchemaOf(new(record))
+	conv, err := parquet.Convert(schema, schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var input []parquet.Row
+	maxValues := 0
+	for _, values := range [][]int64{nil, {1}, {2, 3}, {4, 5, 6}, {7}, {8, 9, 10, 11}, {12}} {
+		row := schema.Deconstruct(nil, record{Values: values})
+		input = append(input, row)
+		maxValues = max(maxValues, len(row))
+	}
+
+	for _, batchSize := range []int{1, 3, 4} {
+		for seek := 0; seek <= len(input)+1; seek++ {
+			t.Run(fmt.Sprintf("batch=%d/seek=%d", batchSize, seek), func(t *testing.T) {
+				reader := parquet.ConvertRowReader(&bufferedRows{rows: input}, conv).(parquet.RowReadSeeker)
+				if err := reader.SeekToRow(int64(seek)); err != nil {
+					t.Fatal(err)
+				}
+
+				defer func() {
+					if p := recover(); p != nil {
+						t.Fatalf("ReadRows panicked: %v", p)
+					}
+				}()
+
+				rows := make([]parquet.Row, batchSize)
+				for i := range rows {
+					rows[i] = make(parquet.Row, 0, maxValues)
+				}
+				var got []parquet.Row
+				for {
+					n, err := reader.ReadRows(rows)
+					for _, row := range rows[:n] {
+						got = append(got, row.Clone())
+					}
+					if err != nil {
+						if !errors.Is(err, io.EOF) {
+							t.Fatal(err)
+						}
+						break
+					}
+					if n == 0 {
+						t.Fatal("ReadRows made no progress")
+					}
+				}
+
+				want := input[min(seek, len(input)):]
+				if len(got) != len(want) {
+					t.Fatalf("number of rows mismatch: got=%d want=%d", len(got), len(want))
+				}
+				for i := range want {
+					if !got[i].Equal(want[i]) {
+						t.Errorf("row %d mismatch: got=%v want=%v", i, got[i], want[i])
+					}
+				}
+				if err := reader.SeekToRow(-1); err == nil {
+					t.Error("backward seek succeeded")
+				}
+			})
+		}
+	}
+}
+
 //go:fix inline
 func newInt64(i int64) *int64 { return new(i) }
 
