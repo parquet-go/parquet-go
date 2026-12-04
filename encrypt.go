@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -397,6 +398,31 @@ func decryptWithLegacy(key, envelope, prefix, fileUnique []byte, module byte, or
 		legacy.Store(true)
 	}
 	return plain, nil
+}
+
+// aadOrdinalError is returned when a row group, column, or page ordinal does
+// not fit in the int16 little-endian short stored in an encryption AAD.
+// Ordinals above math.MaxInt16 would wrap and repeat an earlier AAD.
+type aadOrdinalError struct {
+	kind    string
+	ordinal int64
+}
+
+func (e *aadOrdinalError) Error() string {
+	return fmt.Sprintf("parquet: encrypted %s ordinal %d exceeds %d", e.kind, e.ordinal, math.MaxInt16)
+}
+
+func errAADOrdinal(kind string, ordinal int64) error {
+	return &aadOrdinalError{kind: kind, ordinal: ordinal}
+}
+
+// aadOrdinal converts n into an int16 encryption-AAD ordinal.
+// n must be in [0, math.MaxInt16]. kind is "row group", "column", or "page".
+func aadOrdinal(kind string, n int) (int16, error) {
+	if uint(n) > math.MaxInt16 {
+		return 0, errAADOrdinal(kind, int64(n))
+	}
+	return int16(n), nil
 }
 
 // makeAAD constructs the Additional Authenticated Data for a module.

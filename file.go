@@ -524,7 +524,15 @@ func (f *File) ReadPageIndex() ([]format.ColumnIndex, []format.OffsetIndex, erro
 				return fmt.Errorf("resolving %s key: rowGroup=%d col=%d: %w", kind, i, j, err)
 			}
 			if key != nil {
-				plain, err := decryptWithLegacy(key, buffer, f.aadPrefix, f.fileUnique, module, []int16{int16(i), int16(j)}, &f.legacyModules)
+				rgOrd, err := aadOrdinal("row group", i)
+				if err != nil {
+					return fmt.Errorf("decrypting %s: rowGroup=%d col=%d: %w", kind, i, j, err)
+				}
+				colOrd, err := aadOrdinal("column", j)
+				if err != nil {
+					return fmt.Errorf("decrypting %s: rowGroup=%d col=%d: %w", kind, i, j, err)
+				}
+				plain, err := decryptWithLegacy(key, buffer, f.aadPrefix, f.fileUnique, module, []int16{rgOrd, colOrd}, &f.legacyModules)
 				if err != nil {
 					return fmt.Errorf("decrypting %s: rowGroup=%d col=%d: %w", kind, i, j, err)
 				}
@@ -633,6 +641,12 @@ func trailingZeros(b []byte) bool {
 // openColumns and schema construction see the full encoding/compression info.
 // This must be called before openColumns.
 func (f *File) decryptAllColumnMetadata() error {
+	// A row group ordinal is a signed 16-bit AAD field. More than
+	// MaxInt16+1 row groups (ordinals 0..MaxInt16) cannot be represented.
+	// Reject that before validateRowGroupOrdinals back-fills a wrapped short.
+	if n := len(f.metadata.RowGroups); n > math.MaxInt16+1 {
+		return fmt.Errorf("decrypting column metadata: %w", errAADOrdinal("row group", int64(n-1)))
+	}
 	// Normalize ordinals before using them in AADs.  Files from writers that
 	// omit the optional Ordinal field have all zeros; validateRowGroupOrdinals
 	// back-fills sequential values so rg.Ordinal is guaranteed to equal the
@@ -647,6 +661,10 @@ func (f *File) decryptAllColumnMetadata() error {
 			chunk := &rg.Columns[colIdx]
 			if len(chunk.EncryptedColumnMetadata) == 0 {
 				continue
+			}
+			colOrd, err := aadOrdinal("column", colIdx)
+			if err != nil {
+				return fmt.Errorf("decrypting column metadata: rowGroup=%d col=%d: %w", rg.Ordinal, colIdx, err)
 			}
 			var key []byte
 			switch crypto := chunk.CryptoMetadata.Value.(type) {
@@ -673,7 +691,7 @@ func (f *File) decryptAllColumnMetadata() error {
 				continue
 			}
 			// rg.Ordinal is reliable here because validateRowGroupOrdinals ran above.
-			plain, err := decryptWithLegacy(key, chunk.EncryptedColumnMetadata, f.aadPrefix, f.fileUnique, columnMetaDataModule, []int16{rg.Ordinal, int16(colIdx)}, &f.legacyModules)
+			plain, err := decryptWithLegacy(key, chunk.EncryptedColumnMetadata, f.aadPrefix, f.fileUnique, columnMetaDataModule, []int16{rg.Ordinal, colOrd}, &f.legacyModules)
 			if err != nil {
 				return fmt.Errorf("decrypting column metadata: rowGroup=%d col=%d: %w", rg.Ordinal, colIdx, err)
 			}
@@ -781,6 +799,11 @@ func (g *FileRowGroup) init(file *File, columns []*Column, rowGroup *format.RowG
 	g.rowGroup = rowGroup
 	g.columns = make([]ColumnChunk, len(rowGroup.Columns))
 	g.sorting = make([]SortingColumn, len(rowGroup.SortingColumns))
+	if file.decryption != nil {
+		if _, err := aadOrdinal("row group", int(rowGroup.Ordinal)); err != nil {
+			return fmt.Errorf("reading encrypted row group: %w", err)
+		}
+	}
 	fileColumnChunks := make([]FileColumnChunk, len(rowGroup.Columns))
 	var fileColumnIndexes []FileColumnIndex
 	if len(file.columnIndexes) > 0 {
@@ -804,12 +827,22 @@ func (g *FileRowGroup) init(file *File, columns []*Column, rowGroup *format.RowG
 		if file.decryption != nil {
 			switch crypto := chunk.CryptoMetadata.Value.(type) {
 			case *format.EncryptionWithFooterKey:
+				ord, err := aadOrdinal("column", i)
+				if err != nil {
+					return fmt.Errorf("reading encrypted column %d: %w", i, err)
+				}
+				fileColumnChunks[i].columnOrdinal = ord
 				key, err := file.decryption.Keys.FooterKey(file.footerKeyMetadata)
 				if err != nil {
 					return fmt.Errorf("resolving footer key for column %q: %w", columnPathString(columns[i].Path()), err)
 				}
 				fileColumnChunks[i].decryptionKey = key
 			case *format.EncryptionWithColumnKey:
+				ord, err := aadOrdinal("column", i)
+				if err != nil {
+					return fmt.Errorf("reading encrypted column %d: %w", i, err)
+				}
+				fileColumnChunks[i].columnOrdinal = ord
 				key, err := file.decryption.Keys.ColumnKey(crypto.PathInSchema, crypto.KeyMetadata)
 				switch {
 				case err == nil:
@@ -1292,7 +1325,10 @@ type filePagesDecryptionState struct {
 	rowGroupOrdinal int16
 	columnOrdinal   int16
 	dataPageOrd     int16
-	dictPagePending bool // true when next page in the stream is the encrypted dict page
+	// dataPageOverflow is set once a data page with ordinal math.MaxInt16 has
+	// been consumed. The next data page ordinal does not fit in an AAD short.
+	dataPageOverflow bool
+	dictPagePending  bool // true when next page in the stream is the encrypted dict page
 }
 
 func (f *FilePages) init(c *FileColumnChunk, reader io.ReaderAt) {
@@ -1977,6 +2013,20 @@ func (f *FilePages) readEncryptedPage() (*format.PageHeader, *buffer[byte], erro
 		hdrModuleType = dictPageHeaderModule
 		bodyModuleType = dictPageBodyModule
 		pageOrd = 0
+	} else if d.dataPageOverflow {
+		// The previous data page used the last ordinal that fits in an AAD.
+		// A following page would repeat an earlier ordinal. An exhausted
+		// chunk is a normal end of column, not that error.
+		if f.rbuf == nil {
+			return nil, nil, errAADOrdinal("page", int64(math.MaxInt16)+1)
+		}
+		if _, err := f.rbuf.Peek(1); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, nil, io.EOF
+			}
+			return nil, nil, err
+		}
+		return nil, nil, errAADOrdinal("page", int64(math.MaxInt16)+1)
 	} else {
 		hdrModuleType = dataPageHeaderModule
 		bodyModuleType = dataPageBodyModule
@@ -2015,6 +2065,9 @@ func (f *FilePages) readEncryptedPage() (*format.PageHeader, *buffer[byte], erro
 
 	if isDictPage {
 		d.dictPagePending = false
+	} else if d.dataPageOrd == math.MaxInt16 {
+		// The next data page ordinal does not fit in the AAD short.
+		d.dataPageOverflow = true
 	} else {
 		d.dataPageOrd++
 	}
@@ -2038,6 +2091,7 @@ func (f *FilePages) SeekToRow(rowIndex int64) error {
 			f.serveLastPage = false
 			if f.dec != nil {
 				f.dec.dataPageOrd = 0
+				f.dec.dataPageOverflow = false
 				f.dec.dictPagePending = false
 			}
 			return nil
@@ -2052,6 +2106,7 @@ func (f *FilePages) SeekToRow(rowIndex int64) error {
 		f.index = 0
 		if f.dec != nil {
 			f.dec.dataPageOrd = 0
+			f.dec.dataPageOverflow = false
 			f.dec.dictPagePending = false
 		}
 	} else {
@@ -2100,7 +2155,12 @@ func (f *FilePages) SeekToRow(rowIndex int64) error {
 		f.index = target
 		// Sync decryption ordinal so the next readEncryptedPage uses the correct AAD.
 		if f.dec != nil {
-			f.dec.dataPageOrd = int16(target)
+			ord, err := aadOrdinal("page", target)
+			if err != nil {
+				return err
+			}
+			f.dec.dataPageOrd = ord
+			f.dec.dataPageOverflow = false
 			f.dec.dictPagePending = false
 		}
 		return f.seekToSectionOffset(pages[target].Offset - f.baseOffset)
@@ -2125,7 +2185,14 @@ func (f *FilePages) positionAfterCachedPage(pages []format.PageLocation, target 
 	if f.dec != nil {
 		// readEncryptedPage increments the ordinal of the page it consumes.
 		// The next page is target+1, which has not been read yet.
-		f.dec.dataPageOrd = int16(target + 1)
+		next := target + 1
+		if uint(next) > math.MaxInt16 {
+			f.dec.dataPageOrd = math.MaxInt16
+			f.dec.dataPageOverflow = true
+		} else {
+			f.dec.dataPageOrd = int16(next)
+			f.dec.dataPageOverflow = false
+		}
 		f.dec.dictPagePending = false
 	}
 	return nil
