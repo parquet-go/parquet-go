@@ -965,7 +965,15 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 	keyValueSchema := schemaOf(keyValueElem)
 	keyInteger, keyUnsigned, keyBits := mapKeyIntegerFormat(fieldByName(keyValue, "key"))
 	valueNode := fieldByName(keyValue, "value")
-	hasCollections, invalidList, hasKeyOnlyMap := inspectMapValue("value", valueNode, nil)
+	var hasCollections bool
+	var invalidList bool
+	forEachNodeOf("value", valueNode, func(name string, child Node) {
+		hasCollections = hasCollections || isList(child) || isMap(child)
+		if isList(child) {
+			_, _, ok := listLogicalElement(child, name)
+			invalidList = invalidList || !ok
+		}
+	})
 	if invalidList {
 		return columnIndex + numLeafColumnsOf(node), func(reflect.Value, columnLevels, [][]Value) error {
 			return fmt.Errorf("map value contains a node with logical type LIST that does not match a supported list shape")
@@ -974,16 +982,6 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 	if !hasCollections || EqualNodes(Required(keyValue), keyValueSchema) {
 		nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, keyValueSchema, "")
 		return nextColumnIndex, (&mapReconstructor{keyValueElem, reconstruct, keyInteger, keyUnsigned, keyBits}).reconstruct
-	}
-
-	// The reflected MAP writer expects the physical wrappers from this schema.
-	if hasKeyOnlyMap {
-		forEachNodeOf("value", valueNode, func(_ string, child Node) {
-			if isMap(child) {
-				mapKeyValueOf(Required(child))
-			}
-		})
-		valueNode = fieldByName(keyValueSchema, "value")
 	}
 
 	keyNode := fieldByName(keyValue, "key")
@@ -998,28 +996,6 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 		keyUnsigned:      keyUnsigned,
 		keyBits:          keyBits,
 	}).reconstruct
-}
-
-// inspectMapValue shares field slices between collection validation and key-only
-// MAP detection. Ordinary MAP values need no additional schema lookups.
-func inspectMapValue(name string, node, parent Node) (collections, invalidList, keyOnly bool) {
-	fields := node.Fields()
-	collections = isList(node) || isMap(node)
-	if isList(node) {
-		_, _, ok := listLogicalElement(node, name)
-		invalidList = !ok
-	}
-	if len(fields) == 1 && fields[0].Name() == "key" && fields[0].Required() &&
-		node.Repeated() && (name == "key_value" || name == "map") && parent != nil && isMap(parent) {
-		_, keyOnly = mapKeyValueOf(Required(parent))
-	}
-	for _, field := range fields {
-		c, i, k := inspectMapValue(field.Name(), field, node)
-		collections = collections || c
-		invalidList = invalidList || i
-		keyOnly = keyOnly || k
-	}
-	return
 }
 
 type collectionMapReconstructor struct {

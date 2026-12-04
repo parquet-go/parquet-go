@@ -521,27 +521,12 @@ func mapKeyValueOf(node Node) (keyValue Node, keyOnly bool) {
 				k := fieldByName(keyValue, "key")
 				v := fieldByName(keyValue, "value")
 				if k != nil && k.Required() && (v != nil || len(keyValue.Fields()) == 1) {
-					if v == nil {
-						forEachNodeOf("key", k, func(_ string, child Node) {
-							if isMap(child) {
-								entry, keyOnly := mapKeyValueOf(Required(child))
-								if !keyOnly {
-									// Go tags may not survive writing the schema to a file.
-									forEachNodeOf("", entry, func(_ string, node Node) {
-										if isMap(node) || isList(node) {
-											panic("cannot use key-only MAP: key contains an unsupported nested MAP schema")
-										}
-									})
-								}
-							}
-						})
-					}
 					return keyValue, v == nil
 				}
 			}
 		}
 	}
-	panic("node with logical type MAP is not composed of a repeated .key_value group (or .map group) with a required key field and an optional value field")
+	panic("node with logical type MAP is not composed of a repeated .key_value group (or .map group) with a required key field and a required, optional, or absent value field")
 }
 
 func encodingOf(node Node, defaultEncodings map[Kind]encoding.Encoding) encoding.Encoding {
