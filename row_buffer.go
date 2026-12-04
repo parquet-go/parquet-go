@@ -447,6 +447,9 @@ func (r *rowBufferPageValueReader) ReadValues(values []Value) (n int, err error)
 				values[n] = row[i]
 				n++
 				if n == len(values) {
+					if r.valueIndex < len(row) && row[r.valueIndex].columnIndex < r.columnIndex {
+						r.valueIndex = len(row)
+					}
 					break
 				}
 			} else if row[i].columnIndex < r.columnIndex {
