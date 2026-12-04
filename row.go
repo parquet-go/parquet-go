@@ -258,22 +258,35 @@ type forwardRowSeeker struct {
 func (r *forwardRowSeeker) ReadRows(rows []Row) (int, error) {
 	for {
 		n, err := r.rows.ReadRows(rows)
-
-		if n > 0 && r.index < r.seek {
-			skip := r.seek - r.index
-			r.index += int64(n)
-			if skip >= int64(n) {
-				continue
-			}
-
-			for i, j := 0, int(skip); j < n; i, j = i+1, j+1 {
-				rows[i] = append(rows[i][:0], rows[j]...)
-			}
-
-			n -= int(skip)
+		if n <= 0 {
+			return n, err
 		}
 
-		return n, err
+		// n rows were taken from the source. Count them before applying a
+		// pending seek so index stays on the next row, including when some
+		// of the batch is skipped and when err != nil.
+		skip := int64(0)
+		if r.index < r.seek {
+			skip = r.seek - r.index
+		}
+		r.index += int64(n)
+
+		if skip == 0 {
+			return n, err
+		}
+		if skip >= int64(n) {
+			// The whole batch is before the seek target. Surface an error
+			// with the batch already counted; otherwise keep skipping.
+			if err != nil {
+				return 0, err
+			}
+			continue
+		}
+
+		for i, j := 0, int(skip); j < n; i, j = i+1, j+1 {
+			rows[i] = append(rows[i][:0], rows[j]...)
+		}
+		return n - int(skip), err
 	}
 }
 
