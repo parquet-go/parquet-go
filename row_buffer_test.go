@@ -446,7 +446,7 @@ func TestRowBufferReadValuesUnordered(t *testing.T) {
 		{parquet.Int32Value(10).Level(0, 1, 0), parquet.Int32Value(20).Level(0, 1, 1), parquet.Int32Value(11).Level(1, 1, 0)},
 		{parquet.Int32Value(30).Level(0, 1, 1), parquet.Int32Value(40).Level(0, 1, 0), parquet.Int32Value(31).Level(1, 1, 1)},
 	}
-	// Include enough interleaved values to exercise stable merging of columns.
+	// Resume repeatedly through a longer run of interleaved columns.
 	var interleaved parquet.Row
 	for i := range 32 {
 		repetition := min(i, 1)

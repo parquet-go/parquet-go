@@ -3,7 +3,6 @@ package parquet
 import (
 	"io"
 	"math"
-	"slices"
 	"sort"
 
 	"github.com/parquet-go/parquet-go/deprecated"
@@ -188,15 +187,6 @@ func (buf *RowBuffer[T]) WriteRows(rows []Row) (int, error) {
 		end := len(buf.values)
 		row := buf.values[off:end:end]
 		buf.alloc.capture(row)
-		// Column scans stop at the first value belonging to a later column.
-		for j := 1; j < len(row); j++ {
-			if row[j-1].columnIndex < row[j].columnIndex {
-				slices.SortStableFunc(row, func(a, b Value) int {
-					return int(b.columnIndex) - int(a.columnIndex)
-				})
-				break
-			}
-		}
 		buf.rows = append(buf.rows, row)
 	}
 	if len(rows) > 0 && buf.order.checked {
@@ -439,28 +429,22 @@ type rowBufferPageValueReader struct {
 
 func (r *rowBufferPageValueReader) ReadValues(values []Value) (n int, err error) {
 	for n < len(values) && r.rowIndex < len(r.page.rows) {
-		row := r.page.rows[r.rowIndex]
-		for r.valueIndex < len(row) {
-			i := r.valueIndex
-			r.valueIndex++
+		row, i := r.page.rows[r.rowIndex], r.valueIndex
+		for ; i < len(row); i++ {
 			if row[i].columnIndex == r.columnIndex {
+				if n == len(values) {
+					break // resume at this value on the next call
+				}
 				values[n] = row[i]
 				n++
-				if n == len(values) {
-					if r.valueIndex < len(row) && row[r.valueIndex].columnIndex < r.columnIndex {
-						r.valueIndex = len(row)
-					}
-					break
-				}
-			} else if row[i].columnIndex < r.columnIndex {
-				r.valueIndex = len(row)
-				break
 			}
 		}
-		if r.valueIndex >= len(row) {
-			r.rowIndex++
-			r.valueIndex = 0
+		if i < len(row) {
+			r.valueIndex = i
+			break
 		}
+		r.rowIndex++
+		r.valueIndex = 0
 	}
 	if r.rowIndex == len(r.page.rows) {
 		err = io.EOF
