@@ -2002,6 +2002,7 @@ func (w *writer) writeRowGroup(rg *ConcurrentRowGroupWriter, rowGroupSchema *Sch
 	for i := range offsetIndex {
 		c := &offsetIndex[i]
 		c.PageLocations = slices.Clone(rg.offsetIndex[i].PageLocations)
+		c.UnencodedByteArrayDataBytes = slices.Clone(rg.offsetIndex[i].UnencodedByteArrayDataBytes)
 	}
 
 	if reuseRowGroup == nil {
@@ -2274,6 +2275,7 @@ func (c *ColumnWriter) reset() {
 	c.columnChunk.MetaData.EncodingStats = c.columnChunk.MetaData.EncodingStats[:0]
 	c.columnChunk.MetaData.BloomFilterOffset = 0
 	c.offsetIndex.PageLocations = c.offsetIndex.PageLocations[:0]
+	c.offsetIndex.UnencodedByteArrayDataBytes = c.offsetIndex.UnencodedByteArrayDataBytes[:0]
 
 	c.totalUnencodedByteArrayBytes = 0
 	clear(c.repetitionLevelHistogram)
@@ -3135,7 +3137,11 @@ func (c *ColumnWriter) recordPageStats(headerSize int32, header *format.PageHead
 		})
 
 		c.numRows += page.NumRows()
-		c.totalUnencodedByteArrayBytes += computeUnencodedByteArraySize(page)
+		if c.columnChunk.MetaData.Type == format.ByteArray {
+			size := computeUnencodedByteArraySize(page)
+			c.offsetIndex.UnencodedByteArrayDataBytes = append(c.offsetIndex.UnencodedByteArrayDataBytes, size)
+			c.totalUnencodedByteArrayBytes += size
+		}
 
 		repetitionLevels := page.RepetitionLevels()
 		definitionLevels := page.DefinitionLevels()
