@@ -830,7 +830,7 @@ func (g *FileRowGroup) init(file *File, columns []*Column, rowGroup *format.RowG
 
 		if chunk.CryptoMetadata.Value == nil || fileColumnChunks[i].decryptionKey != nil {
 			j := (int(rowGroup.Ordinal) * len(columns)) + i
-			if len(file.columnIndexes) > 0 && chunk.ColumnIndexOffset > 0 {
+			if !columns[i].ignoreOrder && len(file.columnIndexes) > 0 && chunk.ColumnIndexOffset > 0 {
 				fileColumnIndexes[i] = makeFileColumnIndex(&file.columnIndexes[j], columns[i].Type())
 				fileColumnChunks[i].columnIndex.Store(&fileColumnIndexes[i])
 			}
@@ -957,7 +957,7 @@ func (c *FileColumnChunk) Column() int { return int(c.column.Index()) }
 // are the footer statistics, decoded as stored.
 //
 // ok is false when either statistic is missing, when the column order is
-// undefined, or when a FLOAT or DOUBLE statistic is NaN.
+// undefined or unsupported, or when a FLOAT or DOUBLE statistic is NaN.
 //
 // Footer statistics use the type-defined column order. Under that order a
 // minimum of +0 also admits -0, and a maximum of -0 also admits +0. Bounds
