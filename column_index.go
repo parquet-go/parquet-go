@@ -925,29 +925,26 @@ func truncateLargeMinByteArrayValue(value []byte, sizeLimit int) []byte {
 	return value
 }
 
-// truncateLargeMaxByteArrayValue truncates the given byte array to the given size limit.
-// If the given byte array is truncated, it is incremented by 1 in place.
+// truncateLargeMaxByteArrayValue keeps the full value when its prefix cannot be
+// incremented. An all-0xFF prefix alone would be below the true maximum.
 func truncateLargeMaxByteArrayValue(value []byte, sizeLimit int) []byte {
-	if len(value) > sizeLimit {
-		value = value[:sizeLimit]
-		incrementByteArrayInplace(value)
+	if len(value) > sizeLimit && incrementByteArrayInplace(value[:sizeLimit]) {
+		return value[:sizeLimit]
 	}
 	return value
 }
 
-// incrementByteArray increments the given byte array by 1.
-// Reference: https://github.com/apache/parquet-java/blob/master/parquet-column/src/main/java/org/apache/parquet/internal/column/columnindex/BinaryTruncator.java#L124
-func incrementByteArrayInplace(value []byte) {
+// incrementByteArrayInplace increments a big-endian value, leaving it unchanged
+// if the result would overflow.
+func incrementByteArrayInplace(value []byte) bool {
 	for i := len(value) - 1; i >= 0; i-- {
-		value[i]++
-		if value[i] != 0 { // Did not overflow: 0xFF -> 0x00
-			return
+		if value[i] != 0xFF {
+			value[i]++
+			clear(value[i+1:])
+			return true
 		}
 	}
-	// Fully overflowed, so restore all to 0xFF
-	for i := range value {
-		value[i] = 0xFF
-	}
+	return false
 }
 
 func splitByteArrays(data []byte) [][]byte {
