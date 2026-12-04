@@ -246,6 +246,21 @@ func TestSeekRejectsEncryptedPageOrdinal(t *testing.T) {
 	if !errors.As(err, &ordErr) || ordErr.kind != "page" || ordErr.ordinal != int64(math.MaxInt16)+1 {
 		t.Fatalf("seek past max page ordinal: %v", err)
 	}
+	if f.index != 0 || f.skip != 0 {
+		t.Fatalf("failed seek changed position: index=%d skip=%d", f.index, f.skip)
+	}
+	err = f.SeekToRow(int64(math.MaxInt16) + 1)
+	if !errors.As(err, &ordErr) {
+		t.Fatalf("second seek past max page ordinal: %v", err)
+	}
+	// A sequential read can leave f.index on a page whose ordinal does not
+	// fit. Seeking there must still fail instead of treating the position
+	// as already correct.
+	f.index = math.MaxInt16 + 1
+	err = f.SeekToRow(int64(math.MaxInt16) + 1)
+	if !errors.As(err, &ordErr) {
+		t.Fatalf("seek to current out-of-range page: %v", err)
+	}
 
 	// The last representable page is accepted by the ordinal check. Seeking
 	// then fails because this FilePages has no column section to read.

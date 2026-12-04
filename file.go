@@ -2127,6 +2127,14 @@ func (f *FilePages) SeekToRow(rowIndex int64) error {
 		if target < 0 {
 			return ErrSeekOutOfRange
 		}
+		// Reject before changing f.index or f.skip. A failed seek must not
+		// look like the reader is already on that page: the next SeekToRow
+		// would take the f.index == target shortcut and skip this check.
+		if f.dec != nil {
+			if _, err := aadOrdinal("page", target); err != nil {
+				return err
+			}
+		}
 
 		f.skip = rowIndex - pages[target].FirstRowIndex
 
@@ -2154,12 +2162,9 @@ func (f *FilePages) SeekToRow(rowIndex int64) error {
 
 		f.index = target
 		// Sync decryption ordinal so the next readEncryptedPage uses the correct AAD.
+		// The ordinal was checked above, before any of this state changed.
 		if f.dec != nil {
-			ord, err := aadOrdinal("page", target)
-			if err != nil {
-				return err
-			}
-			f.dec.dataPageOrd = ord
+			f.dec.dataPageOrd = int16(target)
 			f.dec.dataPageOverflow = false
 			f.dec.dictPagePending = false
 		}
