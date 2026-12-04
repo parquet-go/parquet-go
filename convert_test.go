@@ -554,6 +554,518 @@ func TestConvertRowReaderSeek(t *testing.T) {
 	}
 }
 
+func TestConvertRowReaderSeekAfterRead(t *testing.T) {
+	type record struct{ V int64 }
+	schema := parquet.SchemaOf(new(record))
+	conv, err := parquet.Convert(schema, schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := make([]parquet.Row, 8)
+	for i := range input {
+		input[i] = schema.Deconstruct(nil, record{V: int64(i)})
+	}
+
+	t.Run("reproducer", func(t *testing.T) {
+		reader := openConverted(conv, input)
+		rows := make([]parquet.Row, 2)
+		n, err := reader.ReadRows(rows)
+		if err != nil || n != 2 {
+			t.Fatalf("ReadRows = %d, %v", n, err)
+		}
+		if rows[0][0].Int64() != 0 || rows[1][0].Int64() != 1 {
+			t.Fatalf("ReadRows = %d, %d", rows[0][0].Int64(), rows[1][0].Int64())
+		}
+		if err := reader.SeekToRow(5); err != nil {
+			t.Fatal(err)
+		}
+		n, err = reader.ReadRows(rows[:1])
+		if err != nil || n != 1 {
+			t.Fatalf("ReadRows after SeekToRow(5) = %d, %v", n, err)
+		}
+		if got := rows[0][0].Int64(); got != 5 {
+			t.Fatalf("after SeekToRow(5) got %d, want 5", got)
+		}
+	})
+
+	t.Run("backward", func(t *testing.T) {
+		reader := openConverted(conv, input)
+		rows := make([]parquet.Row, 3)
+		n, err := reader.ReadRows(rows)
+		if err != nil || n != 3 {
+			t.Fatalf("ReadRows = %d, %v", n, err)
+		}
+		if err := reader.SeekToRow(1); err == nil {
+			t.Fatal("SeekToRow(1) succeeded after reading 3 rows")
+		}
+		n, err = reader.ReadRows(rows[:1])
+		if err != nil || n != 1 {
+			t.Fatalf("ReadRows after rejected seek = %d, %v", n, err)
+		}
+		if got := rows[0][0].Int64(); got != 3 {
+			t.Fatalf("after rejected SeekToRow(1) got %d, want 3", got)
+		}
+	})
+
+	t.Run("int64", func(t *testing.T) {
+		testConvertRowReaderSeekMatrix(t, conv, input)
+	})
+
+	t.Run("repeated", func(t *testing.T) {
+		type repeated struct{ Values []int64 }
+		schema := parquet.SchemaOf(new(repeated))
+		conv, err := parquet.Convert(schema, schema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var input []parquet.Row
+		for _, values := range [][]int64{nil, {1}, {2, 3}, {4, 5, 6}, {7}, {8, 9, 10, 11}, {12}} {
+			input = append(input, schema.Deconstruct(nil, repeated{Values: values}))
+		}
+		testConvertRowReaderSeekMatrix(t, conv, input)
+	})
+}
+
+// testConvertRowReaderSeekMatrix checks the position tracked for a converted
+// reader whose source is not a RowSeeker. Counts cover an empty source, a
+// single row, and the full input. Batches cover one row, a factor of the
+// int64 input, and a size that splits it.
+func testConvertRowReaderSeekMatrix(t *testing.T, conv parquet.Conversion, all []parquet.Row) {
+	t.Helper()
+	for _, n := range []int{0, 1, len(all)} {
+		input := all[:n]
+		for _, batch := range []int{1, 3, 4} {
+			t.Run(fmt.Sprintf("rows=%d/batch=%d", n, batch), func(t *testing.T) {
+				t.Run("empty-dest", func(t *testing.T) {
+					testConvertSeekEmptyDest(t, conv, input, batch)
+				})
+				t.Run("sequential", func(t *testing.T) {
+					testConvertSeekSequential(t, conv, input, batch)
+				})
+				prefixes := []int{0}
+				if n > 0 {
+					prefixes = append(prefixes, 1)
+				}
+				if n > 2 {
+					prefixes = append(prefixes, 2)
+				}
+				for _, prefix := range prefixes {
+					for _, target := range convertSeekTargets(n, prefix, batch) {
+						t.Run(fmt.Sprintf("prefix=%d/%s", prefix, target.name), func(t *testing.T) {
+							testConvertSeekInterleaved(t, conv, input, batch, prefix, target.row)
+						})
+					}
+					if prefix+1 < n-1 {
+						t.Run(fmt.Sprintf("prefix=%d/retarget-earlier", prefix), func(t *testing.T) {
+							testConvertSeekRetarget(t, conv, input, batch, prefix, n-1, prefix+1)
+						})
+						t.Run(fmt.Sprintf("prefix=%d/retarget-later", prefix), func(t *testing.T) {
+							testConvertSeekRetarget(t, conv, input, batch, prefix, prefix+1, n-1)
+						})
+					}
+				}
+			})
+		}
+	}
+}
+
+type convertSeekTarget struct {
+	name string
+	row  int
+}
+
+func convertSeekTargets(n, prefix, batch int) []convertSeekTarget {
+	targets := []convertSeekTarget{{name: "current", row: prefix}, {name: "past-eof", row: n + 1}}
+	seen := map[int]bool{prefix: true, n + 1: true}
+	add := func(name string, row int) {
+		if row < prefix || seen[row] {
+			return
+		}
+		seen[row] = true
+		targets = append(targets, convertSeekTarget{name: name, row: row})
+	}
+	if n != prefix {
+		add("eof", n)
+	}
+	if batch > 1 && prefix+1 < n && prefix+1 < prefix+batch {
+		add("inside-batch", prefix+1)
+	}
+	if far := prefix + batch; far <= n {
+		add("across-batches", far)
+	}
+	if farther := prefix + 2*batch; farther <= n {
+		add("across-batches-further", farther)
+	}
+	return targets
+}
+
+func testConvertSeekEmptyDest(t *testing.T, conv parquet.Conversion, input []parquet.Row, batch int) {
+	t.Helper()
+	reader := openConverted(conv, input)
+	for _, buf := range [][]parquet.Row{nil, {}} {
+		n, err := reader.ReadRows(buf)
+		if n != 0 || err != nil {
+			t.Fatalf("ReadRows(empty) = %d, %v; want 0, nil", n, err)
+		}
+	}
+	assertConvertSeekPosition(t, reader, 0)
+	assertConvertSeekSuffix(t, reader, input, batch, 0)
+}
+
+func testConvertSeekSequential(t *testing.T, conv parquet.Conversion, input []parquet.Row, batch int) {
+	t.Helper()
+	reader := openConverted(conv, input)
+	buf := prepareSeekBuf(batch, seekRowWidth(input))
+	pos := 0
+	sawShortEOF := false
+	for {
+		n, err := reader.ReadRows(buf)
+		if n < 0 || n > len(buf) {
+			t.Fatalf("ReadRows = %d", n)
+		}
+		for i := 0; i < n; i++ {
+			if !buf[i].Equal(input[pos+i]) {
+				t.Fatalf("row %d: got %v want %v", pos+i, buf[i], input[pos+i])
+			}
+		}
+		pos += n
+		if errors.Is(err, io.EOF) {
+			if n > 0 {
+				sawShortEOF = true
+			}
+			assertConvertSeekPosition(t, reader, pos)
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			t.Fatal("ReadRows made no progress")
+		}
+		assertConvertSeekPosition(t, reader, pos)
+	}
+	if pos != len(input) {
+		t.Fatalf("position = %d, want %d", pos, len(input))
+	}
+	if len(input)%batch != 0 && !sawShortEOF {
+		t.Fatal("expected io.EOF returned with rows")
+	}
+	if len(input)%batch == 0 && sawShortEOF {
+		t.Fatal("expected io.EOF only from an empty read")
+	}
+
+	// A read that returns no rows leaves the position unchanged.
+	n, err := reader.ReadRows(buf)
+	if n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("ReadRows at EOF = %d, %v", n, err)
+	}
+	assertConvertSeekPosition(t, reader, len(input))
+
+	// Seeking past the end once the source is exhausted consumes nothing.
+	if err := reader.SeekToRow(int64(len(input) + 1)); err != nil {
+		t.Fatal(err)
+	}
+	n, err = reader.ReadRows(buf)
+	if n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("ReadRows past EOF = %d, %v", n, err)
+	}
+	assertConvertSeekPosition(t, reader, len(input))
+}
+
+func testConvertSeekInterleaved(t *testing.T, conv parquet.Conversion, input []parquet.Row, batch, prefix, target int) {
+	t.Helper()
+	reader := openConverted(conv, input)
+	readConvertedCount(t, reader, input, batch, prefix)
+	for _, buf := range [][]parquet.Row{nil, {}} {
+		n, err := reader.ReadRows(buf)
+		if n != 0 || err != nil {
+			t.Fatalf("ReadRows(empty) at %d = %d, %v; want 0, nil", prefix, n, err)
+		}
+	}
+	assertConvertSeekPosition(t, reader, prefix)
+	if err := reader.SeekToRow(int64(target)); err != nil {
+		t.Fatalf("SeekToRow(%d): %v", target, err)
+	}
+	// A rejected backward seek must not clear the forward target.
+	assertConvertSeekBackwardRejected(t, reader, prefix)
+	assertConvertSeekSuffix(t, reader, input, batch, target)
+	assertConvertSeekPosition(t, reader, len(input))
+}
+
+func testConvertSeekRetarget(t *testing.T, conv parquet.Conversion, input []parquet.Row, batch, prefix, first, second int) {
+	t.Helper()
+	reader := openConverted(conv, input)
+	readConvertedCount(t, reader, input, batch, prefix)
+	if err := reader.SeekToRow(int64(first)); err != nil {
+		t.Fatalf("SeekToRow(%d): %v", first, err)
+	}
+	if err := reader.SeekToRow(int64(second)); err != nil {
+		t.Fatalf("SeekToRow(%d): %v", second, err)
+	}
+	assertConvertSeekBackwardRejected(t, reader, prefix)
+	assertConvertSeekSuffix(t, reader, input, batch, second)
+	assertConvertSeekPosition(t, reader, len(input))
+}
+
+func TestConvertRowReaderSeekErrorRows(t *testing.T) {
+	type record struct{ V int64 }
+	schema := parquet.SchemaOf(new(record))
+	conv, err := parquet.Convert(schema, schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rowsOf := func(n int) []parquet.Row {
+		rows := make([]parquet.Row, n)
+		for i := range rows {
+			rows[i] = schema.Deconstruct(nil, record{V: int64(i)})
+		}
+		return rows
+	}
+	boom := errors.New("boom")
+
+	tests := []struct {
+		name       string
+		n          int
+		after      int
+		batch      int
+		seek       int
+		emptyFirst bool
+		want       []int64
+		pos        int
+		rest       int
+	}{
+		{name: "zero", n: 0, after: 0, batch: 1, seek: -1, want: nil, pos: 0, rest: -1},
+		{name: "zero/empty-dest", n: 0, after: 0, batch: 4, seek: -1, emptyFirst: true, want: nil, pos: 0, rest: -1},
+		{name: "one", n: 1, after: 1, batch: 1, seek: -1, want: []int64{0}, pos: 1, rest: 1},
+		{name: "one/batch", n: 1, after: 1, batch: 4, seek: -1, want: []int64{0}, pos: 1, rest: 1},
+		{name: "many", n: 8, after: 3, batch: 4, seek: -1, want: []int64{0, 1, 2}, pos: 3, rest: 3},
+		{name: "many/batch-1", n: 8, after: 3, batch: 1, seek: -1, want: []int64{0, 1, 2}, pos: 3, rest: 3},
+		{name: "many/empty-dest", n: 8, after: 3, batch: 4, seek: -1, emptyFirst: true, want: []int64{0, 1, 2}, pos: 3, rest: 3},
+		{name: "partial", n: 8, after: 3, batch: 4, seek: 1, want: []int64{1, 2}, pos: 3, rest: 3},
+		{name: "partial/batch-3", n: 8, after: 3, batch: 3, seek: 1, want: []int64{1, 2}, pos: 3, rest: 3},
+		{name: "full-skip", n: 8, after: 3, batch: 4, seek: 3, want: nil, pos: 3, rest: 3},
+		{name: "full-skip/batch-1", n: 8, after: 3, batch: 1, seek: 3, want: nil, pos: 3, rest: 3},
+		{name: "pending-seek", n: 8, after: 3, batch: 4, seek: 5, want: nil, pos: 3, rest: 5},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			input := rowsOf(test.n)
+			src := &rowsThenErr{rows: input, after: test.after, err: boom}
+			reader := parquet.ConvertRowReader(src, conv).(parquet.RowReadSeeker)
+			if test.emptyFirst {
+				n, err := reader.ReadRows(nil)
+				if n != 0 || err != nil {
+					t.Fatalf("ReadRows(nil) = %d, %v; want 0, nil", n, err)
+				}
+				assertConvertSeekPosition(t, reader, 0)
+			}
+			if test.seek >= 0 {
+				if err := reader.SeekToRow(int64(test.seek)); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			buf := prepareSeekBuf(test.batch, 1)
+			var got []int64
+			var gotErr error
+			for {
+				n, err := reader.ReadRows(buf)
+				for i := 0; i < n; i++ {
+					got = append(got, buf[i][0].Int64())
+				}
+				if err != nil {
+					gotErr = err
+					break
+				}
+				if n == 0 {
+					t.Fatal("ReadRows made no progress")
+				}
+			}
+			if !errors.Is(gotErr, boom) {
+				t.Fatalf("error = %v, want %v", gotErr, boom)
+			}
+			if len(got) != len(test.want) {
+				t.Fatalf("rows with error = %v, want %v", got, test.want)
+			}
+			for i := range test.want {
+				if got[i] != test.want[i] {
+					t.Fatalf("rows with error = %v, want %v", got, test.want)
+				}
+			}
+
+			// The rows delivered with the error were consumed. An empty
+			// follow-up read does not move the position, and a rejected
+			// backward seek does not clear a still-pending forward target.
+			n, err := reader.ReadRows(nil)
+			if n != 0 || err != nil {
+				t.Fatalf("ReadRows(nil) after error = %d, %v", n, err)
+			}
+			assertConvertSeekBackwardRejected(t, reader, test.pos)
+
+			if test.rest < 0 {
+				// No row was consumed. A later read still reports the error
+				// and the position stays put.
+				n, err := reader.ReadRows(buf[:1])
+				if n != 0 || !errors.Is(err, boom) {
+					t.Fatalf("second read = %d, %v; want 0, %v", n, err, boom)
+				}
+				assertConvertSeekPosition(t, reader, test.pos)
+				return
+			}
+			assertConvertSeekSuffix(t, reader, input, test.batch, test.rest)
+			assertConvertSeekPosition(t, reader, test.n)
+		})
+	}
+}
+
+// rowsThenErr returns err from ReadRows once after rows have been consumed.
+// after <= 0 returns err before consuming a row. An empty destination
+// consumes nothing and returns no error.
+type rowsThenErr struct {
+	rows  []parquet.Row
+	after int
+	err   error
+	read  int
+}
+
+func (r *rowsThenErr) ReadRows(dst []parquet.Row) (int, error) {
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	if r.err != nil && r.after <= 0 {
+		return 0, r.err
+	}
+	n := 0
+	for n < len(dst) && len(r.rows) > 0 {
+		dst[n] = append(dst[n][:0], r.rows[0]...)
+		r.rows = r.rows[1:]
+		r.read++
+		n++
+		if r.err != nil && r.read == r.after {
+			return n, r.err
+		}
+	}
+	if len(r.rows) == 0 {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func openConverted(conv parquet.Conversion, input []parquet.Row) parquet.RowReadSeeker {
+	return parquet.ConvertRowReader(&bufferedRows{rows: input}, conv).(parquet.RowReadSeeker)
+}
+
+func seekRowWidth(rows []parquet.Row) int {
+	w := 1
+	for _, row := range rows {
+		if len(row) > w {
+			w = len(row)
+		}
+	}
+	return w
+}
+
+func prepareSeekBuf(batch, width int) []parquet.Row {
+	buf := make([]parquet.Row, batch)
+	for i := range buf {
+		buf[i] = make(parquet.Row, 0, width)
+	}
+	return buf
+}
+
+func readConvertedCount(t *testing.T, reader parquet.RowReader, input []parquet.Row, batch, want int) {
+	t.Helper()
+	if want == 0 {
+		return
+	}
+	buf := prepareSeekBuf(batch, seekRowWidth(input))
+	got := 0
+	for got < want {
+		k := min(batch, want-got)
+		n, err := reader.ReadRows(buf[:k])
+		if n < 0 || n > k {
+			t.Fatalf("ReadRows = %d", n)
+		}
+		for i := 0; i < n; i++ {
+			if !buf[i].Equal(input[got+i]) {
+				t.Fatalf("row %d: got %v want %v", got+i, buf[i], input[got+i])
+			}
+		}
+		got += n
+		if err != nil {
+			if errors.Is(err, io.EOF) && got == want {
+				return
+			}
+			t.Fatalf("read %d/%d: %v", got, want, err)
+		}
+		if n == 0 {
+			t.Fatalf("ReadRows stalled at %d/%d", got, want)
+		}
+	}
+}
+
+func readConvertedAll(t *testing.T, reader parquet.RowReader, batch, width int) []parquet.Row {
+	t.Helper()
+	buf := prepareSeekBuf(batch, width)
+	var got []parquet.Row
+	for {
+		n, err := reader.ReadRows(buf)
+		for i := 0; i < n; i++ {
+			got = append(got, buf[i].Clone())
+		}
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				t.Fatal(err)
+			}
+			return got
+		}
+		if n == 0 {
+			t.Fatal("ReadRows made no progress")
+		}
+	}
+}
+
+func assertConvertSeekSuffix(t *testing.T, reader parquet.RowReader, input []parquet.Row, batch, target int) {
+	t.Helper()
+	got := readConvertedAll(t, reader, batch, seekRowWidth(input))
+	start := target
+	if start > len(input) {
+		start = len(input)
+	}
+	want := input[start:]
+	if len(got) != len(want) {
+		t.Fatalf("got %d rows, want %d starting at %d", len(got), len(want), start)
+	}
+	for i := range want {
+		if !got[i].Equal(want[i]) {
+			t.Fatalf("row %d: got %v want %v", start+i, got[i], want[i])
+		}
+	}
+}
+
+func assertConvertSeekBackwardRejected(t *testing.T, reader parquet.RowSeeker, pos int) {
+	t.Helper()
+	for row := int64(-1); row < int64(pos); row++ {
+		err := reader.SeekToRow(row)
+		if err == nil {
+			t.Fatalf("SeekToRow(%d) succeeded; position is %d", row, pos)
+		}
+		want := fmt.Sprintf("from row %d to %d", pos, row)
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("SeekToRow(%d) error %q, want substring %q", row, err, want)
+		}
+	}
+}
+
+func assertConvertSeekPosition(t *testing.T, reader parquet.RowSeeker, pos int) {
+	t.Helper()
+	assertConvertSeekBackwardRejected(t, reader, pos)
+	if err := reader.SeekToRow(int64(pos)); err != nil {
+		t.Fatalf("SeekToRow(%d): %v", pos, err)
+	}
+}
+
 //go:fix inline
 func newInt64(i int64) *int64 { return new(i) }
 
