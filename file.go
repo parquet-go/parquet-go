@@ -524,7 +524,9 @@ func (f *File) ReadPageIndex() ([]format.ColumnIndex, []format.OffsetIndex, erro
 				return fmt.Errorf("resolving %s key: rowGroup=%d col=%d: %w", kind, i, j, err)
 			}
 			if key != nil {
-				plain, err := decryptWithLegacy(key, buffer, f.aadPrefix, f.fileUnique, module, []int16{int16(i), int16(j)}, &f.legacyModules)
+				// Row group and column ordinals use the same int16 truncation
+				// older writers stored in the AAD.
+				plain, err := decryptWithLegacy(key, buffer, f.aadPrefix, f.fileUnique, module, []int16{legacyAADOrdinal(i), legacyAADOrdinal(j)}, &f.legacyModules)
 				if err != nil {
 					return fmt.Errorf("decrypting %s: rowGroup=%d col=%d: %w", kind, i, j, err)
 				}
@@ -648,6 +650,7 @@ func (f *File) decryptAllColumnMetadata() error {
 			if len(chunk.EncryptedColumnMetadata) == 0 {
 				continue
 			}
+			colOrd := legacyAADOrdinal(colIdx)
 			var key []byte
 			switch crypto := chunk.CryptoMetadata.Value.(type) {
 			case *format.EncryptionWithFooterKey:
@@ -673,7 +676,7 @@ func (f *File) decryptAllColumnMetadata() error {
 				continue
 			}
 			// rg.Ordinal is reliable here because validateRowGroupOrdinals ran above.
-			plain, err := decryptWithLegacy(key, chunk.EncryptedColumnMetadata, f.aadPrefix, f.fileUnique, columnMetaDataModule, []int16{rg.Ordinal, int16(colIdx)}, &f.legacyModules)
+			plain, err := decryptWithLegacy(key, chunk.EncryptedColumnMetadata, f.aadPrefix, f.fileUnique, columnMetaDataModule, []int16{rg.Ordinal, colOrd}, &f.legacyModules)
 			if err != nil {
 				return fmt.Errorf("decrypting column metadata: rowGroup=%d col=%d: %w", rg.Ordinal, colIdx, err)
 			}
@@ -798,7 +801,7 @@ func (g *FileRowGroup) init(file *File, columns []*Column, rowGroup *format.RowG
 			column:          columns[i],
 			rowGroup:        rowGroup,
 			chunk:           chunk,
-			columnOrdinal:   int16(i),
+			columnOrdinal:   legacyAADOrdinal(i),
 			rowGroupOrdinal: rowGroup.Ordinal,
 		}
 		if file.decryption != nil {
@@ -1980,6 +1983,8 @@ func (f *FilePages) readEncryptedPage() (*format.PageHeader, *buffer[byte], erro
 	} else {
 		hdrModuleType = dataPageHeaderModule
 		bodyModuleType = dataPageBodyModule
+		// dataPageOrd is the int16 truncation older writers stored. Past
+		// math.MaxInt16 it wraps instead of failing the read.
 		pageOrd = d.dataPageOrd
 	}
 
@@ -2072,8 +2077,7 @@ func (f *FilePages) SeekToRow(rowIndex int64) error {
 		if target < 0 {
 			return ErrSeekOutOfRange
 		}
-
-		f.skip = rowIndex - pages[target].FirstRowIndex
+		skip := rowIndex - pages[target].FirstRowIndex
 
 		// The previous read left this page decoded. Replay that copy instead of
 		// reading it again, once the input sits on the following page so the
@@ -2087,6 +2091,7 @@ func (f *FilePages) SeekToRow(rowIndex int64) error {
 					return err
 				}
 			}
+			f.skip = skip
 			f.serveLastPage = true
 			return nil
 		}
@@ -2094,16 +2099,24 @@ func (f *FilePages) SeekToRow(rowIndex int64) error {
 
 		// already positioned at the target page
 		if f.index == target {
+			f.skip = skip
 			return nil
 		}
 
+		// Move the input before publishing f.index and f.skip. A failed seek
+		// must leave those fields on the previous page.
+		if err := f.seekToSectionOffset(pages[target].Offset - f.baseOffset); err != nil {
+			return err
+		}
 		f.index = target
-		// Sync decryption ordinal so the next readEncryptedPage uses the correct AAD.
+		f.skip = skip
+		// Sync decryption ordinal so the next readEncryptedPage uses the AAD
+		// the writer stored, including the int16 truncation past MaxInt16.
 		if f.dec != nil {
-			f.dec.dataPageOrd = int16(target)
+			f.dec.dataPageOrd = legacyAADOrdinal(target)
 			f.dec.dictPagePending = false
 		}
-		return f.seekToSectionOffset(pages[target].Offset - f.baseOffset)
+		return nil
 	}
 
 	f.rbuf.Reset(&f.section)
@@ -2125,7 +2138,7 @@ func (f *FilePages) positionAfterCachedPage(pages []format.PageLocation, target 
 	if f.dec != nil {
 		// readEncryptedPage increments the ordinal of the page it consumes.
 		// The next page is target+1, which has not been read yet.
-		f.dec.dataPageOrd = int16(target + 1)
+		f.dec.dataPageOrd = legacyAADOrdinal(target + 1)
 		f.dec.dictPagePending = false
 	}
 	return nil

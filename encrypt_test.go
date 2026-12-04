@@ -1984,9 +1984,10 @@ func TestEncryptionConcurrentRowGroupBloomFilter(t *testing.T) {
 		parquet.DictionaryMaxBytes(1),
 	)
 	rg := w.BeginGenericRowGroup()
-	// Cross the signed 16-bit page ordinal boundary, including a PLAIN page
-	// after dictionary fallback whose value appears only on the last page.
-	const pages = 1<<15 + 1
+	// Every data page ordinal that fits in an AAD short, including a PLAIN
+	// page after dictionary fallback whose value appears only on the last
+	// page. Ordinal 32768 does not fit and is rejected.
+	const pages = 1 << 15
 	for i := range pages {
 		value := int64(1)
 		if i == pages-1 {
