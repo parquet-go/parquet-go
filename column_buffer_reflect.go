@@ -542,8 +542,8 @@ func writeValueFuncOfList(columnIndex uint16, node Node) (uint16, writeValueFunc
 }
 
 func writeValueFuncOfMap(columnIndex uint16, node Node) (uint16, writeValueFunc) {
-	keyValue := mapKeyValueOf(node)
-	if len(keyValue.Fields()) == 1 {
+	keyValue, keyOnly := mapKeyValueOf(node)
+	if keyOnly {
 		key := fieldByName(keyValue, "key")
 		if !canWriteKeyOnlyMapKey(key) {
 			panic("cannot write key-only MAP: key contains an unsupported nested MAP schema")

@@ -1105,6 +1105,21 @@ func TestKeyOnlyMapNestedCollections(t *testing.T) {
 			t.Fatalf("got %#v, want %#v", got, want)
 		}
 	})
+	t.Run("legacy MAP value", func(t *testing.T) {
+		keyOnly := mapNode{Group{"map": Repeated(Group{"key": Int(32)})}}
+		schema := NewSchema("schema", Group{"m": Map(String(), keyOnly)})
+		want := []any{map[string]any{"m": map[string]any{
+			"outer": map[string]any{"map": []any{map[string]any{"key": int32(7)}}},
+		}}}
+		var buf bytes.Buffer
+		if err := Write(&buf, want, schema); err != nil {
+			t.Fatal(err)
+		}
+		if got := readGeneric[any](t, openTestFile(t, buf.Bytes())); !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %#v, want %#v", got, want)
+		}
+	})
+
 	for _, test := range []struct {
 		name string
 		key  Node

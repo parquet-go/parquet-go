@@ -515,8 +515,8 @@ func makeKeyValueType(keyValueElem reflect.Type, actualKey, actualVal reflect.Ty
 
 //go:noinline
 func deconstructFuncOfMap(columnIndex uint16, node Node) (uint16, deconstructFunc) {
-	keyValue := mapKeyValueOf(node)
-	if len(keyValue.Fields()) == 1 {
+	keyValue, keyOnly := mapKeyValueOf(node)
+	if keyOnly {
 		key := fieldByName(keyValue, "key")
 		if !canWriteKeyOnlyMapKey(key) {
 			// Defer rejection: readers also initialize the deconstructor.
@@ -964,46 +964,30 @@ func reconstructFuncOfList(columnIndex uint16, node Node, name string) (uint16, 
 
 //go:noinline
 func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFunc) {
-	keyValue := mapKeyValueOf(node)
+	keyValue, keyOnly := mapKeyValueOf(node)
 	// A MAP without a value field is represented as a list of keys.
-	if len(keyValue.Fields()) == 1 {
+	if keyOnly {
 		return reconstructFuncOfRepeated(columnIndex, fieldByName(keyValue, "key"), "key")
 	}
 	keyValueElem := keyValue.GoType().Elem()
 	keyValueSchema := schemaOf(keyValueElem)
 	keyInteger, keyUnsigned, keyBits := mapKeyIntegerFormat(fieldByName(keyValue, "key"))
 	valueNode := fieldByName(keyValue, "value")
-	var hasCollections bool
-	var hasKeyOnlyMap bool
-	var invalidList bool
-	forEachNodeOf("value", valueNode, func(name string, child Node) {
-		hasCollections = hasCollections || isList(child) || isMap(child)
-		if isMap(child) {
-			mapNode := child
-			if child.Repeated() {
-				mapNode = Required(child)
-			}
-			entry := lookupMapKeyValue(mapNode)
-			hasKeyOnlyMap = hasKeyOnlyMap || entry != nil && len(entry.Fields()) == 1
-		}
-		if isList(child) {
-			_, _, ok := listLogicalElement(child, name)
-			invalidList = invalidList || !ok
-		}
-	})
-	if invalidList {
+	var valueSchema mapValueSchema
+	valueSchema.inspect("value", valueNode, valueNode.Fields())
+	if valueSchema.invalidList {
 		return columnIndex + numLeafColumnsOf(node), func(reflect.Value, columnLevels, [][]Value) error {
 			return fmt.Errorf("map value contains a node with logical type LIST that does not match a supported list shape")
 		}
 	}
-	if !hasCollections || EqualNodes(Required(keyValue), keyValueSchema) {
+	if !valueSchema.hasCollections || EqualNodes(Required(keyValue), keyValueSchema) {
 		nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, keyValueSchema, "")
 		return nextColumnIndex, (&mapReconstructor{keyValueElem, reconstruct, keyInteger, keyUnsigned, keyBits}).reconstruct
 	}
 
 	// The MAP writer uses this Go-derived schema. Keep physical wrappers in
 	// values containing key-only MAPs so decoded values can be written back.
-	if hasKeyOnlyMap {
+	if valueSchema.hasKeyOnlyMap {
 		forEachNodeOf("value", valueNode, func(_ string, child Node) {
 			if isMap(child) {
 				mapKeyValueOf(Required(child))
@@ -1023,6 +1007,35 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 		keyUnsigned:      keyUnsigned,
 		keyBits:          keyBits,
 	}).reconstruct
+}
+
+type mapValueSchema struct {
+	hasCollections bool
+	hasKeyOnlyMap  bool
+	invalidList    bool
+}
+
+// inspect shares each field slice between collection validation and key-only
+// MAP detection. Only a candidate key-only entry needs another schema lookup.
+func (s *mapValueSchema) inspect(name string, node Node, fields []Field) {
+	s.hasCollections = s.hasCollections || isList(node) || isMap(node)
+	if isList(node) {
+		_, _, ok := listLogicalElement(node, name)
+		s.invalidList = s.invalidList || !ok
+	}
+	for _, field := range fields {
+		childFields := field.Fields()
+		if !s.hasKeyOnlyMap && len(childFields) == 1 && childFields[0].Name() == "key" &&
+			childFields[0].Required() && field.Repeated() &&
+			(field.Name() == "key_value" || field.Name() == "map") && isMap(node) {
+			mapNode := node
+			if node.Repeated() {
+				mapNode = Required(node)
+			}
+			_, s.hasKeyOnlyMap = lookupMapKeyValue(mapNode)
+		}
+		s.inspect(field.Name(), field, childFields)
+	}
 }
 
 type collectionMapReconstructor struct {

@@ -514,34 +514,34 @@ func listElementOf(node Node) Node {
 	return elem
 }
 
-func mapKeyValueOf(node Node) Node {
-	if keyValue := lookupMapKeyValue(node); keyValue != nil {
-		return keyValue
+func mapKeyValueOf(node Node) (Node, bool) {
+	if keyValue, keyOnly := lookupMapKeyValue(node); keyValue != nil {
+		return keyValue, keyOnly
 	}
 	panic("node with logical type MAP is not composed of a repeated .key_value group (or .map group) with a required key field and, if present, a value field")
 }
 
-func lookupMapKeyValue(node Node) Node {
+func lookupMapKeyValue(node Node) (Node, bool) {
 	if !node.Leaf() && (node.Required() || node.Optional()) {
 		for _, kv_name := range []string{"key_value", "map"} {
 			if keyValue := fieldByName(node, kv_name); keyValue != nil && !keyValue.Leaf() && keyValue.Repeated() {
 				k := fieldByName(keyValue, "key")
 				v := fieldByName(keyValue, "value")
 				if k != nil && k.Required() && (v != nil || len(keyValue.Fields()) == 1) {
-					return keyValue
+					return keyValue, v == nil
 				}
 			}
 		}
 	}
-	return nil
+	return nil, false
 }
 
 // canWriteKeyOnlyMapKey excludes nested MAPs whose Go-type round trip loses
 // collection annotations. Such keys can still be reconstructed from raw rows.
 func canWriteKeyOnlyMapKey(key Node) bool {
 	if isMap(key) {
-		entry := mapKeyValueOf(Required(key))
-		if len(entry.Fields()) > 1 {
+		entry, keyOnly := mapKeyValueOf(Required(key))
+		if !keyOnly {
 			var hasCollections bool
 			forEachNodeOf("", entry, func(_ string, child Node) {
 				hasCollections = hasCollections || isMap(child) || isList(child)
