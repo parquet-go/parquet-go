@@ -528,7 +528,15 @@ func makeKeyValueType(keyValueElem reflect.Type, actualKey, actualVal reflect.Ty
 
 //go:noinline
 func deconstructFuncOfMap(columnIndex uint16, node Node) (uint16, deconstructFunc) {
-	keyValue, keyOnly := mapKeyValueOf(node)
+	keyValue, keyOnly, ok := mapKeyValue(node)
+	if !ok {
+		// Reconstruct loads the deconstructor and the reconstructor together.
+		// Building this function must not panic; calling it still does, which
+		// is the write path for a MAP group with an invalid shape.
+		return columnIndex + numLeafColumnsOf(node), func([][]Value, columnLevels, reflect.Value) {
+			panic(invalidMapShape)
+		}
+	}
 	if keyOnly {
 		return deconstructFuncOfRepeated(columnIndex, fieldByName(keyValue, "key"))
 	}
@@ -970,7 +978,14 @@ func reconstructFuncOfList(columnIndex uint16, node Node, name string) (uint16, 
 
 //go:noinline
 func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFunc) {
-	keyValue, keyOnly := mapKeyValueOf(node)
+	keyValue, keyOnly, ok := mapKeyValue(node)
+	if !ok {
+		// The shape is rejected when a row is reconstructed. Building the
+		// reconstructor must not panic; OpenFile and ReadRows never reach here.
+		return columnIndex + numLeafColumnsOf(node), func(reflect.Value, columnLevels, [][]Value) error {
+			return errInvalidMapShape
+		}
+	}
 	if keyOnly {
 		return reconstructFuncOfRepeated(columnIndex, fieldByName(keyValue, "key"), "key")
 	}
