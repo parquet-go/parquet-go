@@ -125,22 +125,22 @@ func OpenFile(r io.ReaderAt, size int64, options ...FileOption) (*File, error) {
 	}
 
 	footerSize := int64(binary.LittleEndian.Uint32(b[:4]))
-	footerData := []byte(nil)
+	// The footer and its eight byte trailer have to fit in the file. The
+	// length comes from the file, so a small file can claim a footer of
+	// up to 4 GB; checking it here keeps a damaged file from making the
+	// process allocate that much memory before the read fails.
+	if footerSize > size-8 {
+		return nil, fmt.Errorf("parquet file footer of %d bytes does not fit in a file of %d bytes", footerSize, size)
+	}
+	if cast, ok := f.baseReader().(interface{ SetFooterSection(offset, length int64) }); ok {
+		cast.SetFooterSection(size-(footerSize+8), footerSize)
+	}
 
+	footerData := []byte(nil)
 	if footerSize <= optimisticFooterSize {
 		footerData = optimisticFooterData[optimisticFooterSize-footerSize : optimisticFooterSize]
 	} else {
-		// The footer and its eight byte trailer have to fit in the file. The
-		// length comes from the file, so a small file can claim a footer of
-		// up to 4 GB; checking it here keeps a damaged file from making the
-		// process allocate that much memory before the read fails.
-		if footerSize > size-8 {
-			return nil, fmt.Errorf("parquet file footer of %d bytes does not fit in a file of %d bytes", footerSize, size)
-		}
 		footerData = make([]byte, footerSize)
-		if cast, ok := f.reader.(interface{ SetFooterSection(offset, length int64) }); ok {
-			cast.SetFooterSection(size-(footerSize+8), footerSize)
-		}
 		if _, err := f.readAt(footerData, size-(footerSize+8)); err != nil {
 			return nil, fmt.Errorf("reading footer of parquet file: %w", err)
 		}
@@ -543,7 +543,7 @@ func (f *File) ReadPageIndex() ([]format.ColumnIndex, []format.OffsetIndex, erro
 	if columnIndexRange.present {
 		columnIndexes = make([]format.ColumnIndex, numColumnChunks)
 		var setSection func(offset, length int64)
-		if cast, ok := f.reader.(interface{ SetColumnIndexSection(offset, length int64) }); ok {
+		if cast, ok := f.baseReader().(interface{ SetColumnIndexSection(offset, length int64) }); ok {
 			setSection = cast.SetColumnIndexSection
 		}
 		err := readSection(
@@ -567,7 +567,7 @@ func (f *File) ReadPageIndex() ([]format.ColumnIndex, []format.OffsetIndex, erro
 	if offsetIndexRange.present {
 		offsetIndexes = make([]format.OffsetIndex, numColumnChunks)
 		var setSection func(offset, length int64)
-		if cast, ok := f.reader.(interface{ SetOffsetIndexSection(offset, length int64) }); ok {
+		if cast, ok := f.baseReader().(interface{ SetOffsetIndexSection(offset, length int64) }); ok {
 			setSection = cast.SetOffsetIndexSection
 		}
 		err := readSection(
@@ -2228,6 +2228,13 @@ func getBufioReaderPool(size int) *memory.Pool[bufio.Reader] {
 	return pool
 }
 
+func (f *File) baseReader() io.ReaderAt {
+	if r, ok := f.reader.(*optimisticFileReaderAt); ok {
+		return r.reader
+	}
+	return f.reader
+}
+
 func (f *File) readAt(p []byte, off int64) (int, error) {
 	return readAt(f.reader, p, off)
 }
@@ -2258,13 +2265,24 @@ func (r *optimisticFileReaderAt) ReadAt(p []byte, off int64) (n int, err error) 
 
 	if off >= r.offset {
 		n = copy(p, r.footer[off-r.offset:])
-		p = p[n:]
-		off += int64(n)
-		if len(p) == 0 {
-			return n, nil
+		if n < len(p) {
+			return n, io.EOF
 		}
+		return n, nil
 	}
 
-	rn, err := r.reader.ReadAt(p, off)
-	return n + rn, err
+	if off >= 0 && int64(len(p)) > r.offset-off {
+		prefix := int(r.offset - off)
+		rn, err := r.reader.ReadAt(p[:prefix], off)
+		if err != nil || rn < prefix {
+			return rn, err
+		}
+		n = rn + copy(p[prefix:], r.footer)
+		if n < len(p) {
+			return n, io.EOF
+		}
+		return n, nil
+	}
+
+	return r.reader.ReadAt(p, off)
 }
