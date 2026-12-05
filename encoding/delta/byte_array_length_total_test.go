@@ -1,0 +1,254 @@
+package delta
+
+import (
+	"bytes"
+	"fmt"
+	"math"
+	"math/rand"
+	"slices"
+	"testing"
+)
+
+// scalarPrefixSuffixTotals is the 64-bit length check used as the reference
+// for the accelerated validators. A negative length, a prefix longer than the
+// previous value, or a suffix total above maxLength is rejected. Totals are
+// the full sums, including sums that do not fit in an int32.
+func scalarPrefixSuffixTotals(prefix, suffix []int32, maxLength int) (int, int, error) {
+	if len(prefix) != len(suffix) {
+		return 0, 0, errPrefixAndSuffixLengthMismatch(len(prefix), len(suffix))
+	}
+	var sumP, sumS, last int64
+	for i := range prefix {
+		p := int64(prefix[i])
+		n := int64(suffix[i])
+		if p < 0 {
+			return 0, 0, errInvalidNegativePrefixLength(int(p))
+		}
+		if n < 0 {
+			return 0, 0, errInvalidNegativeValueLength(int(n))
+		}
+		if p > last {
+			return 0, 0, errPrefixLengthOutOfBounds(int(p), int(last))
+		}
+		sumP += p
+		sumS += n
+		last = p + n
+	}
+	if sumS > int64(maxLength) {
+		reported := int(sumS)
+		if sumS > int64(math.MaxInt) {
+			reported = math.MaxInt
+		}
+		return 0, 0, errValueLengthOutOfBounds(reported, maxLength)
+	}
+	if sumP > int64(math.MaxInt) || sumS > int64(math.MaxInt) {
+		return 0, 0, errValueLengthOutOfBounds(math.MaxInt, maxLength)
+	}
+	return int(sumP), int(sumS), nil
+}
+
+func deltaByteArrayPage(prefix, suffix []int32, payload []byte) []byte {
+	buf := encodeInt32(nil, prefix)
+	buf = encodeInt32(buf, suffix)
+	return append(buf, payload...)
+}
+
+func TestDecodeByteArrayRejectsOverflowingLengthTotal(t *testing.T) {
+	e := new(ByteArrayEncoding)
+	for _, tc := range overflowingLengthCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			page := deltaByteArrayPage(tc.prefix, tc.suffix, tc.payload)
+			_, _, err := e.DecodeByteArray(nil, page, nil)
+			if err == nil {
+				t.Fatal("DecodeByteArray returned nil error")
+			}
+			_, err = e.DecodeFixedLenByteArray(nil, page, 1)
+			if err == nil {
+				t.Fatal("DecodeFixedLenByteArray returned nil error")
+			}
+		})
+	}
+}
+
+func TestDecodeByteArrayRoundTripMod8(t *testing.T) {
+	e := new(ByteArrayEncoding)
+	for _, n := range []int{0, 1, 7, 8, 9, 15, 16, 17, 31, 32} {
+		values := make([]byte, 0, n*8)
+		offsets := []uint32{0}
+		var last []byte
+		for i := range n {
+			value := append(append([]byte{}, last[:min(len(last), 3)]...), byte('a'+byte(i%26)))
+			if i%5 == 0 {
+				value = []byte{byte('A' + byte(i%26))}
+			}
+			values = append(values, value...)
+			offsets = append(offsets, uint32(len(values)))
+			last = values[offsets[len(offsets)-2]:]
+		}
+		encoded, err := e.EncodeByteArray(nil, values, offsets)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, trailing := range []int{0, 1, 65} {
+			src := append(bytes.Clone(encoded), bytes.Repeat([]byte{0xee}, trailing)...)
+			decoded, decodedOffsets, err := e.DecodeByteArray(nil, src, nil)
+			if err != nil {
+				t.Fatalf("n=%d trailing=%d: %v", n, trailing, err)
+			}
+			if !bytes.Equal(decoded, values) {
+				t.Fatalf("n=%d trailing=%d: decoded %d bytes, want %d", n, trailing, len(decoded), len(values))
+			}
+			if !slices.Equal(decodedOffsets, offsets) {
+				t.Fatalf("n=%d trailing=%d: offsets = %v, want %v", n, trailing, decodedOffsets, offsets)
+			}
+		}
+
+		fixed := make([]byte, n*4)
+		for i := range fixed {
+			fixed[i] = byte(i)
+		}
+		if n == 0 {
+			continue
+		}
+		encoded, err = e.EncodeFixedLenByteArray(nil, fixed, 4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := e.DecodeFixedLenByteArray(nil, append(bytes.Clone(encoded), 0xee), 4)
+		if err != nil {
+			t.Fatalf("fixed n=%d: %v", n, err)
+		}
+		if !bytes.Equal(decoded, fixed) {
+			t.Fatalf("fixed n=%d: decoded values differ", n)
+		}
+	}
+}
+
+type lengthTotalCase struct {
+	name    string
+	prefix  []int32
+	suffix  []int32
+	payload []byte
+	// maxLength is passed to the validators. Decode tests ignore it and use
+	// the payload length.
+	maxLength int
+}
+
+func overflowingLengthCases() []lengthTotalCase {
+	eight := func(v int32) []int32 {
+		out := make([]int32, 8)
+		for i := range out {
+			out[i] = v
+		}
+		return out
+	}
+	zeros := make([]int32, 8)
+	return []lengthTotalCase{
+		{name: "eight suffixes of 1<<28", prefix: zeros, suffix: eight(1 << 28), payload: []byte{1}},
+		{name: "sixteen suffixes of 1<<28", prefix: make([]int32, 16), suffix: repeatInt32(1<<28, 16), payload: []byte{2}},
+		{name: "128 suffixes of 1<<28", prefix: make([]int32, 128), suffix: repeatInt32(1<<28, 128), payload: []byte{3}},
+		{name: "eight max int32 suffixes", prefix: zeros, suffix: eight(math.MaxInt32), payload: nil},
+		{name: "suffix total wraps past 2^32", prefix: []int32{0, 0, 0}, suffix: []int32{math.MaxInt32, math.MaxInt32, 2}, payload: []byte{9, 9, 9}},
+	}
+}
+
+func repeatInt32(v int32, n int) []int32 {
+	out := make([]int32, n)
+	for i := range out {
+		out[i] = v
+	}
+	return out
+}
+
+func prefixSuffixLengthCases() []lengthTotalCase {
+	cases := []lengthTotalCase{
+		{name: "empty", prefix: []int32{}, suffix: []int32{}, maxLength: 0},
+		{name: "one zero", prefix: []int32{0}, suffix: []int32{0}, maxLength: 0},
+		{name: "one value exact", prefix: []int32{0}, suffix: []int32{5}, maxLength: 5},
+		{name: "one value over", prefix: []int32{0}, suffix: []int32{5}, maxLength: 4},
+		{name: "negative prefix", prefix: []int32{-1}, suffix: []int32{0}, maxLength: 0},
+		{name: "negative suffix", prefix: []int32{0}, suffix: []int32{-3}, maxLength: 0},
+		{name: "prefix longer than previous", prefix: []int32{0, 2}, suffix: []int32{1, 0}, maxLength: 1},
+		{name: "seven small", prefix: []int32{0, 1, 1, 0, 2, 2, 0}, suffix: []int32{2, 1, 0, 3, 0, 1, 4}, maxLength: 20},
+		{name: "nine with tail prefix", prefix: []int32{0, 1, 1, 1, 1, 1, 1, 1, 1}, suffix: []int32{2, 1, 0, 1, 0, 1, 0, 1, 1}, maxLength: 10},
+	}
+	// Sums around 2^31 spread across lanes, where a 32-bit reduction wraps
+	// but each lane stays below 2^31.
+	cases = append(cases,
+		lengthTotalCase{name: "eight 1<<28 just under max", prefix: repeatInt32(0, 8), suffix: repeatInt32(1<<28, 8), maxLength: 1<<31 - 1},
+		lengthTotalCase{name: "eight 1<<28 small max", prefix: repeatInt32(0, 8), suffix: repeatInt32(1<<28, 8), maxLength: 8},
+		lengthTotalCase{name: "eight max int32", prefix: repeatInt32(0, 8), suffix: repeatInt32(math.MaxInt32, 8), maxLength: math.MaxInt},
+		lengthTotalCase{name: "sum just below 2^31", prefix: repeatInt32(0, 8), suffix: []int32{1<<28 - 1, 1<<28 - 1, 1<<28 - 1, 1<<28 - 1, 1<<28 - 1, 1<<28 - 1, 1<<28 - 1, 1<<28 - 1}, maxLength: math.MaxInt},
+		lengthTotalCase{name: "sixteen 1<<28", prefix: repeatInt32(0, 16), suffix: repeatInt32(1<<28, 16), maxLength: math.MaxInt},
+		lengthTotalCase{name: "nine 1<<28", prefix: repeatInt32(0, 9), suffix: repeatInt32(1<<28, 9), maxLength: math.MaxInt},
+		lengthTotalCase{name: "56 of 1<<28", prefix: repeatInt32(0, 56), suffix: repeatInt32(1<<28, 56), maxLength: math.MaxInt},
+		lengthTotalCase{name: "64 of 1<<28 lane at 2^31", prefix: repeatInt32(0, 64), suffix: repeatInt32(1<<28, 64), maxLength: math.MaxInt},
+		lengthTotalCase{name: "64 of 1<<28 small max", prefix: repeatInt32(0, 64), suffix: repeatInt32(1<<28, 64), maxLength: 0},
+		// Sixteen adds of 1<<28 in one lane. The lane passes through 1<<31
+		// and wraps back to 0. The accelerated total must not be that 0.
+		lengthTotalCase{name: "128 of 1<<28 lane wraps to 0", prefix: repeatInt32(0, 128), suffix: repeatInt32(1<<28, 128), maxLength: math.MaxInt},
+		lengthTotalCase{name: "128 of 1<<28 small max", prefix: repeatInt32(0, 128), suffix: repeatInt32(1<<28, 128), maxLength: 0},
+	)
+	// Repeated prefixes: the suffix total stays small while the prefix total
+	// crosses 2^31.
+	prefix := make([]int32, 16)
+	suffix := make([]int32, 16)
+	suffix[0] = 1 << 28
+	for i := 1; i < len(prefix); i++ {
+		prefix[i] = 1 << 28
+	}
+	cases = append(cases, lengthTotalCase{name: "prefix total crosses 2^31", prefix: prefix, suffix: suffix, maxLength: 1 << 28})
+
+	r := rand.New(rand.NewSource(1))
+	for _, n := range []int{0, 1, 3, 8, 9, 15, 17, 32} {
+		prefix := make([]int32, n)
+		suffix := make([]int32, n)
+		var last int32
+		var sumS int32
+		for i := range n {
+			if last > 0 {
+				prefix[i] = int32(r.Intn(int(last) + 1))
+			}
+			suffix[i] = int32(r.Intn(32))
+			last = prefix[i] + suffix[i]
+			sumS += suffix[i]
+		}
+		cases = append(cases, lengthTotalCase{
+			name: fmt.Sprintf("random small n=%d", n), prefix: prefix, suffix: suffix, maxLength: int(sumS),
+		})
+		if sumS == 0 {
+			continue
+		}
+		cases = append(cases, lengthTotalCase{
+			name: fmt.Sprintf("random small over n=%d", n), prefix: prefix, suffix: suffix, maxLength: int(sumS) - 1,
+		})
+	}
+	return cases
+}
+
+// lanesStayBelow31 reports whether every 8-wide lane sum stays below 2^31
+// and no value length at or above 2^31 is followed by another value that the
+// vector loop compares with a signed 32-bit length. Those inputs are decided
+// entirely by the accelerated check.
+func lanesStayBelow31(prefix, suffix []int32) bool {
+	if len(prefix) != len(suffix) {
+		return false
+	}
+	var laneP, laneS [8]int64
+	for i := range prefix {
+		p := int64(prefix[i])
+		n := int64(suffix[i])
+		if p < 0 || n < 0 {
+			return true
+		}
+		laneP[i%8] += p
+		laneS[i%8] += n
+		if laneP[i%8] >= 1<<31 || laneS[i%8] >= 1<<31 {
+			return false
+		}
+		if p+n >= 1<<31 && i+1 < len(prefix) && (i%8 != 7 || i+8 < len(prefix)) {
+			return false
+		}
+	}
+	return true
+}
