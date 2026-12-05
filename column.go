@@ -968,14 +968,12 @@ func (c *Column) decodeDataPage(header DataPageHeader, numValues int, repetition
 	}
 
 	values := pageType.NewValues(pageValues, pageOffsets)
-	// Zero declared values leave the buffer empty. An RLE or dictionary run
-	// in the payload would otherwise expand into that empty buffer.
-	if numValues > 0 || !expandsRLERuns(pageEncoding) {
-		var err error
-		values, err = pageType.Decode(values, data, pageEncoding)
-		if err != nil {
-			return nil, err
-		}
+	if err := rejectDataPageRuns(pageEncoding, pageKind, numValues, data); err != nil {
+		return nil, err
+	}
+	values, err := pageType.Decode(values, data, pageEncoding)
+	if err != nil {
+		return nil, err
 	}
 
 	if isDictionaryEncoding(pageEncoding) {
@@ -1049,18 +1047,9 @@ func decodeLevelsV2(enc encoding.Encoding, numValues int, data []byte, length in
 	return levels, data[length:], err
 }
 
-// expandsRLERuns reports whether decoding a page with enc can turn a short
-// payload into a repeated run longer than the declared value count.
-func expandsRLERuns(enc encoding.Encoding) bool {
-	return enc.Encoding() == format.RLE || isDictionaryEncoding(enc)
-}
-
 func decodeLevels(enc encoding.Encoding, numValues int, data []byte) (levels *buffer[byte], err error) {
-	// A page that declares no values has nothing to expand. The length
-	// prefix was already checked by the caller. Decoding the payload here
-	// would allocate a repeated run into an empty buffer.
-	if numValues == 0 {
-		return buffers.get(0), nil
+	if err := rejectLevelRuns(enc, numValues, data); err != nil {
+		return nil, err
 	}
 	levels = buffers.get(numValues)
 	decoded, err := enc.DecodeLevels(levels.data.Slice(), data)
@@ -1113,9 +1102,13 @@ func (c *Column) decodeDictionary(header DictionaryPageHeader, page *buffer[byte
 
 	// Dictionaries always have PLAIN encoding, so we need to allocate offsets for the decoded page.
 	numValues := int(header.NumValues())
-	dictBufferSize := pageType.EstimateDecodeSize(numValues, pageData, LookupEncoding(pageEncoding))
+	pageEnc := LookupEncoding(pageEncoding)
+	if err := rejectDictionaryPageRuns(pageEnc, pageType.Kind(), numValues, pageData); err != nil {
+		return nil, err
+	}
+	dictBufferSize := pageType.EstimateDecodeSize(numValues, pageData, pageEnc)
 	values := pageType.NewValues(make([]byte, 0, dictBufferSize), make([]uint32, 0, numValues))
-	values, err := pageType.Decode(values, pageData, LookupEncoding(pageEncoding))
+	values, err := pageType.Decode(values, pageData, pageEnc)
 	if err != nil {
 		return nil, err
 	}

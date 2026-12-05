@@ -32,8 +32,7 @@ func (e *DictionaryEncoding) DecodeInt32(dst []int32, src []byte) ([]int32, erro
 		return dst[:0], nil
 	}
 	buf := unsafecast.Slice[byte](dst)
-	limit := byteLimit(buf)
-	buf, err := decodeInt32(buf[:0], src[1:], uint(src[0]), limit)
+	buf, err := decodeInt32(buf[:0], src[1:], uint(src[0]))
 	return unsafecast.Slice[int32](buf), e.wrap(err)
 }
 

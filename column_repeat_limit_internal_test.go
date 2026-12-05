@@ -3,7 +3,7 @@ package parquet
 import (
 	"bytes"
 	"encoding/binary"
-	"io"
+	"errors"
 	"runtime"
 	"testing"
 
@@ -11,8 +11,6 @@ import (
 	"github.com/parquet-go/parquet-go/format"
 )
 
-// TestDecodeLevelsRepeatLimit checks that a repeated level run does not grow
-// the buffer past the page's declared value count.
 func TestDecodeLevelsRepeatLimit(t *testing.T) {
 	enc := &levelEncodingsRLE[0]
 	const large = 1 << 20
@@ -29,16 +27,15 @@ func TestDecodeLevelsRepeatLimit(t *testing.T) {
 			t.Fatalf("len = %d, want 0", got.data.Len())
 		}
 		if len(rest) != 0 {
-			t.Fatalf("rest = %x, want empty", rest)
+			t.Fatalf("rest = %x", rest)
 		}
 	})
 
-	t.Run("zero rows large run", func(t *testing.T) {
+	t.Run("zero rows repeated run", func(t *testing.T) {
 		body := append(levelRun(large), 1)
-		got := allocLevels(t, enc, 0, body)
-		defer got.unref()
-		if got.data.Len() != 0 {
-			t.Fatalf("len = %d, want 0", got.data.Len())
+		_, err := decodeLevelsAlloc(t, enc, 0, body)
+		if !errors.Is(err, ErrCorrupted) {
+			t.Fatalf("err = %v, want %v", err, ErrCorrupted)
 		}
 	})
 
@@ -61,165 +58,200 @@ func TestDecodeLevelsRepeatLimit(t *testing.T) {
 				t.Fatalf("levels = %x, want %x", got.data.Slice(), levels)
 			}
 			if !bytes.Equal(rest, []byte{0x5a}) {
-				t.Fatalf("rest = %x, want 5a", rest)
+				t.Fatalf("rest = %x", rest)
 			}
 		})
 	}
 
 	t.Run("exact", func(t *testing.T) {
 		const n = 4
-		body := append(levelRun(n), 1)
-		got := mustLevels(t, enc, n, body)
+		got := mustLevels(t, enc, n, append(levelRun(n), 1))
 		defer got.unref()
 		if !bytes.Equal(got.data.Slice(), bytes.Repeat([]byte{1}, n)) {
 			t.Fatalf("levels = %x", got.data.Slice())
 		}
 	})
 
-	t.Run("one over", func(t *testing.T) {
-		const n = 4
-		body := append(levelRun(n+1), 1)
-		got := mustLevels(t, enc, n, body)
-		defer got.unref()
-		if got.data.Len() != n {
-			t.Fatalf("len = %d, want %d", got.data.Len(), n)
-		}
-		if !bytes.Equal(got.data.Slice(), bytes.Repeat([]byte{1}, n)) {
-			t.Fatalf("levels = %x", got.data.Slice())
+	t.Run("one over the group", func(t *testing.T) {
+		_, err := decodeLevelsAlloc(t, enc, 4, append(levelRun(9), 1))
+		if !errors.Is(err, ErrCorrupted) {
+			t.Fatalf("err = %v, want %v", err, ErrCorrupted)
 		}
 	})
 
 	t.Run("large run", func(t *testing.T) {
-		const n = 4
-		body := append(levelRun(large), 1)
-		got := mustLevels(t, enc, n, body)
-		defer got.unref()
-		if got.data.Len() != n || !bytes.Equal(got.data.Slice(), bytes.Repeat([]byte{1}, n)) {
-			t.Fatalf("levels = %x", got.data.Slice())
+		_, err := decodeLevelsAlloc(t, enc, 4, append(levelRun(large), 1))
+		if !errors.Is(err, ErrCorrupted) {
+			t.Fatalf("err = %v, want %v", err, ErrCorrupted)
 		}
 	})
 
-	t.Run("three large runs", func(t *testing.T) {
-		const n = 4
-		body := append(levelRun(large), 1)
-		body = append(append(body, levelRun(large)...), 1)
-		body = append(append(body, levelRun(large)...), 1)
-		got := mustLevels(t, enc, n, body)
+	t.Run("padded repeated group kept", func(t *testing.T) {
+		// A repeated run of eight for three declared values is what writers
+		// emit. The page keeps the declared prefix.
+		got := mustLevels(t, enc, 3, append(levelRun(8), 1))
 		defer got.unref()
-		if got.data.Len() != n {
-			t.Fatalf("len = %d, want %d", got.data.Len(), n)
+		if got.data.Len() != 3 {
+			t.Fatalf("len = %d, want 3", got.data.Len())
+		}
+	})
+
+	t.Run("bit-packed tail kept", func(t *testing.T) {
+		// One bit-packed group is eight values. The page declares three and
+		// keeps the prefix.
+		body := []byte{0x03, 0x01}
+		got := mustLevels(t, enc, 3, body)
+		defer got.unref()
+		if got.data.Len() != 3 {
+			t.Fatalf("len = %d, want 3", got.data.Len())
 		}
 	})
 
 	t.Run("empty src many rows", func(t *testing.T) {
-		got, _, err := decodeLevelsV1(enc, 4, levelPrefix(0, nil))
-		if got != nil {
-			defer got.unref()
-		}
+		_, _, err := decodeLevelsV1(enc, 4, levelPrefix(0, nil))
 		if err == nil {
 			t.Fatal("expected an error for a short level payload")
 		}
 	})
+}
 
-	t.Run("dictionary page one over", func(t *testing.T) {
-		col := &Column{typ: ByteArrayType, schema: &format.SchemaElement{Name: "s"}}
-		dict := newTestByteArrayDictionary("a", "b")
-		const n = 4
-		// Bit width 1, one repeated index of 1, five values. The page keeps four.
-		body := append(levelRun(n+1), 1)
-		data := append([]byte{1}, body...)
-		page, err := decodeDictionaryPageResult(col, dict, format.RLEDictionary, n, data)
-		page = mustDictionaryPage(t, page, err)
-		defer Release(page)
-		if got, want := page.NumValues(), int64(n); got != want {
-			t.Fatalf("values = %d, want %d", got, want)
-		}
-		if got, want := readPageStrings(t, page), []string{"b", "b", "b", "b"}; !stringSlicesEqual(got, want) {
-			t.Fatalf("values = %q, want %q", got, want)
+func TestDictionaryPageRepeatLimit(t *testing.T) {
+	const large = 1 << 20
+
+	t.Run("boolean rle zero", func(t *testing.T) {
+		col := &Column{typ: BooleanType, schema: &format.SchemaElement{Name: "b"}}
+		// 1<<23 bits is about 1 MiB when expanded. The bound is the declared
+		// count, so decoding zero values stays small.
+		body := append(levelRun(1<<23), 1)
+		page := booleanPayload(body)
+		_, err := decodeDictAlloc(t, col, format.RLE, 0, page)
+		if !errors.Is(err, ErrCorrupted) {
+			t.Fatalf("err = %v, want %v", err, ErrCorrupted)
 		}
 	})
 
-	t.Run("dictionary page zero rows", func(t *testing.T) {
-		col := &Column{typ: ByteArrayType, schema: &format.SchemaElement{Name: "s"}}
-		dict := newTestByteArrayDictionary("a")
-		body := append(levelRun(large), 1)
-		data := append([]byte{1}, body...)
-		page, err := decodeDictionaryPageResult(col, dict, format.RLEDictionary, 0, data)
-		page = mustDictionaryPage(t, page, err)
-		defer Release(page)
-		if page.NumValues() != 0 {
-			t.Fatalf("values = %d, want 0", page.NumValues())
-		}
-	})
-
-	t.Run("boolean page one over", func(t *testing.T) {
-		col := newBooleanColumn(t)
-		const n = 8
-		body := append(levelRun(n+1), 1)
-		page := mustBooleanPage(t, col, n, body)
-		defer Release(page)
-		if page.NumValues() != n {
-			t.Fatalf("values = %d, want %d", page.NumValues(), n)
-		}
-		values := make([]Value, n)
-		read, err := page.Values().ReadValues(values)
-		if err != nil && err != io.EOF {
+	t.Run("boolean rle one", func(t *testing.T) {
+		col := &Column{typ: BooleanType, schema: &format.SchemaElement{Name: "b"}}
+		page := booleanPayload(append(levelRun(1), 1))
+		dict, err := col.decodeDictionary(DictionaryPageHeader{header: &format.DictionaryPageHeader{
+			NumValues: 1,
+			Encoding:  format.RLE,
+		}}, newBuffer(page), -1)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if read != n {
-			t.Fatalf("read %d values, want %d", read, n)
+		if dict.Len() != 1 {
+			t.Fatalf("len = %d, want 1", dict.Len())
 		}
-		for i, value := range values {
-			if !value.Boolean() {
-				t.Fatalf("value %d is false", i)
+	})
+
+	t.Run("int32 rle dictionary zero", func(t *testing.T) {
+		col := &Column{typ: Int32Type, schema: &format.SchemaElement{Name: "i"}}
+		data := append([]byte{0}, levelRun(large)...)
+		_, err := decodeDictAlloc(t, col, format.RLEDictionary, 0, data)
+		if !errors.Is(err, ErrCorrupted) {
+			t.Fatalf("err = %v, want %v", err, ErrCorrupted)
+		}
+	})
+
+	t.Run("int32 rle dictionary one", func(t *testing.T) {
+		col := &Column{typ: Int32Type, schema: &format.SchemaElement{Name: "i"}}
+		data := append([]byte{0}, levelRun(1)...)
+		dict, err := col.decodeDictionary(DictionaryPageHeader{header: &format.DictionaryPageHeader{
+			NumValues: 1,
+			Encoding:  format.RLEDictionary,
+		}}, newBuffer(data), -1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dict.Len() != 1 {
+			t.Fatalf("len = %d, want 1", dict.Len())
+		}
+	})
+
+	t.Run("int32 rle dictionary empty", func(t *testing.T) {
+		col := &Column{typ: Int32Type, schema: &format.SchemaElement{Name: "i"}}
+		dict, err := col.decodeDictionary(DictionaryPageHeader{header: &format.DictionaryPageHeader{
+			NumValues: 0,
+			Encoding:  format.RLEDictionary,
+		}}, newBuffer([]byte{}), -1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dict.Len() != 0 {
+			t.Fatalf("len = %d, want 0", dict.Len())
+		}
+	})
+
+	t.Run("indexed data page padded group", func(t *testing.T) {
+		col := &Column{typ: ByteArrayType, schema: &format.SchemaElement{Name: "s"}}
+		dict := newTestByteArrayDictionary("a")
+		data := append([]byte{0}, levelRun(8)...)
+		page, err := decodeDictionaryPageResult(col, dict, format.RLEDictionary, 3, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer Release(page)
+		if page.NumValues() != 3 {
+			t.Fatalf("values = %d, want 3", page.NumValues())
+		}
+	})
+
+	t.Run("indexed data page zero", func(t *testing.T) {
+		col := &Column{typ: ByteArrayType, schema: &format.SchemaElement{Name: "s"}}
+		dict := newTestByteArrayDictionary("a")
+		data := append([]byte{1}, append(levelRun(large), 1)...)
+		before := totalAlloc()
+		page, err := decodeDictionaryPageResult(col, dict, format.RLEDictionary, 0, data)
+		if grew := totalAlloc() - before; grew > 1<<18 {
+			if page != nil {
+				Release(page)
 			}
+			t.Fatalf("allocated %d bytes", grew)
+		}
+		if page != nil {
+			Release(page)
+		}
+		if !errors.Is(err, ErrCorrupted) {
+			t.Fatalf("err = %v, want %v", err, ErrCorrupted)
 		}
 	})
 }
 
-func newBooleanColumn(t *testing.T) *Column {
+func decodeLevelsAlloc(t *testing.T, enc *rle.Encoding, n int, body []byte) (*buffer[byte], error) {
 	t.Helper()
-	return &Column{
-		typ:    BooleanType,
-		schema: &format.SchemaElement{Name: "b"},
+	before := totalAlloc()
+	got, _, err := decodeLevelsV1(enc, n, levelPrefix(uint32(len(body)), body))
+	if grew := totalAlloc() - before; grew > 1<<18 {
+		if got != nil {
+			got.unref()
+		}
+		t.Fatalf("allocated %d bytes decoding %d declared values", grew, n)
 	}
+	return got, err
 }
 
-func mustBooleanPage(t *testing.T, col *Column, n int, body []byte) Page {
+func decodeDictAlloc(t *testing.T, col *Column, enc format.Encoding, n int32, data []byte) (Dictionary, error) {
 	t.Helper()
-	pageData := make([]byte, 4+len(body))
-	binary.LittleEndian.PutUint32(pageData, uint32(len(body)))
-	copy(pageData[4:], body)
-	page, err := col.decodeDataPageV1(DataPageHeaderV1{header: &format.DataPageHeader{
-		NumValues:               int32(n),
-		Encoding:                format.RLE,
-		DefinitionLevelEncoding: format.RLE,
-		RepetitionLevelEncoding: format.RLE,
-	}}, newBuffer(pageData), nil, -1)
-	if err != nil {
-		t.Fatal(err)
+	before := totalAlloc()
+	dict, err := col.decodeDictionary(DictionaryPageHeader{header: &format.DictionaryPageHeader{
+		NumValues: n,
+		Encoding:  enc,
+	}}, newBuffer(data), -1)
+	if grew := totalAlloc() - before; grew > 1<<18 {
+		t.Fatalf("allocated %d bytes", grew)
 	}
-	return page
+	return dict, err
 }
 
 func mustLevels(t *testing.T, enc *rle.Encoding, n int, body []byte) *buffer[byte] {
 	t.Helper()
-	return allocLevels(t, enc, n, body)
-}
-
-// allocLevels fails when decoding allocates the repeated run instead of
-// stopping at numValues. A pool buffer's capacity is not a signal: a previous
-// test may have returned a large buffer.
-func allocLevels(t *testing.T, enc *rle.Encoding, n int, body []byte) *buffer[byte] {
-	t.Helper()
-	before := totalAlloc()
-	got, _, err := decodeLevelsV1(enc, n, levelPrefix(uint32(len(body)), body))
+	got, err := decodeLevelsAlloc(t, enc, n, body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if grew := totalAlloc() - before; grew > 1<<18 {
-		got.unref()
-		t.Fatalf("allocated %d bytes decoding %d declared values", grew, n)
+	if got == nil {
+		t.Fatal("nil levels")
 	}
 	return got
 }
@@ -235,4 +267,11 @@ func levelRun(count int) []byte {
 	var buf [binary.MaxVarintLen64]byte
 	n := binary.PutUvarint(buf[:], uint64(count)<<1)
 	return append([]byte(nil), buf[:n]...)
+}
+
+func booleanPayload(body []byte) []byte {
+	page := make([]byte, 4+len(body))
+	binary.LittleEndian.PutUint32(page, uint32(len(body)))
+	copy(page[4:], body)
+	return page
 }

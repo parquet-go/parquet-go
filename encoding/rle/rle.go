@@ -62,10 +62,7 @@ func (e *Encoding) EncodeInt32(dst []byte, src []int32) ([]byte, error) {
 }
 
 func (e *Encoding) DecodeLevels(dst []uint8, src []byte) ([]uint8, error) {
-	// The length is the caller's declared value count. Take it before dst[:0]
-	// drops the length and keeps only the capacity.
-	limit := byteLimit(dst)
-	dst, err := decodeBytes(dst[:0], src, uint(e.BitWidth), limit)
+	dst, err := decodeBytes(dst[:0], src, uint(e.BitWidth))
 	return dst, e.wrap(err)
 }
 
@@ -88,8 +85,7 @@ func (e *Encoding) DecodeBoolean(dst []byte, src []byte) ([]byte, error) {
 	if length == 0 {
 		return dst[:0], nil
 	}
-	limit := byteLimit(dst)
-	dst, err := decodeBits(dst[:0], src[4:4+length], limit)
+	dst, err := decodeBits(dst[:0], src[4:4+length])
 	return dst, e.wrap(err)
 }
 
@@ -183,57 +179,6 @@ func errTooManyValues() error {
 	return fmt.Errorf("decoded run-length block cannot have more than %d values", maxSupportedValueCount)
 }
 
-// byteLimit is the most bytes one decode may write.
-//
-// Page decoders size the destination to the declared value count, so a
-// positive length is that count for levels and the byte width of that count
-// for booleans and dictionary indexes. A zero length with spare capacity is
-// reused storage, and the capacity is the bound. A nil slice, or an empty
-// slice with no capacity, asks the decoder to allocate the run.
-func byteLimit(dst []byte) int {
-	if len(dst) > 0 {
-		return len(dst)
-	}
-	return cap(dst)
-}
-
-// clampRepeat is the number of stride-byte values that fit in limit at
-// offset. A non-positive limit means the caller did not bound the buffer.
-// stop is set when count was reduced, and the caller returns after writing
-// that prefix instead of allocating the rest of the run.
-func clampRepeat(offset, limit int, count, stride uint64) (n uint64, stop bool) {
-	if limit <= 0 || stride == 0 {
-		return count, false
-	}
-	if offset >= limit {
-		return 0, true
-	}
-	space := uint64(limit-offset) / stride
-	if count > space {
-		return space, true
-	}
-	return count, false
-}
-
-// clampBits is the number of boolean bits that fit in a limit-byte bitmap
-// which already holds nbits. A non-positive limit means the bitmap is not
-// bounded. stop is set when count was reduced.
-func clampBits(nbits, limit int, count uint64) (n uint64, stop bool) {
-	if limit <= 0 {
-		return count, false
-	}
-	maxBits := uint64(limit) * 8
-	have := uint64(nbits)
-	if have >= maxBits {
-		return 0, true
-	}
-	space := maxBits - have
-	if count > space {
-		return space, true
-	}
-	return count, false
-}
-
 // bitPackedRunLen is the number of payload bytes in a bit-packed run of
 // count groups of eight values at bitWidth, when that many bytes remain in
 // src at i.
@@ -267,8 +212,7 @@ func mulFit(offset int, count, stride uint64) (int, bool) {
 
 func (e *Encoding) DecodeInt32(dst []int32, src []byte) ([]int32, error) {
 	buf := unsafecast.Slice[byte](dst)
-	limit := byteLimit(buf)
-	buf, err := decodeInt32(buf[:0], src, uint(e.BitWidth), limit)
+	buf, err := decodeInt32(buf[:0], src, uint(e.BitWidth))
 	return unsafecast.Slice[int32](buf), e.wrap(err)
 }
 
@@ -434,7 +378,7 @@ func encodeInt32(dst []byte, src []int32, bitWidth uint) ([]byte, error) {
 	return dst, nil
 }
 
-func decodeBits(dst, src []byte, limit int) ([]byte, error) {
+func decodeBits(dst, src []byte) ([]byte, error) {
 	var nbits int
 	for i := 0; i < len(src); {
 		count, bitpacked, next, ok := readHeaderFast(src, i)
@@ -469,16 +413,6 @@ func decodeBits(dst, src []byte, limit int) ([]byte, error) {
 			word := src[i]
 			i++
 
-			// A repeated run stops at the destination the caller sized. The
-			// rest of the run is not allocated.
-			room, stop := clampBits(nbits, limit, count)
-			if room == 0 {
-				if nbits == 0 {
-					return dst[:0], nil
-				}
-				return dst[:(nbits+7)/8], nil
-			}
-			count = room
 			// appendBooleanRun sizes the bitmap from nbits+count+7. That sum
 			// has to fit in an int. On a 32-bit platform a count near MaxInt
 			// wraps, and the negative length panics in the slice.
@@ -489,9 +423,6 @@ func decodeBits(dst, src []byte, limit int) ([]byte, error) {
 			// this encoder used to write both fill the run.
 			dst = appendBooleanRun(dst, nbits, int(count), word != 0)
 			nbits += int(count)
-			if stop {
-				return dst[:(nbits+7)/8], nil
-			}
 		}
 	}
 	if nbits == 0 {
@@ -566,7 +497,7 @@ func appendBooleanPacked(dst []byte, nbits int, src []byte) []byte {
 	return dst
 }
 
-func decodeBytes(dst, src []byte, bitWidth uint, limit int) ([]byte, error) {
+func decodeBytes(dst, src []byte, bitWidth uint) ([]byte, error) {
 	if bitWidth > 8 {
 		return dst, errDecodeInvalidBitWidth("INT8", bitWidth)
 	}
@@ -614,28 +545,19 @@ func decodeBytes(dst, src []byte, bitWidth uint, limit int) ([]byte, error) {
 			}
 
 			offset := len(dst)
-			// A repeated run stops at the destination the caller sized. The
-			// rest of the run is not allocated.
-			room, stop := clampRepeat(offset, limit, count, 1)
-			if room == 0 {
-				return dst, nil
-			}
-			size, ok := mulFit(offset, room, 1)
+			size, ok := mulFit(offset, count, 1)
 			if !ok {
 				return dst, errTooManyValues()
 			}
 			dst = resize(dst, size)
 			bytealg.Broadcast(dst[offset:], word)
-			if stop {
-				return dst, nil
-			}
 		}
 	}
 
 	return dst, nil
 }
 
-func decodeInt32(dst, src []byte, bitWidth uint, limit int) ([]byte, error) {
+func decodeInt32(dst, src []byte, bitWidth uint) ([]byte, error) {
 	if bitWidth > 32 {
 		return dst, errDecodeInvalidBitWidth("INT32", bitWidth)
 	}
@@ -704,20 +626,10 @@ func decodeInt32(dst, src []byte, bitWidth uint, limit int) ([]byte, error) {
 					value[m], value[n] = value[n], value[m]
 				}
 			}
-			offset := len(dst)
-			// value[:] is four bytes even when the stored width is shorter.
-			// A repeated run stops at the destination the caller sized.
-			room, stop := clampRepeat(offset, limit, count, uint64(len(value)))
-			if room == 0 {
-				return dst, nil
-			}
-			if _, ok := mulFit(offset, room, uint64(len(value))); !ok {
+			if _, ok := mulFit(len(dst), count, uint64(len(value))); !ok {
 				return dst, errTooManyValues()
 			}
-			dst = appendRepeat(dst, value[:], uint(room))
-			if stop {
-				return dst, nil
-			}
+			dst = appendRepeat(dst, value[:], uint(count))
 			i = j
 		}
 	}

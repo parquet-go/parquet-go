@@ -324,26 +324,6 @@ func testEncoding(t *testing.T, e encoding.Encoding) {
 	}
 }
 
-// reuseOrNil passes dst through, except for RLE. An RLE decode treats the
-// destination length as a limit, and these cases grow from one input to the next.
-func reuseOrNil(e encoding.Encoding, dst []byte) []byte {
-	switch e.(type) {
-	case *rle.Encoding, *rle.DictionaryEncoding:
-		return nil
-	default:
-		return dst
-	}
-}
-
-func reuseOrNilInt32(e encoding.Encoding, dst []int32) []int32 {
-	switch e.(type) {
-	case *rle.Encoding, *rle.DictionaryEncoding:
-		return nil
-	default:
-		return dst
-	}
-}
-
 func setBitWidth(enc encoding.Encoding, bitWidth int) {
 	switch e := enc.(type) {
 	case *rle.Encoding:
@@ -375,7 +355,7 @@ func testBooleanEncoding(t *testing.T, e encoding.Encoding) {
 
 			buffer, err = e.EncodeBoolean(buffer, input)
 			assertNoError(t, err)
-			values, err = e.DecodeBoolean(reuseOrNil(e, values), buffer)
+			values, err = e.DecodeBoolean(values, buffer)
 			assertNoError(t, err)
 			assertEqualBytes(t, input, values)
 		})
@@ -394,7 +374,7 @@ func testLevelsEncoding(t *testing.T, e encoding.Encoding) {
 			var err error
 			buffer, err = e.EncodeLevels(buffer, input)
 			assertNoError(t, err)
-			values, err = e.DecodeLevels(reuseOrNil(e, values), buffer)
+			values, err = e.DecodeLevels(values, buffer)
 			assertNoError(t, err)
 			assertEqualBytes(t, input, values[:len(input)])
 		})
@@ -413,7 +393,7 @@ func testInt32Encoding(t *testing.T, e encoding.Encoding) {
 			var err error
 			buffer, err = e.EncodeInt32(buffer, input)
 			assertNoError(t, err)
-			values, err = e.DecodeInt32(reuseOrNilInt32(e, values), buffer)
+			values, err = e.DecodeInt32(values, buffer)
 			assertNoError(t, err)
 			assertEqualInt32(t, input, values)
 		})
