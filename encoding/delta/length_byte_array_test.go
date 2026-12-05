@@ -71,6 +71,56 @@ func TestEstimateDecodeLengthByteArraySize(t *testing.T) {
 	}
 }
 
+func TestDecodeLengthByteArrayOverflow(t *testing.T) {
+	e := &LengthByteArrayEncoding{}
+
+	cases := []struct {
+		name    string
+		lengths []int32
+		payload []byte
+	}{
+		{
+			name:    "scalar_wrap_to_zero",
+			lengths: []int32{math.MaxInt32, math.MaxInt32, 2},
+		},
+		{
+			name:    "sse2_wrap_to_zero",
+			lengths: []int32{math.MaxInt32, math.MaxInt32, 2, 0},
+		},
+		{
+			name:    "avx2_wrap_to_zero",
+			lengths: []int32{math.MaxInt32, math.MaxInt32, 2, 0, 0, 0, 0, 0},
+		},
+		{
+			name: "avx512_wrap_to_zero",
+			lengths: []int32{
+				math.MaxInt32, math.MaxInt32, 2, 0,
+				0, 0, 0, 0,
+				0, 0, 0, 0,
+				0, 0, 0, 0,
+			},
+		},
+		{
+			name:    "wrap_within_payload",
+			lengths: []int32{math.MaxInt32, math.MaxInt32, 5, 0},
+			payload: []byte("abc"),
+		},
+		{
+			name:    "exceeds_max_int32",
+			lengths: []int32{math.MaxInt32, 1},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := append(encodeInt32(nil, tc.lengths), tc.payload...)
+			if _, _, err := e.DecodeByteArray(nil, src, nil); err == nil {
+				t.Fatalf("DecodeByteArray(%s): expected error for overflowing lengths %v, got nil", tc.name, tc.lengths)
+			}
+		})
+	}
+}
+
 func BenchmarkEncodeByteArrayLengths(b *testing.B) {
 	offsets := make([]uint32, 1001)
 	lengths := make([]int32, 1000)

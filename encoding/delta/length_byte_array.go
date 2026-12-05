@@ -53,10 +53,22 @@ func (e *LengthByteArrayEncoding) DecodeByteArray(dst []byte, src []byte, offset
 
 	lastOffset, invalidLength := decodeByteArrayLengths(offsets, length.values)
 	if invalidLength != 0 {
-		return dst, offsets, e.wrap(errInvalidNegativeValueLength(int(invalidLength)))
+		return dst, offsets[:0], e.wrap(errInvalidNegativeValueLength(int(invalidLength)))
 	}
-	if int(lastOffset) > len(src) {
-		return dst, offsets, e.wrap(errValueLengthOutOfBounds(int(lastOffset), len(src)))
+	// Each non-negative int32 length is at most math.MaxInt32 (< 2^31), so the
+	// uint32 prefix sum wraps around 2^32 if and only if consecutive offsets
+	// decrease.
+	for i := 1; i < len(offsets); i++ {
+		if offsets[i] < offsets[i-1] {
+			var total uint64
+			for _, n := range length.values {
+				total += uint64(n)
+			}
+			return dst, offsets[:0], e.wrap(errValueLengthOutOfBounds(total, len(src)))
+		}
+	}
+	if uint64(lastOffset) > uint64(len(src)) {
+		return dst, offsets[:0], e.wrap(errValueLengthOutOfBounds(lastOffset, len(src)))
 	}
 
 	return append(dst, src[:lastOffset]...), offsets, nil
