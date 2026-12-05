@@ -165,7 +165,7 @@ func randomVariant(r *rand.Rand, depth int) variant.Value {
 			return variant.TimestampNTZNanos(ts)
 		}
 	case 13:
-		return variant.Time(int64(r.IntN(86400_000_000)))
+		return variant.Time(r.Int64N(86_400_000_000))
 	case 14:
 		// Scale 2 matches the generated decimal columns; scale 3 must
 		// fall back to the value column.

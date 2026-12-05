@@ -66,19 +66,39 @@ func (e *Encoding) DecodeLevels(dst []uint8, src []byte) ([]uint8, error) {
 }
 
 func (e *Encoding) DecodeBoolean(dst []byte, src []byte) ([]byte, error) {
-	if len(src) == 4 {
+	n := 0
+	if len(src) >= 4 {
+		n = int(binary.LittleEndian.Uint32(src))
+	}
+	// A length that does not fit in the bytes after the prefix is truncated
+	// input. On a 32-bit platform a uint32 of 1<<31 or more overflows int and
+	// is negative; comparing that negative value with len(src) passes, and
+	// slicing with it panics.
+	length, ok := booleanRunLength(len(src), n)
+	if !ok {
+		if len(src) < 4 {
+			return dst[:0], fmt.Errorf("input shorter than 4 bytes: %w", io.ErrUnexpectedEOF)
+		}
+		return dst[:0], fmt.Errorf("input shorter than length prefix: %d < %d: %w", len(src)-4, n, io.ErrUnexpectedEOF)
+	}
+	if length == 0 {
 		return dst[:0], nil
 	}
-	if len(src) < 4 {
-		return dst[:0], fmt.Errorf("input shorter than 4 bytes: %w", io.ErrUnexpectedEOF)
-	}
-	n := int(binary.LittleEndian.Uint32(src))
-	src = src[4:]
-	if n > len(src) {
-		return dst[:0], fmt.Errorf("input shorter than length prefix: %d < %d: %w", len(src), n, io.ErrUnexpectedEOF)
-	}
-	dst, err := decodeBits(dst[:0], src[:n])
+	dst, err := decodeBits(dst[:0], src[4:4+length])
 	return dst, e.wrap(err)
+}
+
+// booleanRunLength is the payload length of an RLE boolean page of dataLen
+// bytes. The page starts with a 4-byte little-endian length, and n is that
+// length converted to int. A negative n does not fit: that is what a uint32
+// length of 1<<31 or more becomes on a 32-bit platform. The fit check
+// compares the length as uint64 so the result is the same on 32-bit and
+// 64-bit platforms.
+func booleanRunLength(dataLen, n int) (int, bool) {
+	if dataLen < 4 || n < 0 || uint64(n) > uint64(dataLen-4) {
+		return 0, false
+	}
+	return n, true
 }
 
 func (e *Encoding) DecodeInt32(dst []int32, src []byte) ([]int32, error) {
