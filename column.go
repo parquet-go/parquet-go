@@ -968,6 +968,9 @@ func (c *Column) decodeDataPage(header DataPageHeader, numValues int, repetition
 	}
 
 	values := pageType.NewValues(pageValues, pageOffsets)
+	if err := rejectDataPageRuns(pageEncoding, pageKind, numValues, data); err != nil {
+		return nil, err
+	}
 	values, err := pageType.Decode(values, data, pageEncoding)
 	if err != nil {
 		return nil, err
@@ -1045,6 +1048,9 @@ func decodeLevelsV2(enc encoding.Encoding, numValues int, data []byte, length in
 }
 
 func decodeLevels(enc encoding.Encoding, numValues int, data []byte) (levels *buffer[byte], err error) {
+	if err := rejectLevelRuns(enc, numValues, data); err != nil {
+		return nil, err
+	}
 	levels = buffers.get(numValues)
 	decoded, err := enc.DecodeLevels(levels.data.Slice(), data)
 	if err != nil {
@@ -1096,9 +1102,13 @@ func (c *Column) decodeDictionary(header DictionaryPageHeader, page *buffer[byte
 
 	// Dictionaries always have PLAIN encoding, so we need to allocate offsets for the decoded page.
 	numValues := int(header.NumValues())
-	dictBufferSize := pageType.EstimateDecodeSize(numValues, pageData, LookupEncoding(pageEncoding))
+	pageEnc := LookupEncoding(pageEncoding)
+	if err := rejectDictionaryPageRuns(pageEnc, pageType.Kind(), numValues, pageData); err != nil {
+		return nil, err
+	}
+	dictBufferSize := pageType.EstimateDecodeSize(numValues, pageData, pageEnc)
 	values := pageType.NewValues(make([]byte, 0, dictBufferSize), make([]uint32, 0, numValues))
-	values, err := pageType.Decode(values, pageData, LookupEncoding(pageEncoding))
+	values, err := pageType.Decode(values, pageData, pageEnc)
 	if err != nil {
 		return nil, err
 	}
