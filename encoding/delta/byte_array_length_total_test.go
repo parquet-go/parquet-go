@@ -146,6 +146,7 @@ func overflowingLengthCases() []lengthTotalCase {
 	return []lengthTotalCase{
 		{name: "eight suffixes of 1<<28", prefix: zeros, suffix: eight(1 << 28), payload: []byte{1}},
 		{name: "sixteen suffixes of 1<<28", prefix: make([]int32, 16), suffix: repeatInt32(1<<28, 16), payload: []byte{2}},
+		{name: "128 suffixes of 1<<28", prefix: make([]int32, 128), suffix: repeatInt32(1<<28, 128), payload: []byte{3}},
 		{name: "eight max int32 suffixes", prefix: zeros, suffix: eight(math.MaxInt32), payload: nil},
 		{name: "suffix total wraps past 2^32", prefix: []int32{0, 0, 0}, suffix: []int32{math.MaxInt32, math.MaxInt32, 2}, payload: []byte{9, 9, 9}},
 	}
@@ -174,7 +175,6 @@ func prefixSuffixLengthCases() []lengthTotalCase {
 	// Sums around 2^31 spread across lanes, where a 32-bit reduction wraps
 	// but each lane stays below 2^31.
 	cases = append(cases,
-		lengthTotalCase{name: "eight 1<<28 exact max", prefix: repeatInt32(0, 8), suffix: repeatInt32(1<<28, 8), maxLength: 1 << 31},
 		lengthTotalCase{name: "eight 1<<28 just under max", prefix: repeatInt32(0, 8), suffix: repeatInt32(1<<28, 8), maxLength: 1<<31 - 1},
 		lengthTotalCase{name: "eight 1<<28 small max", prefix: repeatInt32(0, 8), suffix: repeatInt32(1<<28, 8), maxLength: 8},
 		lengthTotalCase{name: "eight max int32", prefix: repeatInt32(0, 8), suffix: repeatInt32(math.MaxInt32, 8), maxLength: math.MaxInt},
@@ -184,6 +184,10 @@ func prefixSuffixLengthCases() []lengthTotalCase {
 		lengthTotalCase{name: "56 of 1<<28", prefix: repeatInt32(0, 56), suffix: repeatInt32(1<<28, 56), maxLength: math.MaxInt},
 		lengthTotalCase{name: "64 of 1<<28 lane at 2^31", prefix: repeatInt32(0, 64), suffix: repeatInt32(1<<28, 64), maxLength: math.MaxInt},
 		lengthTotalCase{name: "64 of 1<<28 small max", prefix: repeatInt32(0, 64), suffix: repeatInt32(1<<28, 64), maxLength: 0},
+		// Sixteen adds of 1<<28 in one lane. The lane passes through 1<<31
+		// and wraps back to 0. The accelerated total must not be that 0.
+		lengthTotalCase{name: "128 of 1<<28 lane wraps to 0", prefix: repeatInt32(0, 128), suffix: repeatInt32(1<<28, 128), maxLength: math.MaxInt},
+		lengthTotalCase{name: "128 of 1<<28 small max", prefix: repeatInt32(0, 128), suffix: repeatInt32(1<<28, 128), maxLength: 0},
 	)
 	// Repeated prefixes: the suffix total stays small while the prefix total
 	// crosses 2^31.

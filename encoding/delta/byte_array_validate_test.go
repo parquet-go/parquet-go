@@ -9,7 +9,14 @@ func TestPrefixSuffixLengthValidatorsAgree(t *testing.T) {
 	if !ok {
 		t.Skip("CPU does not support the accelerated validator")
 	}
-	for _, tc := range prefixSuffixLengthCases() {
+	// 1<<31 fits in int on amd64 and not on 386, so this case stays here.
+	cases := append(prefixSuffixLengthCases(), lengthTotalCase{
+		name:      "eight 1<<28 exact max",
+		prefix:    repeatInt32(0, 8),
+		suffix:    repeatInt32(1<<28, 8),
+		maxLength: 1 << 31,
+	})
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sp, ss, serr := scalarPrefixSuffixTotals(tc.prefix, tc.suffix, tc.maxLength)
 			wp, ws, werr := validatePrefixAndSuffixLengthValues(tc.prefix, tc.suffix, tc.maxLength)

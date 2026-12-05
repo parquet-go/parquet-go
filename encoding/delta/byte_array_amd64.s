@@ -70,7 +70,8 @@ loopAVX2:
     JNE done
 
     // A lane sum reached 2^31. Leave ok unset so the scalar check adds the
-    // lengths in 64-bit registers.
+    // lengths in 64-bit registers. This also covers a lane that wraps past
+    // 2^32 back to 0: the sign bit was set on the way through 2^31.
     VMOVMSKPS Y11, R13
     CMPQ R13, $0
     JNE done
