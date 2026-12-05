@@ -1008,16 +1008,35 @@ func (c *Column) decodeDataPage(header DataPageHeader, numValues int, repetition
 }
 
 func decodeLevelsV1(enc encoding.Encoding, numValues int, data []byte) (*buffer[byte], []byte, error) {
-	if len(data) < 4 {
+	n := 0
+	if len(data) >= 4 {
+		n = int(binary.LittleEndian.Uint32(data))
+	}
+	// A length that does not fit in the bytes after the prefix is truncated
+	// input. On a 32-bit platform a uint32 of 1<<31 or more overflows int and
+	// is negative; comparing that negative value with len(data) passes, and
+	// slicing with it panics.
+	j, ok := levelBlockEnd(len(data), n)
+	if !ok {
 		return nil, data, io.ErrUnexpectedEOF
 	}
-	i := 4
-	j := 4 + int(binary.LittleEndian.Uint32(data))
-	if j > len(data) {
-		return nil, data, io.ErrUnexpectedEOF
-	}
-	levels, err := decodeLevels(enc, numValues, data[i:j])
+	levels, err := decodeLevels(enc, numValues, data[4:j])
 	return levels, data[j:], err
+}
+
+// levelBlockEnd is the index just past a data page v1 level block of length n
+// in a buffer of dataLen bytes. The block is a 4-byte little-endian length
+// followed by that many payload bytes.
+//
+// n is that length converted to int. A negative n does not fit in the buffer:
+// that is what a uint32 length of 1<<31 or more becomes on a 32-bit platform.
+// The fit check itself compares the length as uint64, so an in-range int that
+// is still larger than the buffer is rejected on 32-bit and 64-bit platforms.
+func levelBlockEnd(dataLen, n int) (int, bool) {
+	if dataLen < 4 || n < 0 || uint64(n) > uint64(dataLen-4) {
+		return 0, false
+	}
+	return 4 + n, true
 }
 
 func decodeLevelsV2(enc encoding.Encoding, numValues int, data []byte, length int64) (*buffer[byte], []byte, error) {
