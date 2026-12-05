@@ -1,7 +1,9 @@
 package delta_test
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"slices"
 	"testing"
@@ -108,4 +110,50 @@ func testShortBufferDirtyCapacity[T comparable](t *testing.T, encoded []byte, de
 			t.Fatalf("drop=%d: dirty capacity changed decoded values", drop)
 		}
 	}
+}
+
+func TestBinaryPackedTruncated(t *testing.T) {
+	enc := new(delta.BinaryPackedEncoding)
+	t.Run("int32", func(t *testing.T) {
+		testBinaryPackedTruncated(t, enc.EncodeInt32, enc.DecodeInt32, func(r *rand.Rand) int32 { return r.Int31() })
+	})
+	t.Run("int64", func(t *testing.T) {
+		testBinaryPackedTruncated(t, enc.EncodeInt64, enc.DecodeInt64, func(r *rand.Rand) int64 { return r.Int63() })
+	})
+}
+
+func testBinaryPackedTruncated[T comparable](t *testing.T, encode func([]byte, []T) ([]byte, error), decode func([]T, []byte) ([]T, error), value func(*rand.Rand) T) {
+	t.Helper()
+	for _, count := range []int{33, 65, 129, 161} {
+		t.Run(fmt.Sprintf("values=%d", count), func(t *testing.T) {
+			r := rand.New(rand.NewSource(1))
+			values := make([]T, count)
+			for i := range values {
+				values[i] = value(r)
+			}
+			encoded, err := encode(nil, values)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := decode(nil, encoded)
+			if err != nil || !slices.Equal(got, values) {
+				t.Fatalf("valid stream: values=%v error=%v", got, err)
+			}
+			for drop := 1; drop <= 16; drop++ {
+				if _, err := decode(nil, encoded[:len(encoded)-drop]); !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Errorf("drop=%d: expected unexpected EOF, got %v", drop, err)
+				}
+			}
+		})
+	}
+	t.Run("bit widths", func(t *testing.T) {
+		// Block size 128, four mini-blocks, two values, first value 0,
+		// minimum delta 0, and four zero bit widths (no packed bytes).
+		src := []byte{0x80, 0x01, 4, 2, 0, 0, 0, 0, 0, 0}
+		for drop := 1; drop <= 4; drop++ {
+			if _, err := decode(nil, src[:len(src)-drop]); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Errorf("drop=%d: expected unexpected EOF, got %v", drop, err)
+			}
+		}
+	})
 }
