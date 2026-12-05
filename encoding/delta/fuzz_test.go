@@ -6,7 +6,7 @@ import (
 
 	"github.com/parquet-go/parquet-go/encoding"
 	"github.com/parquet-go/parquet-go/encoding/delta"
-	"github.com/parquet-go/parquet-go/encoding/fuzz"
+	"github.com/parquet-go/parquet-go/encoding/internal/fuzz"
 )
 
 func FuzzDecodeBinaryPackedInt32(f *testing.F) {

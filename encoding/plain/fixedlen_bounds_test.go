@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/parquet-go/parquet-go/encoding"
-	"github.com/parquet-go/parquet-go/encoding/fuzz"
+	"github.com/parquet-go/parquet-go/encoding/internal/fuzz"
 	"github.com/parquet-go/parquet-go/encoding/plain"
 )
 

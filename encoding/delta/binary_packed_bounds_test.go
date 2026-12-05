@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/parquet-go/parquet-go/encoding/fuzz"
+	"github.com/parquet-go/parquet-go/encoding/internal/fuzz"
 )
 
 func TestBinaryPackedDecodeCount(t *testing.T) {
@@ -33,7 +33,7 @@ func testBinaryPackedInt32(t *testing.T, enc *BinaryPackedEncoding) {
 	exact := append(binaryPackedHeader(128, 4, 129, 7), 0, 0, 0, 0, 0)
 	short := append(binaryPackedHeader(128, 4, 129, 7), 0, 0, 0, 0)
 	wideBlock := append(binaryPackedHeader(65536, 1, 65537, 3), 0, 0)
-	hostile := binaryPackedHeader(128, 4, 100000, 0)
+	beyond := binaryPackedHeader(128, 4, 100000, 0)
 	wideBlockShort := binaryPackedHeader(65536, 1, 1000000, 0)
 
 	many := make([]int32, 200)
@@ -76,7 +76,7 @@ func testBinaryPackedInt32(t *testing.T, enc *BinaryPackedEncoding) {
 		{name: "exact minimum bit width zero", src: exact, want: repeatInt32(7, 129)},
 		{name: "wide block exact minimum", src: wideBlock, want: repeatInt32(3, 65537)},
 		{name: "one byte short of minimum", src: short, wantErr: "129 missing values"},
-		{name: "count beyond input", src: hostile, dst: dirty, wantErr: "100000 missing values"},
+		{name: "count beyond input", src: beyond, dst: dirty, wantErr: "100000 missing values"},
 		{name: "wide block count beyond input", src: wideBlockShort, wantErr: "1000000 missing values"},
 		{name: "empty input", src: nil, dst: dirty, wantErr: "unexpected EOF"},
 		{name: "invalid block size", src: binaryPackedHeader(100, 4, 10, 0), wantErr: "block size"},
@@ -114,7 +114,7 @@ func testBinaryPackedInt32(t *testing.T, enc *BinaryPackedEncoding) {
 		fuzz.CheckSlice(t, short, func(src []byte) ([]int32, error) {
 			return enc.DecodeInt32(dirty, src)
 		})
-		fuzz.CheckSlice(t, hostile, func(src []byte) ([]int32, error) {
+		fuzz.CheckSlice(t, beyond, func(src []byte) ([]int32, error) {
 			return enc.DecodeInt32(nil, src)
 		})
 	})
@@ -127,7 +127,7 @@ func testBinaryPackedInt64(t *testing.T, enc *BinaryPackedEncoding) {
 	one := binaryPackedHeader(128, 4, 1, 42)
 	exact := append(binaryPackedHeader(128, 4, 129, 7), 0, 0, 0, 0, 0)
 	short := append(binaryPackedHeader(128, 4, 129, 7), 0, 0, 0, 0)
-	hostile := binaryPackedHeader(128, 4, 100000, 0)
+	beyond := binaryPackedHeader(128, 4, 100000, 0)
 	dirty := []int64{9, 8, 7}
 
 	many := make([]int64, 180)
@@ -165,7 +165,7 @@ func testBinaryPackedInt64(t *testing.T, enc *BinaryPackedEncoding) {
 	if err == nil || !errors.Is(err, io.ErrUnexpectedEOF) || len(got) != 0 {
 		t.Fatalf("short input: got len %d, %v", len(got), err)
 	}
-	got, err = enc.DecodeInt64(nil, hostile)
+	got, err = enc.DecodeInt64(nil, beyond)
 	if err == nil || !errors.Is(err, io.ErrUnexpectedEOF) || len(got) != 0 {
 		t.Fatalf("count beyond input: got len %d, %v", len(got), err)
 	}

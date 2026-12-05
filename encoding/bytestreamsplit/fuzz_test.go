@@ -5,7 +5,7 @@ import (
 
 	"github.com/parquet-go/parquet-go/encoding"
 	"github.com/parquet-go/parquet-go/encoding/bytestreamsplit"
-	"github.com/parquet-go/parquet-go/encoding/fuzz"
+	"github.com/parquet-go/parquet-go/encoding/internal/fuzz"
 )
 
 func FuzzDecodeFloat(f *testing.F) {

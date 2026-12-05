@@ -53,11 +53,12 @@ func AddSeeds(f *testing.F, extra ...[]byte) {
 }
 
 // Truncations returns short prefixes of in. It does not include in itself.
+// Every prefix is a copy, so later changes to in do not change the result.
 func Truncations(in []byte) [][]byte {
 	if len(in) == 0 {
 		return nil
 	}
-	out := [][]byte{in[:1]}
+	out := [][]byte{append([]byte(nil), in[:1]...)}
 	if len(in) > 2 {
 		out = append(out, append([]byte(nil), in[:len(in)/2]...))
 	}

@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	"github.com/parquet-go/parquet-go/encoding/bitpacked"
-	"github.com/parquet-go/parquet-go/encoding/fuzz"
+	"github.com/parquet-go/parquet-go/encoding/internal/fuzz"
 )
 
 func FuzzDecodeLevels(f *testing.F) {
