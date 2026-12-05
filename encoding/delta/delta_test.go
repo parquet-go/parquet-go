@@ -124,7 +124,7 @@ func TestBinaryPackedTruncated(t *testing.T) {
 
 func testBinaryPackedTruncated[T comparable](t *testing.T, encode func([]byte, []T) ([]byte, error), decode func([]T, []byte) ([]T, error), value func(*rand.Rand) T) {
 	t.Helper()
-	for _, count := range []int{33, 65, 129, 161} {
+	for _, count := range []int{3, 33, 65, 129, 161} {
 		t.Run(fmt.Sprintf("values=%d", count), func(t *testing.T) {
 			r := rand.New(rand.NewSource(1))
 			values := make([]T, count)
@@ -135,7 +135,7 @@ func testBinaryPackedTruncated[T comparable](t *testing.T, encode func([]byte, [
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := decode(nil, encoded)
+			got, err := decode(nil, encoded[:len(encoded):len(encoded)])
 			if err != nil || !slices.Equal(got, values) {
 				t.Fatalf("valid stream: values=%v error=%v", got, err)
 			}
