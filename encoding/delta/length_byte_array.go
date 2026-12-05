@@ -1,6 +1,8 @@
 package delta
 
 import (
+	"math"
+
 	"github.com/parquet-go/parquet-go/encoding"
 	"github.com/parquet-go/parquet-go/format"
 )
@@ -51,24 +53,22 @@ func (e *LengthByteArrayEncoding) DecodeByteArray(dst []byte, src []byte, offset
 		offsets = offsets[:size]
 	}
 
-	lastOffset, invalidLength := decodeByteArrayLengths(offsets, length.values)
+	lastOffset, invalidLength, large := decodeByteArrayLengths(offsets, length.values)
 	if invalidLength != 0 {
 		return dst, offsets[:0], e.wrap(errInvalidNegativeValueLength(int(invalidLength)))
 	}
-	// Each non-negative int32 length is at most math.MaxInt32 (< 2^31), so the
-	// uint32 prefix sum wraps around 2^32 if and only if consecutive offsets
-	// decrease.
-	for i := 1; i < len(offsets); i++ {
-		if offsets[i] < offsets[i-1] {
-			var total uint64
-			for _, n := range length.values {
-				total += uint64(n)
-			}
-			return dst, offsets[:0], e.wrap(errValueLengthOutOfBounds(total, len(src)))
+	// Lengths are less than 2^31, so the uint32 prefix sum cannot wrap around
+	// without one of the sums reaching 2^31 first. Only then is it necessary to
+	// compute the exact total.
+	total := uint64(lastOffset)
+	if large {
+		total = 0
+		for _, n := range length.values {
+			total += uint64(n)
 		}
 	}
-	if uint64(lastOffset) > uint64(len(src)) {
-		return dst, offsets[:0], e.wrap(errValueLengthOutOfBounds(lastOffset, len(src)))
+	if total > uint64(len(src)) || total > math.MaxUint32 {
+		return dst, offsets[:0], e.wrap(errValueLengthOutOfBounds(total, len(src)))
 	}
 
 	return append(dst, src[:lastOffset]...), offsets, nil

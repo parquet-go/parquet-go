@@ -16,9 +16,12 @@ func TestDecodeByteArrayLengths(t *testing.T) {
 		totalLength += uint32(i)
 	}
 
-	lastOffset, invalidLength := decodeByteArrayLengths(offsets, lengths)
+	lastOffset, invalidLength, large := decodeByteArrayLengths(offsets, lengths)
 	if invalidLength != 0 {
 		t.Fatal("wrong invalid length:", invalidLength)
+	}
+	if large {
+		t.Fatal("unexpected large prefix sum")
 	}
 	if lastOffset != totalLength {
 		t.Fatalf("wrong last offset: want=%d got=%d", lastOffset, totalLength)
@@ -71,6 +74,25 @@ func TestEstimateDecodeLengthByteArraySize(t *testing.T) {
 	}
 }
 
+func TestDecodeByteArrayLengthsLarge(t *testing.T) {
+	// The flag must be set wherever the prefix sum reaches 2^31, in the vector
+	// loops as well as in the scalar tail, including when it wraps afterwards.
+	for _, size := range []int{2, 3, 4, 7, 8, 9, 16, 17, 35} {
+		for i := range size {
+			lengths := make([]int32, size)
+			offsets := make([]uint32, size+1)
+			lengths[i] = math.MaxInt32
+			if _, _, large := decodeByteArrayLengths(offsets, lengths); large {
+				t.Fatalf("size=%d index=%d: sum of MaxInt32 reported as large", size, i)
+			}
+			lengths[(i+1)%size]++
+			if _, _, large := decodeByteArrayLengths(offsets, lengths); !large {
+				t.Fatalf("size=%d index=%d: sum of 2^31 not reported as large", size, i)
+			}
+		}
+	}
+}
+
 func TestDecodeLengthByteArrayOverflow(t *testing.T) {
 	e := &LengthByteArrayEncoding{}
 
@@ -104,6 +126,14 @@ func TestDecodeLengthByteArrayOverflow(t *testing.T) {
 			name:    "wrap_within_payload",
 			lengths: []int32{math.MaxInt32, math.MaxInt32, 5, 0},
 			payload: []byte("abc"),
+		},
+		{
+			name:    "wrap_after_vector_blocks",
+			lengths: append(make([]int32, 32), math.MaxInt32, math.MaxInt32, 2),
+		},
+		{
+			name:    "wrap_before_tail",
+			lengths: append([]int32{math.MaxInt32, math.MaxInt32, 2}, make([]int32, 32)...),
 		},
 		{
 			name:    "exceeds_max_int32",
