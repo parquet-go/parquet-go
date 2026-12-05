@@ -93,6 +93,28 @@ func TestDecodeByteArrayLengthsLarge(t *testing.T) {
 	}
 }
 
+func TestDecodeLengthByteArrayOverflowAtBlockBoundary(t *testing.T) {
+	// The first sum to reach 2^31 is the one at the end of a vector block, and
+	// the next length, in the scalar tail, wraps it around.
+	e := &LengthByteArrayEncoding{}
+
+	for _, block := range []int{4, 8, 16, 32} {
+		lengths := make([]int32, block+1)
+		lengths[0] = 1 << 30
+		lengths[block-1] = 1<<30 + 2
+		lengths[block] = math.MaxInt32
+
+		offsets := make([]uint32, len(lengths)+1)
+		if _, _, large := decodeByteArrayLengths(offsets, lengths); !large {
+			t.Errorf("block=%d: wrapped prefix sum not reported as large", block)
+		}
+		src := append(encodeInt32(nil, lengths), 'a')
+		if _, _, err := e.DecodeByteArray(nil, src, nil); err == nil {
+			t.Errorf("block=%d: expected error for overflowing lengths, got nil", block)
+		}
+	}
+}
+
 func TestDecodeLengthByteArrayOverflow(t *testing.T) {
 	e := &LengthByteArrayEncoding{}
 

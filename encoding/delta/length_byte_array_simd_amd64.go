@@ -161,6 +161,9 @@ func decodeByteArrayLengths(offsets []uint32, lengths []int32) (uint32, int32, b
 		large = sums.Less(zero).ToBits() != 0
 		archsimd.ClearAVXUpperBits()
 	}
+	// The vector loops accumulate the exclusive prefix sums, which leaves out
+	// the one they end on.
+	seen |= lastOffset
 	for ; i < len(lengths); i++ {
 		n := lengths[i]
 		if n < 0 {
@@ -171,7 +174,5 @@ func decodeByteArrayLengths(offsets []uint32, lengths []int32) (uint32, int32, b
 		seen |= lastOffset
 	}
 	offsets[len(lengths)] = lastOffset
-	// The vector loops accumulate the exclusive prefix sums; the last one they
-	// leave out is either seen by the loop above or is lastOffset itself.
-	return lastOffset, 0, large || (seen|lastOffset) > math.MaxInt32
+	return lastOffset, 0, large || seen > math.MaxInt32
 }
