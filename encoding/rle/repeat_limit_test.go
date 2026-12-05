@@ -304,10 +304,7 @@ func (op repeatOp) decodeCap(n, c int, src []byte) ([]byte, error) {
 		return op.decode(nil, dst, src)
 	case repBoolean:
 		nb := (n + 7) / 8
-		cb := (c + 7) / 8
-		if cb < nb {
-			cb = nb
-		}
+		cb := max((c+7)/8, nb)
 		dst := make([]byte, nb, cb)
 		for i := range dst {
 			dst[i] = 0x7F
