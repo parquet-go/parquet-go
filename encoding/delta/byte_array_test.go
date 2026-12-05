@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"slices"
 	"testing"
 )
 
@@ -181,6 +182,53 @@ func TestEstimateDecodeByteArraySize(t *testing.T) {
 	}
 	if got := e.EstimateDecodeByteArraySize(page); got != 0 {
 		t.Fatalf("suffix past payload: estimate = %d, page = %d, want 0", got, len(page))
+	}
+}
+
+func TestDecodeByteArrayTrailingBytes(t *testing.T) {
+	e := new(ByteArrayEncoding)
+	for _, fixed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fixed=%t", fixed), func(t *testing.T) {
+			for _, size := range []int{8, 16, 40} {
+				var values []byte
+				offsets := []uint32{0}
+				for i := range 16 {
+					value := bytes.Repeat([]byte{byte(i)}, size)
+					copy(value, bytes.Repeat([]byte{'p'}, size/2))
+					values = append(values, value...)
+					offsets = append(offsets, uint32(len(values)))
+				}
+				var encoded []byte
+				var err error
+				if fixed {
+					encoded, err = e.EncodeFixedLenByteArray(nil, values, size)
+				} else {
+					encoded, err = e.EncodeByteArray(nil, values, offsets)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				var decoded []byte
+				var decodedOffsets []uint32
+				for _, trailing := range []int{0, 1, 7, 16, 32, 65} {
+					src := append(bytes.Clone(encoded), bytes.Repeat([]byte{0xee}, trailing)...)
+					if fixed {
+						decoded, err = e.DecodeFixedLenByteArray(decoded, src, size)
+					} else {
+						decoded, decodedOffsets, err = e.DecodeByteArray(decoded, src, decodedOffsets)
+						if err == nil && !slices.Equal(decodedOffsets, offsets) {
+							t.Fatalf("size=%d trailing=%d: offsets = %v, want %v", size, trailing, decodedOffsets, offsets)
+						}
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !bytes.Equal(decoded, values) {
+						t.Fatalf("size=%d trailing=%d: decoded values differ from input", size, trailing)
+					}
+				}
+			}
+		})
 	}
 }
 
