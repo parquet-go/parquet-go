@@ -113,7 +113,8 @@ func (e *Encoding) DecodeByteArray(dst []byte, src []byte, offsets []uint32) ([]
 }
 
 func (e *Encoding) DecodeFixedLenByteArray(dst []byte, src []byte, size int) ([]byte, error) {
-	if size < 0 || size > encoding.MaxFixedLenByteArraySize {
+	// size 0 is rejected with the negative sizes. len(src) % 0 panics.
+	if size <= 0 || size > encoding.MaxFixedLenByteArraySize {
 		return dst, encoding.Error(e, encoding.ErrInvalidArgument)
 	}
 	if (len(src) % size) != 0 {
