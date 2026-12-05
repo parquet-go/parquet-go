@@ -413,6 +413,12 @@ func decodeBits(dst, src []byte) ([]byte, error) {
 			word := src[i]
 			i++
 
+			// appendBooleanRun sizes the bitmap from nbits+count+7. That sum
+			// has to fit in an int. On a 32-bit platform a count near MaxInt
+			// wraps, and the negative length panics in the slice.
+			if count > uint64(math.MaxInt-7-nbits) {
+				return dst, errTooManyValues()
+			}
 			// Any non-zero byte is true, so a spec value of 1 and the 0xFF
 			// this encoder used to write both fill the run.
 			dst = appendBooleanRun(dst, nbits, int(count), word != 0)

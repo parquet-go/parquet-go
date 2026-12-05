@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"math/bits"
+	"strings"
 	"testing"
 
 	"github.com/parquet-go/bitpack/unsafecast"
@@ -447,6 +448,73 @@ func int32Bytes(vals ...int32) []byte {
 		return nil
 	}
 	return unsafecast.Slice[byte](append([]int32(nil), vals...))
+}
+
+// TestDecodeBooleanRejectsRunCountOverflowingInt covers an RLE boolean
+// count that fits in the page but not in the platform int used for the
+// bitmap length. On a 32-bit int, int(count) or nbits+count+7 wraps and
+// appendBooleanRun slices with a negative length.
+func TestDecodeBooleanRejectsRunCountOverflowingInt(t *testing.T) {
+	two := booleanPageOf(append(append(rleHead(uint64(1)<<30), 0x01), append(rleHead(uint64(1)<<30), 0x01)...))
+	fits := booleanPageOf(append(append(rleHead(8), 0x01), append(rleHead(8), 0x01)...))
+	tests := []struct {
+		name      string
+		src       []byte
+		want64    []byte
+		want64Len int
+		overflows int
+	}{
+		{
+			name:      "max int32 rle run",
+			src:       []byte{6, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff, 0x0f, 0x01},
+			want64Len: (math.MaxInt32 + 7) / 8,
+			overflows: 32,
+		},
+		{
+			name:      "two 1<<30 rle runs",
+			src:       two,
+			want64Len: (2 << 30) / 8,
+			overflows: 32,
+		},
+		{
+			name:   "two runs that fit",
+			src:    fits,
+			want64: []byte{0xFF, 0xFF},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := (&Encoding{BitWidth: 1}).DecodeBoolean(nil, test.src)
+			if bits.UintSize == test.overflows {
+				if err == nil {
+					t.Fatalf("DecodeBoolean(%x) = %d bytes, nil; want an error", test.src, len(got))
+				}
+				if errors.Is(err, io.ErrUnexpectedEOF) || !strings.Contains(err.Error(), "cannot have more than") {
+					t.Fatalf("err = %v, want the max-count error", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("DecodeBoolean(%x): %v", test.src, err)
+			}
+			if test.want64 != nil {
+				if !bytes.Equal(got, test.want64) {
+					t.Fatalf("DecodeBoolean(%x) = %x, want %x", test.src, got, test.want64)
+				}
+				return
+			}
+			if len(got) != test.want64Len {
+				t.Fatalf("len = %d, want %d", len(got), test.want64Len)
+			}
+		})
+	}
+}
+
+func booleanPageOf(payload []byte) []byte {
+	page := make([]byte, 4+len(payload))
+	binary.LittleEndian.PutUint32(page, uint32(len(payload)))
+	copy(page[4:], payload)
+	return page
 }
 
 func withSentinel(src []byte, sentinel byte) []byte {
