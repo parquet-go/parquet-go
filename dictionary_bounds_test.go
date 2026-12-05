@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
-	"strings"
 	"testing"
 
 	"github.com/parquet-go/parquet-go"
@@ -54,9 +53,14 @@ func readAllDictionaryRows(f *parquet.File) error {
 // issue #613 (credit @cms103). Dictionary.Lookup panics when an index is
 // negative or past the dictionary. The RLE/bit-packing hybrid stream of
 // dictionary indexes starts with a one-byte bit width; this file's two-entry
-// dictionary uses a width of 1. Flipping that byte to 2 decodes the same
-// trailing bytes as indexes that no longer fit, which used to panic in
-// byteArrayDictionary.Lookup and now returns an error wrapping ErrCorrupted.
+// dictionary uses a width of 1.
+//
+// The data page is one bit-packed group. At width 1 that group is one byte
+// and it fits in the page. Flipping the width to 2 makes the same group two
+// bytes, one past the end of the page. Those bytes are the rest of the file,
+// still in the buffer's capacity. The decoder rejects the run instead of
+// reading them. Indexes that do decode and fall outside the dictionary are
+// covered by the in-package bounds tests.
 func TestDictionaryEncodedDataPageRejectsOutOfRangeIndex(t *testing.T) {
 	seed := mustDecodeDictionaryFile(t, validDictionaryFileBase64)
 
@@ -68,8 +72,8 @@ func TestDictionaryEncodedDataPageRejectsOutOfRangeIndex(t *testing.T) {
 		t.Fatalf("seed file should read cleanly: %v", err)
 	}
 
-	// Offset 53 is the data page bit-width byte. Values other than 2 (up to
-	// 32) also decode out of range; 2 is the smallest width that does.
+	// Offset 53 is the data page bit-width byte. Width 2 is the smallest
+	// width at which the page's one bit-packed group no longer fits.
 	corrupt := append([]byte(nil), seed...)
 	const bitWidthOffset = 53
 	if corrupt[bitWidthOffset] != 1 {
@@ -87,12 +91,9 @@ func TestDictionaryEncodedDataPageRejectsOutOfRangeIndex(t *testing.T) {
 
 	err = readAllDictionaryRows(f)
 	if err == nil {
-		t.Fatal("reading a data page whose dictionary index is out of range should fail")
+		t.Fatal("reading a data page whose bit-packed run extends past the page should fail")
 	}
-	if !errors.Is(err, parquet.ErrCorrupted) {
-		t.Fatalf("got %v, want an error wrapping ErrCorrupted", err)
-	}
-	if !strings.Contains(err.Error(), "out of bounds") && !strings.Contains(err.Error(), "out of range") {
-		t.Errorf("got error %v, want one mentioning the index being out of range", err)
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("got %v, want an error wrapping %v", err, io.ErrUnexpectedEOF)
 	}
 }
