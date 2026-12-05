@@ -115,6 +115,53 @@ func TestDecodeLevelsRepeatLimit(t *testing.T) {
 	})
 }
 
+func TestBooleanDataPageRepeatLimit(t *testing.T) {
+	col := &Column{typ: BooleanType, schema: &format.SchemaElement{Name: "b"}}
+	const large = 1 << 23
+
+	t.Run("zero empty", func(t *testing.T) {
+		page, err := decodeBooleanDataPage(col, 0, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer Release(page)
+		if page.NumValues() != 0 {
+			t.Fatalf("values = %d, want 0", page.NumValues())
+		}
+	})
+
+	for _, n := range []int{0, 1, 24} {
+		name := "zero"
+		if n == 1 {
+			name = "one"
+		} else if n > 1 {
+			name = "many"
+		}
+		t.Run(name+" hostile", func(t *testing.T) {
+			page, err := decodeBooleanAlloc(t, col, n, append(levelRun(large), 1))
+			if page != nil {
+				Release(page)
+			}
+			if !errors.Is(err, ErrCorrupted) {
+				t.Fatalf("err = %v, want %v", err, ErrCorrupted)
+			}
+		})
+		if n == 0 {
+			continue
+		}
+		t.Run(name, func(t *testing.T) {
+			page, err := decodeBooleanDataPage(col, n, append(levelRun(n), 1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer Release(page)
+			if page.NumValues() != int64(n) {
+				t.Fatalf("values = %d, want %d", page.NumValues(), n)
+			}
+		})
+	}
+}
+
 func TestDictionaryPageRepeatLimit(t *testing.T) {
 	const large = 1 << 20
 
@@ -197,6 +244,43 @@ func TestDictionaryPageRepeatLimit(t *testing.T) {
 		}
 	})
 
+	for _, n := range []int{1, 24} {
+		name := "indexed data page one"
+		if n > 1 {
+			name = "indexed data page many"
+		}
+		t.Run(name, func(t *testing.T) {
+			col := &Column{typ: ByteArrayType, schema: &format.SchemaElement{Name: "s"}}
+			dict := newTestByteArrayDictionary("a")
+			page, err := decodeDictionaryPageResult(col, dict, format.RLEDictionary, n, append([]byte{0}, levelRun(n)...))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer Release(page)
+			if page.NumValues() != int64(n) {
+				t.Fatalf("values = %d, want %d", page.NumValues(), n)
+			}
+		})
+		t.Run(name+" hostile", func(t *testing.T) {
+			col := &Column{typ: ByteArrayType, schema: &format.SchemaElement{Name: "s"}}
+			dict := newTestByteArrayDictionary("a")
+			before := totalAlloc()
+			page, err := decodeDictionaryPageResult(col, dict, format.RLEDictionary, n, append([]byte{0}, levelRun(large)...))
+			if grew := totalAlloc() - before; grew > 1<<18 {
+				if page != nil {
+					Release(page)
+				}
+				t.Fatalf("allocated %d bytes", grew)
+			}
+			if page != nil {
+				Release(page)
+			}
+			if !errors.Is(err, ErrCorrupted) {
+				t.Fatalf("err = %v, want %v", err, ErrCorrupted)
+			}
+		})
+	}
+
 	t.Run("indexed data page zero", func(t *testing.T) {
 		col := &Column{typ: ByteArrayType, schema: &format.SchemaElement{Name: "s"}}
 		dict := newTestByteArrayDictionary("a")
@@ -216,6 +300,28 @@ func TestDictionaryPageRepeatLimit(t *testing.T) {
 			t.Fatalf("err = %v, want %v", err, ErrCorrupted)
 		}
 	})
+}
+
+func decodeBooleanDataPage(col *Column, n int, body []byte) (Page, error) {
+	return col.decodeDataPageV1(DataPageHeaderV1{header: &format.DataPageHeader{
+		NumValues:               int32(n),
+		Encoding:                format.RLE,
+		DefinitionLevelEncoding: format.RLE,
+		RepetitionLevelEncoding: format.RLE,
+	}}, newBuffer(booleanPayload(body)), nil, -1)
+}
+
+func decodeBooleanAlloc(t *testing.T, col *Column, n int, body []byte) (Page, error) {
+	t.Helper()
+	before := totalAlloc()
+	page, err := decodeBooleanDataPage(col, n, body)
+	if grew := totalAlloc() - before; grew > 1<<18 {
+		if page != nil {
+			Release(page)
+		}
+		t.Fatalf("allocated %d bytes decoding %d declared values", grew, n)
+	}
+	return page, err
 }
 
 func decodeLevelsAlloc(t *testing.T, enc *rle.Encoding, n int, body []byte) (*buffer[byte], error) {
