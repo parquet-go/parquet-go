@@ -114,28 +114,9 @@ func TestNativeIntWithSmallerBitWidth(t *testing.T) {
 		})
 	})
 
-	t.Run("int with int(64)", func(t *testing.T) {
-		type Row struct {
-			Value int `parquet:"value,int(64)"`
-		}
-		testRoundTrip(t, []Row{
-			{Value: 0},
-			{Value: 1},
-			{Value: -1},
-			{Value: 9223372036854775807},
-		})
-	})
-
-	t.Run("uint with uint(64)", func(t *testing.T) {
-		type Row struct {
-			Value uint `parquet:"value,uint(64)"`
-		}
-		testRoundTrip(t, []Row{
-			{Value: 0},
-			{Value: 1},
-			{Value: 18446744073709551615},
-		})
-	})
+	// int(64) and uint(64) values that fill a 64-bit int do not fit in a
+	// 32-bit int. Those cases live in a file built only where they do.
+	nativeInt64BitWidth(t)
 
 	t.Run("int32 with uint(16) override", func(t *testing.T) {
 		type Row struct {

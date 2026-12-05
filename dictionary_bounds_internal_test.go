@@ -10,14 +10,16 @@ import (
 	"github.com/parquet-go/parquet-go/format"
 )
 
+type dictIndexBounds struct {
+	name    string
+	indexes []int32
+	num     int
+	dictLen int
+	bad     bool
+}
+
 func TestCheckDictionaryIndexBounds(t *testing.T) {
-	checks := []struct {
-		name    string
-		indexes []int32
-		num     int
-		dictLen int
-		bad     bool
-	}{
+	checks := []dictIndexBounds{
 		{name: "nothing kept", indexes: []int32{99}, num: 0, dictLen: 1},
 		{name: "tail dropped", indexes: []int32{0, 1, 99}, num: 2, dictLen: 2},
 		{name: "tail kept", indexes: []int32{0, 1, 99}, num: 3, dictLen: 2, bad: true},
@@ -26,8 +28,15 @@ func TestCheckDictionaryIndexBounds(t *testing.T) {
 		{name: "short prefix out of range", indexes: []int32{5}, num: 4, dictLen: 2, bad: true},
 		{name: "negative", indexes: []int32{-1, 0}, num: 2, dictLen: 2, bad: true},
 		{name: "max int32 equals dictionary length", indexes: []int32{math.MaxInt32}, num: 1, dictLen: math.MaxInt32, bad: true},
-		{name: "max int32 inside a longer dictionary", indexes: []int32{math.MaxInt32}, num: 1, dictLen: math.MaxInt32 + 1},
-		{name: "negative inside a longer dictionary", indexes: []int32{-1}, num: 1, dictLen: math.MaxInt32 + 1, bad: true},
+	}
+	// math.MaxInt32+1 does not fit in a 32-bit int, so the constant cannot
+	// appear in this file. The value is the same length the cases used to
+	// pass, and they run only where an int can hold it.
+	if n, ok := intPastMaxInt32(); ok {
+		checks = append(checks,
+			dictIndexBounds{name: "max int32 inside a longer dictionary", indexes: []int32{math.MaxInt32}, num: 1, dictLen: n},
+			dictIndexBounds{name: "negative inside a longer dictionary", indexes: []int32{-1}, num: 1, dictLen: n, bad: true},
+		)
 	}
 	for _, check := range checks {
 		t.Run(check.name, func(t *testing.T) {
@@ -43,6 +52,15 @@ func TestCheckDictionaryIndexBounds(t *testing.T) {
 			}
 		})
 	}
+}
+
+// intPastMaxInt32 is math.MaxInt32+1 when that length fits in an int.
+func intPastMaxInt32() (int, bool) {
+	n := int64(math.MaxInt32) + 1
+	if n > int64(math.MaxInt) {
+		return 0, false
+	}
+	return int(n), true
 }
 
 func TestDictionaryIndexBounds(t *testing.T) {
