@@ -50,9 +50,14 @@ loopAVX2:
     VPOR Y8, Y4, Y4
 
     VPADDD Y7, Y8, Y9 // p + n
-    VPERMD Y0, Y6, Y10
-    VPBLENDD $1, Y10, Y9, Y10
-    VPCMPGTD Y10, Y7, Y10
+    // prefix[i] must be <= the length of value i-1. Rotate the current
+    // lengths left by one lane, then put the previous block's last length
+    // in lane 0. Y0 holds that block (zero before the first block); its
+    // lane 7 is the last length.
+    VPERMD Y9, Y6, Y10
+    VPERMD Y0, Y6, Y12
+    VPBLENDD $1, Y12, Y10, Y10
+    VPCMPGTD Y10, Y7, Y10 // prefix > previous length?
     VPOR Y10, Y5, Y5
 
     VMOVDQU Y9, Y0
@@ -119,7 +124,9 @@ loop:
 
     ADDQ R8, R10
     ADDQ R9, R11
-    ADDQ R8, DI
+    // Previous length for the next value is this value's length, not the
+    // sum of every length seen so far.
+    MOVQ R8, DI
     ADDQ R9, DI
 
     INCQ SI
