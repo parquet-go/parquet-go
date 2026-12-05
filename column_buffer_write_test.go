@@ -3,12 +3,18 @@ package parquet
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
+	"math"
 	"reflect"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/parquet-go/jsonlite"
 	"github.com/parquet-go/parquet-go/deprecated"
+	"github.com/parquet-go/parquet-go/internal/memory"
+	"github.com/parquet-go/parquet-go/sparse"
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
@@ -1624,4 +1630,403 @@ func TestIndexedColumnBufferWriteNullStoresZero(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Compare the columnar pointer path with writes of one row at a time. Distinct
+// payloads across scratch boundaries catch both offsets and premature reuse.
+func TestPointerLeafBatches(t *testing.T) {
+	type record struct {
+		I      *int64
+		F      *float64
+		S      *string
+		D      *string `parquet:",dict"`
+		B      *bool
+		Bytes  *[]byte
+		Time   *time.Time
+		I8     *int8
+		I16    *int16
+		I32    *int32
+		Int    *int
+		Uint   *uint
+		U8     *uint8
+		U16    *uint16
+		U32    *uint32
+		U64    *uint64
+		F32    *float32
+		Narrow *int64     `parquet:",int(32)"`
+		Widen  *int32     `parquet:",int(64)"`
+		Millis *time.Time `parquet:",timestamp(millisecond)"`
+		Micros *time.Time `parquet:",timestamp(microsecond)"`
+		Date   *time.Time `parquet:",date"`
+	}
+	for _, n := range []int{0, 1, 2, 15, 16, 31, 32, 255, 256, 257, 1025} {
+		for _, pattern := range []string{"present", "null", "alternating", "mixed", "tail"} {
+			t.Run(fmt.Sprintf("%d/%s", n, pattern), func(t *testing.T) {
+				rows := make([]record, n)
+				for i := range rows {
+					if pattern == "null" || (pattern == "alternating" && i%2 == 0) ||
+						(pattern == "mixed" && i%10 == 0) || (pattern == "tail" && i >= 32 && i%2 == 0) {
+						continue
+					}
+					x, f, s, b := int64(i%7), float64(i)/3, fmt.Sprint(i), i%3 == 0
+					data := []byte(s)
+					ts := time.Unix(int64(i), 0).UTC()
+					if i%7 == 0 {
+						x, f, s, b, data, ts = 0, 0, "", false, nil, time.Time{}
+					}
+					i8, i16, i32, integer := int8(-x), int16(-x), int32(-x), int(-x)
+					u8, u16, u32, u64, unsigned := uint8(x), uint16(x), uint32(x), uint64(x), uint(x)
+					if x != 0 {
+						u8 |= 1 << 7
+						u16 |= 1 << 15
+						u32 |= 1 << 31
+						u64 |= 1 << 63
+						unsigned = ^unsigned
+					}
+					f32 := float32(f)
+					rows[i] = record{&x, &f, &s, &s, &b, &data, &ts,
+						&i8, &i16, &i32, &integer, &unsigned, &u8, &u16, &u32, &u64, &f32,
+						&x, &i32, &ts, &ts, &ts}
+				}
+				batch, scalar := NewGenericBuffer[record](), NewGenericBuffer[record]()
+				for range 2 {
+					batch.Reset()
+					scalar.Reset()
+					if _, err := batch.Write(rows); err != nil {
+						t.Fatal(err)
+					}
+					for i := range rows {
+						if _, err := scalar.Write(rows[i : i+1]); err != nil {
+							t.Fatal(err)
+						}
+					}
+					for i, column := range batch.ColumnBuffers() {
+						want := make([]Value, column.NumValues())
+						got := make([]Value, len(want))
+						if _, err := column.ReadValuesAt(got, 0); err != nil && err != io.EOF {
+							t.Fatal(err)
+						}
+						if _, err := scalar.ColumnBuffers()[i].ReadValuesAt(want, 0); err != nil && err != io.EOF {
+							t.Fatal(err)
+						}
+						for j := range want {
+							if !DeepEqual(want[j], got[j]) {
+								t.Fatalf("column %d value %d: want %+v, got %+v", i, j, want[j], got[j])
+							}
+						}
+					}
+					// Clearing/recycling the scratch must not affect a completed file.
+					var a, b bytes.Buffer
+					wa, wb := NewGenericWriter[record](&a), NewGenericWriter[record](&b)
+					if _, err := wa.Write(rows); err != nil {
+						t.Fatal(err)
+					}
+					for i := range rows {
+						if _, err := wb.Write(rows[i : i+1]); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := wa.Close(); err != nil {
+						t.Fatal(err)
+					}
+					if err := wb.Close(); err != nil {
+						t.Fatal(err)
+					}
+					if !bytes.Equal(a.Bytes(), b.Bytes()) {
+						t.Fatal("batch and scalar files differ")
+					}
+				}
+			})
+		}
+	}
+	t.Run("nested", func(t *testing.T) {
+		type nested struct{ Item *record }
+		zero := int64(0)
+		rows := []nested{{}, {Item: &record{}}, {Item: &record{I: &zero}}}
+		assertRowsEqual(t, rows, roundTripRows(t, rows))
+	})
+	t.Run("optional-value-group", func(t *testing.T) {
+		type nested struct {
+			Item record `parquet:",optional"`
+		}
+		zero := int64(0)
+		rows := make([]nested, 16)
+		for i := range rows {
+			rows[i].Item.I = &zero
+		}
+		assertRowsEqual(t, rows, roundTripRows(t, rows))
+	})
+}
+
+type countingPointerColumn struct {
+	ColumnBuffer
+	calls              int
+	beforeWrite        func(sparse.Array)
+	dictionaryOverride Dictionary
+}
+
+func (c *countingPointerColumn) Dictionary() Dictionary {
+	if c.dictionaryOverride != nil {
+		return c.dictionaryOverride
+	}
+	return c.ColumnBuffer.Dictionary()
+}
+
+func (c *countingPointerColumn) writeValues(l columnLevels, a sparse.Array) {
+	if c.beforeWrite != nil {
+		c.beforeWrite(a)
+	}
+	c.calls++
+	c.ColumnBuffer.writeValues(l, a)
+}
+
+func (c *countingPointerColumn) writeNull(l columnLevels) {
+	c.calls++
+	c.ColumnBuffer.writeNull(l)
+}
+
+func TestPointerLeafBatchDispatch(t *testing.T) {
+	type row struct {
+		I *int64
+		F *float64
+		S *string
+		B *bool
+	}
+	for _, nonnil := range []bool{true, false} {
+		rows := make([]row, 1024)
+		if nonnil {
+			for i := range rows {
+				x, f, s, b := int64(i), float64(i), "hello", true
+				rows[i] = row{&x, &f, &s, &b}
+			}
+		}
+		buf := NewGenericBuffer[row]()
+		counters := make([]*countingPointerColumn, len(buf.base.columns))
+		for i, c := range buf.base.columns {
+			counters[i] = &countingPointerColumn{ColumnBuffer: c}
+			buf.base.columns[i] = counters[i]
+		}
+		n, err := buf.Write(rows)
+		if err != nil || n != len(rows) {
+			t.Fatal(n, err)
+		}
+		for i, c := range counters {
+			if c.calls > 64 {
+				t.Errorf("nonnull=%v column=%d: %d write calls for %d rows, want at most 64", nonnil, i, c.calls, n)
+			}
+		}
+	}
+	t.Run("dictionary-wrapper", func(t *testing.T) {
+		type record struct {
+			S *string `parquet:",dict"`
+		}
+		buf := NewGenericBuffer[record]()
+		column := buf.base.columns[0]
+		counter := &countingPointerColumn{ColumnBuffer: column, dictionaryOverride: struct{ Dictionary }{column.Dictionary()}}
+		buf.base.columns[0] = counter
+		rows := make([]record, 32)
+		for i := range rows {
+			s := fmt.Sprint(i)
+			rows[i].S = &s
+		}
+		if n, err := buf.Write(rows); n != len(rows) || err != nil {
+			t.Fatal(n, err)
+		}
+		if counter.calls != len(rows) {
+			t.Fatalf("wrapped dictionary: got %d writes, want scalar dispatch", counter.calls)
+		}
+		values := make([]Value, len(rows))
+		if _, err := column.ReadValuesAt(values, 0); err != nil && err != io.EOF {
+			t.Fatal(err)
+		}
+		for i, v := range values {
+			if string(v.ByteArray()) != *rows[i].S {
+				t.Fatalf("value %d: %q", i, v.ByteArray())
+			}
+		}
+	})
+
+}
+
+func TestPointerLeafDictionaryByteBudget(t *testing.T) {
+	payload := bytes.Repeat([]byte("x"), 256<<10)
+	t.Run("string", func(t *testing.T) { testPointerLeafDictionaryByteBudget(t, string(payload)) })
+	t.Run("bytes", func(t *testing.T) { testPointerLeafDictionaryByteBudget(t, payload) })
+}
+
+func testPointerLeafDictionaryByteBudget[T string | []byte](t *testing.T, payload T) {
+	t.Helper()
+	type row struct {
+		V *T `parquet:",dict"`
+	}
+	// Repeated references exceed the conservative batch byte budget without
+	// allocating a multi-gigabyte dictionary. Stop before inserting payloads.
+	rows := make([]row, int(uint64(math.MaxUint32)/uint64(len(payload))))
+	for i := range rows {
+		rows[i].V = &payload
+	}
+	buf := NewGenericBuffer[row]()
+	if _, err := buf.Write(rows[:1]); err != nil {
+		t.Fatal(err)
+	}
+	writeSize := 0
+	stopped := new(int)
+	buf.base.columns[0] = &countingPointerColumn{ColumnBuffer: buf.base.columns[0], beforeWrite: func(values sparse.Array) {
+		writeSize = values.Len()
+		panic(stopped)
+	}}
+	func() {
+		defer func() {
+			if p := recover(); p != stopped {
+				t.Fatalf("unexpected panic: %v", p)
+			}
+		}()
+		buf.Write(rows)
+	}()
+	if writeSize != 1 {
+		t.Fatalf("over-budget run dispatched %d values together, want scalar writes", writeSize)
+	}
+}
+
+func TestPointerLeafScratchClear(t *testing.T) {
+	t.Run("string", func(t *testing.T) { testPointerLeafScratchClear(t, "payload") })
+	t.Run("bytes", func(t *testing.T) { testPointerLeafScratchClear(t, []byte("payload")) })
+	t.Run("time", func(t *testing.T) { testPointerLeafScratchClear(t, time.Now()) })
+}
+
+func testPointerLeafScratchClear[T pointerLeafValue](t *testing.T, value T) {
+	t.Helper()
+	for _, panicking := range []bool{false, true} {
+		t.Run(fmt.Sprintf("panic=%v", panicking), func(t *testing.T) {
+			var pool memory.Pool[[256]T]
+			var held sparse.Array
+			calls := 0
+			stopped := new(int)
+			write := writeRowsFuncOfPointerLeaf(0, func(_ []ColumnBuffer, _ columnLevels, values sparse.Array) {
+				if calls == 0 {
+					held = values
+				}
+				calls++
+				if panicking && calls == 2 {
+					panic(stopped)
+				}
+			}, &pool)
+			rows := make([]*T, 257)
+			for i := range rows {
+				rows[i] = &value
+			}
+			func() {
+				defer func() {
+					p := recover()
+					if (panicking && p != stopped) || (!panicking && p != nil) {
+						t.Fatalf("unexpected panic: %v", p)
+					}
+				}()
+				write([]ColumnBuffer{Int64Type.NewColumnBuffer(0, 1)}, columnLevels{}, makeArrayFromSlice(rows))
+			}()
+			if calls != 2 || held.Len() != 256 {
+				t.Fatalf("got %d child calls, first batch length %d", calls, held.Len())
+			}
+			// Inspect the live reference at return, without another pool Get
+			// that could reset it. The short final chunk must clear the tail too.
+			for i := range held.Len() {
+				if !reflect.NewAt(reflect.TypeFor[T](), held.Index(i)).Elem().IsZero() {
+					t.Fatalf("returned scratch retains value at %d", i)
+				}
+			}
+		})
+	}
+}
+
+func TestPointerBatchFitsByteLimit(t *testing.T) {
+	values := []string{"ab", "c", ""}
+	strings := make([]*string, len(values))
+	bytes := make([]*[]byte, len(values))
+	for i := range values {
+		strings[i] = &values[i]
+		b := []byte(values[i])
+		bytes[i] = &b
+	}
+	for _, tc := range []struct {
+		limit uint64
+		want  bool
+	}{{0, false}, {2, false}, {3, true}, {4, true}, {1<<32 - 1, true}} {
+		for _, rows := range []sparse.Array{makeArrayFromSlice(strings), makeArrayFromSlice(bytes)} {
+			if got := pointerBatchFitsByteLimit(rows, tc.limit); got != tc.want {
+				t.Fatalf("limit %d: got %t, want %t", tc.limit, got, tc.want)
+			}
+		}
+	}
+	if !pointerBatchFitsByteLimit(sparse.Array{}, 0) || !pointerBatchFitsByteLimit(makeArrayFromSlice(strings[2:]), 0) {
+		t.Fatal("empty payloads must fit a zero byte limit")
+	}
+}
+
+func TestPointerLeafScratchLease(t *testing.T) {
+	// One P makes a prematurely returned private pool entry observable to
+	// the second writer while the first column still holds its input.
+	previous := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(previous)
+	type row struct{ S *string }
+	first, second := "first", "second"
+	aRows, bRows := make([]row, 32), make([]row, 32)
+	for i := range aRows {
+		aRows[i].S = &first
+		bRows[i].S = &second
+	}
+	a := NewGenericBuffer[row]()
+	var out bytes.Buffer
+	b := NewGenericWriter[row](&out)
+	if _, err := b.Write(bRows); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	b.Reset(&out)
+	entered := make(chan sparse.Array, 1)
+	resume := make(chan struct{})
+	done := make(chan error, 1)
+	blocked := false
+	a.base.columns[0] = &countingPointerColumn{ColumnBuffer: a.base.columns[0], beforeWrite: func(values sparse.Array) {
+		if !blocked {
+			blocked = true
+			entered <- values
+			<-resume
+		}
+	}}
+	runtime.GC()
+	go func() { _, err := a.Write(aRows); done <- err }()
+	held := <-entered
+	n, err := b.Write(bRows)
+	if got := held.StringArray().Index(0); got != first {
+		t.Errorf("in-flight pointer value changed: %q", got)
+	}
+	close(resume)
+	if aerr := <-done; aerr != nil {
+		t.Fatal(aerr)
+	}
+	if err != nil || n != len(bRows) {
+		t.Fatal(n, err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]Value, len(aRows))
+	if _, err := a.ColumnBuffers()[0].ReadValuesAt(got, 0); err != nil && err != io.EOF {
+		t.Fatal(err)
+	}
+	for _, v := range got {
+		if string(v.ByteArray()) != first {
+			t.Fatalf("buffer value changed: %q", v.ByteArray())
+		}
+	}
+	reader := NewGenericReader[row](bytes.NewReader(out.Bytes()))
+	defer reader.Close()
+	result := make([]row, len(bRows))
+	if n, err := reader.Read(result); n != len(result) || (err != nil && err != io.EOF) {
+		t.Fatal(n, err)
+	}
+	assertRowsEqual(t, bRows, result)
 }
