@@ -135,7 +135,7 @@ func testBinaryPackedTruncated[T comparable](t *testing.T, encode func([]byte, [
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := decode(nil, encoded[:len(encoded):len(encoded)])
+			got, err := decode(nil, slices.Clip(encoded))
 			if err != nil || !slices.Equal(got, values) {
 				t.Fatalf("valid stream: values=%v error=%v", got, err)
 			}

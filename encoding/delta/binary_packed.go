@@ -314,12 +314,12 @@ func decodeInt32(dst, src []byte) ([]byte, []byte, error) {
 			n := min(numValuesInMiniBlock, totalValues)
 			if bitWidth != 0 {
 				miniBlockSize := (numValuesInMiniBlock * int(bitWidth)) / 8
-				miniBlockData := src
-				if miniBlockSize <= len(src) {
-					miniBlockData = miniBlockData[:miniBlockSize]
+				if len(src) < miniBlockSize {
+					return dst, src, io.ErrUnexpectedEOF
 				}
-				src = src[len(miniBlockData):]
-				if len(miniBlockData) < miniBlockSize || cap(miniBlockData) < miniBlockSize+bitpack.PaddingInt32 {
+				miniBlockData := src[:miniBlockSize]
+				src = src[miniBlockSize:]
+				if cap(miniBlockData) < miniBlockSize+bitpack.PaddingInt32 {
 					miniBlockTemp = resize(miniBlockTemp[:0], miniBlockSize+bitpack.PaddingInt32)
 					miniBlockData = miniBlockTemp[:copy(miniBlockTemp, miniBlockData)]
 				}
@@ -377,12 +377,12 @@ func decodeInt64(dst, src []byte) ([]byte, []byte, error) {
 			n := min(numValuesInMiniBlock, totalValues)
 			if bitWidth != 0 {
 				miniBlockSize := (numValuesInMiniBlock * int(bitWidth)) / 8
-				miniBlockData := src
-				if miniBlockSize <= len(src) {
-					miniBlockData = src[:miniBlockSize]
+				if len(src) < miniBlockSize {
+					return dst, src, io.ErrUnexpectedEOF
 				}
-				src = src[len(miniBlockData):]
-				if len(miniBlockData) < miniBlockSize || cap(miniBlockData) < miniBlockSize+bitpack.PaddingInt64 {
+				miniBlockData := src[:miniBlockSize]
+				src = src[miniBlockSize:]
+				if cap(miniBlockData) < miniBlockSize+bitpack.PaddingInt64 {
 					miniBlockTemp = resize(miniBlockTemp[:0], miniBlockSize+bitpack.PaddingInt64)
 					miniBlockData = miniBlockTemp[:copy(miniBlockTemp, miniBlockData)]
 				}
@@ -458,11 +458,9 @@ func decodeBinaryPackedBlock(src []byte, numMiniBlocks int) (minDelta int64, bit
 	}
 	src = src[n:]
 	if len(src) < numMiniBlocks {
-		bitWidths, next = src, nil
-	} else {
-		bitWidths, next = src[:numMiniBlocks], src[numMiniBlocks:]
+		return 0, nil, src, io.ErrUnexpectedEOF
 	}
-	return minDelta, bitWidths, next, nil
+	return minDelta, src[:numMiniBlocks], src[numMiniBlocks:], nil
 }
 
 func decodeUvarint(buf []byte, what string) (u uint64, n int, err error) {
