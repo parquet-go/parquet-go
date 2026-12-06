@@ -449,6 +449,12 @@ func (i *baseColumnIndexer) columnIndex(minValues, maxValues [][]byte, minOrder,
 	copy(nullPages, i.nullPages)
 	nullCounts := make([]int64, len(i.nullCounts))
 	copy(nullCounts, i.nullCounts)
+	// Truncation reslices a buffer that still holds the untruncated page
+	// bounds. The column index is retained until the file is closed, so
+	// each committed row group would otherwise pin every page's full min
+	// and max. Publish a copy that keeps only the truncated bytes.
+	minValues = clipTruncatedBytes(minValues)
+	maxValues = clipTruncatedBytes(maxValues)
 	return format.ColumnIndex{
 		NullPages:     nullPages,
 		NullCounts:    nullCounts,
@@ -456,6 +462,40 @@ func (i *baseColumnIndexer) columnIndex(minValues, maxValues [][]byte, minOrder,
 		MaxValues:     maxValues,
 		BoundaryOrder: boundaryOrderOf(minOrder, maxOrder),
 	}
+}
+
+// clipTruncatedBytes copies values into a buffer of exactly sum(len) bytes
+// when any slice can see past its length. Slices that already stop at len
+// are returned unchanged. Empty values keep their nil or non-nil identity
+// and do not pin the new buffer.
+func clipTruncatedBytes(values [][]byte) [][]byte {
+	n := 0
+	oversized := false
+	for _, v := range values {
+		n += len(v)
+		if cap(v) > len(v) {
+			oversized = true
+		}
+	}
+	if !oversized {
+		return values
+	}
+	buf := make([]byte, n)
+	off := 0
+	for i, v := range values {
+		switch {
+		case len(v) == 0 && v == nil:
+			values[i] = nil
+		case len(v) == 0:
+			values[i] = []byte{}
+		default:
+			end := off + len(v)
+			copy(buf[off:end], v)
+			values[i] = buf[off:end:end]
+			off = end
+		}
+	}
+	return values
 }
 
 type booleanColumnIndexer struct {
