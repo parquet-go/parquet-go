@@ -599,6 +599,54 @@ func writeRowsFuncOfPointerLeaf[T pointerLeafValue](columnIndex int, writeRows w
 	var value T
 	elemSize := unsafe.Sizeof(value)
 	kind := reflect.TypeFor[T]().Kind()
+	// Keep this scalar specialization out of other leaf dispatchers.
+	if kind == reflect.String {
+		return func(columns []ColumnBuffer, levels columnLevels, rows sparse.Array) {
+			if rows.Len() == 0 {
+				writeRows(columns, levels, rows)
+				return
+			}
+			// Plain byte arrays can use the scalar column API. Dictionaries
+			// keep writeValues so levels are published before a failed insert.
+			if rows.Len() < 16 {
+				if col, ok := columns[columnIndex].(*optionalColumnBuffer); ok {
+					if base, ok := col.base.(*byteArrayColumnBuffer); ok && levels.definitionLevel+1 == col.maxDefinitionLevel {
+						valueLevels := levels
+						valueLevels.definitionLevel++
+						for i := range rows.Len() {
+							p := *(*unsafe.Pointer)(rows.Index(i))
+							if p == nil {
+								col.writeNull(levels)
+							} else {
+								// Reserve metadata so a first scalar append uses the
+								// same pooled storage as the batched column API.
+								if base.offsets.Len() == base.lengths.Len() {
+									base.offsets.Grow(1)
+								}
+								base.lengths.Grow(1)
+								value := *(*string)(p)
+								col.writeByteArray(valueLevels, unsafe.Slice(unsafe.StringData(value), len(value)))
+							}
+						}
+						return
+					}
+				}
+				valueLevels := levels
+				valueLevels.definitionLevel++
+				for i := range rows.Len() {
+					p := *(*unsafe.Pointer)(rows.Index(i))
+					if p == nil {
+						columns[columnIndex].writeNull(levels)
+					} else {
+						writeRows(columns, valueLevels, makeArray(p, 1, elemSize))
+					}
+				}
+				return
+			}
+
+			writePointerLeafBatch(columnIndex, elemSize, writeRows, pool, kind, columns, levels, rows)
+		}
+	}
 	return func(columns []ColumnBuffer, levels columnLevels, rows sparse.Array) {
 		if rows.Len() == 1 {
 			p := *(*unsafe.Pointer)(rows.Index(0))
@@ -614,86 +662,87 @@ func writeRowsFuncOfPointerLeaf[T pointerLeafValue](columnIndex int, writeRows w
 			writeRows(columns, levels, rows)
 			return
 		}
-		valueLevels := levels
-		valueLevels.definitionLevel++
-		// Short and highly fragmented batches do not amortize a scratch copy.
-		// Inspect a bounded prefix so the scalar path stays cheap on those inputs.
-		transitions := 0
-		if rows.Len() >= 16 {
-			for i, n := 1, min(rows.Len(), 32); i < n; i++ {
-				if (*(*unsafe.Pointer)(rows.Index(i - 1)) == nil) != (*(*unsafe.Pointer)(rows.Index(i)) == nil) {
-					transitions++
-				}
+		writePointerLeafBatch(columnIndex, elemSize, writeRows, pool, kind, columns, levels, rows)
+	}
+}
+
+func writePointerLeafBatch[T pointerLeafValue](columnIndex int, elemSize uintptr, writeRows writeRowsFunc, pool *memory.Pool[[256]T], kind reflect.Kind, columns []ColumnBuffer, levels columnLevels, rows sparse.Array) {
+	var value T
+	scratchSize := unsafe.Sizeof(value)
+	valueLevels := levels
+	valueLevels.definitionLevel++
+	transitions := 0
+	for i, n := 1, min(rows.Len(), 32); i < n; i++ {
+		if (*(*unsafe.Pointer)(rows.Index(i - 1)) == nil) != (*(*unsafe.Pointer)(rows.Index(i)) == nil) {
+			transitions++
+		}
+	}
+	if rows.Len() < 16 || transitions > 8 {
+		for i := range rows.Len() {
+			p := *(*unsafe.Pointer)(rows.Index(i))
+			if p == nil {
+				columns[columnIndex].writeNull(levels)
+			} else {
+				writeRows(columns, valueLevels, makeArray(p, 1, elemSize))
 			}
 		}
-		if rows.Len() < 16 || transitions > 8 {
-			for i := range rows.Len() {
-				p := *(*unsafe.Pointer)(rows.Index(i))
-				if p == nil {
-					columns[columnIndex].writeNull(levels)
-				} else {
+		return
+	}
+
+	var buf *[256]T
+	defer func() {
+		if buf != nil {
+			clear(buf[:])
+			pool.Put(buf)
+		}
+	}()
+	for i := 0; i < rows.Len(); {
+		p := *(*unsafe.Pointer)(rows.Index(i))
+		j := i + 1
+		if p == nil {
+			for j < rows.Len() && *(*unsafe.Pointer)(rows.Index(j)) == nil {
+				j++
+			}
+			if j == i+1 {
+				columns[columnIndex].writeNull(levels)
+			} else {
+				// Only the length is consumed at a null definition level.
+				columns[columnIndex].writeValues(levels, rows.Slice(i, j))
+			}
+		} else {
+			for j < rows.Len() && *(*unsafe.Pointer)(rows.Index(j)) != nil {
+				j++
+			}
+			run := rows.Slice(i, j)
+			batch := run.Len() > 1
+			if batch && (kind == reflect.String || kind == reflect.Slice) {
+				if dictionary := columns[columnIndex].Dictionary(); dictionary != nil {
+					// Unknown dictionary wrappers keep the original dispatch,
+					// as do insertions that might exceed the byte limit.
+					dict, ok := dictionary.(*byteArrayDictionary)
+					batch = ok && pointerBatchFitsByteLimit(run, math.MaxUint32-uint64(dict.values.Len()))
+				}
+			}
+			if !batch {
+				for k := range run.Len() {
+					p := *(*unsafe.Pointer)(run.Index(k))
 					writeRows(columns, valueLevels, makeArray(p, 1, elemSize))
 				}
+			} else {
+				if buf == nil {
+					buf = pool.Get(func() *[256]T { return new([256]T) }, func(*[256]T) {})
+				}
+				for k := 0; k < run.Len(); {
+					n := min(run.Len()-k, len(buf))
+					for l := range n {
+						buf[l] = **(**T)(run.Index(k + l))
+					}
+					writeRows(columns, valueLevels, makeArray(unsafe.Pointer(&buf[0]), n, scratchSize))
+					k += n
+				}
 			}
-			return
 		}
-		func() {
-			var buf *[256]T
-			defer func() {
-				if buf != nil {
-					clear(buf[:])
-					pool.Put(buf)
-				}
-			}()
-			for i := 0; i < rows.Len(); {
-				p := *(*unsafe.Pointer)(rows.Index(i))
-				j := i + 1
-				if p == nil {
-					for j < rows.Len() && *(*unsafe.Pointer)(rows.Index(j)) == nil {
-						j++
-					}
-					if j == i+1 {
-						columns[columnIndex].writeNull(levels)
-					} else {
-						// Only the length is consumed at a null definition level.
-						columns[columnIndex].writeValues(levels, rows.Slice(i, j))
-					}
-				} else {
-					for j < rows.Len() && *(*unsafe.Pointer)(rows.Index(j)) != nil {
-						j++
-					}
-					run := rows.Slice(i, j)
-					batch := run.Len() > 1
-					if batch && (kind == reflect.String || kind == reflect.Slice) {
-						if dictionary := columns[columnIndex].Dictionary(); dictionary != nil {
-							// Unknown dictionary wrappers keep the original dispatch,
-							// as do insertions that might exceed the byte limit.
-							dict, ok := dictionary.(*byteArrayDictionary)
-							batch = ok && pointerBatchFitsByteLimit(run, math.MaxUint32-uint64(dict.values.Len()))
-						}
-					}
-					if !batch {
-						for k := range run.Len() {
-							p := *(*unsafe.Pointer)(run.Index(k))
-							writeRows(columns, valueLevels, makeArray(p, 1, elemSize))
-						}
-					} else {
-						if buf == nil {
-							buf = pool.Get(func() *[256]T { return new([256]T) }, func(*[256]T) {})
-						}
-						for k := 0; k < run.Len(); {
-							n := min(run.Len()-k, len(buf))
-							for l := range n {
-								buf[l] = **(**T)(run.Index(k + l))
-							}
-							writeRows(columns, valueLevels, makeArray(unsafe.Pointer(&buf[0]), n, elemSize))
-							k += n
-						}
-					}
-				}
-				i = j
-			}
-		}()
+		i = j
 	}
 }
 

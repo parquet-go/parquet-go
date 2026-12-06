@@ -1739,6 +1739,37 @@ func TestPointerLeafBatches(t *testing.T) {
 			})
 		}
 	}
+	t.Run("append-after-read", func(t *testing.T) {
+		type row struct {
+			S *string
+			B *[]byte
+		}
+		value := "prefix"
+		data, empty := []byte(value), ""
+		batches := [][]row{{{&value, &data}, {}}, {{&empty, &data}}, {{&value, nil}}}
+		buf := NewGenericBuffer[row]()
+		for range 2 {
+			buf.Reset()
+			var want []row
+			for _, batch := range batches {
+				if _, err := buf.Write(batch); err != nil {
+					t.Fatal(err)
+				}
+				want = append(want, batch...)
+				reader := NewGenericRowGroupReader[row](buf)
+				got := make([]row, len(want))
+				n, err := reader.Read(got)
+				reader.Close()
+				if err != nil && err != io.EOF {
+					t.Fatal(err)
+				}
+				if n != len(want) {
+					t.Fatalf("read %d rows, want %d", n, len(want))
+				}
+				assertRowsEqual(t, want, got)
+			}
+		}
+	})
 	t.Run("nested", func(t *testing.T) {
 		type nested struct{ Item *record }
 		zero := int64(0)
@@ -1820,28 +1851,30 @@ func TestPointerLeafBatchDispatch(t *testing.T) {
 		type record struct {
 			S *string `parquet:",dict"`
 		}
-		buf := NewGenericBuffer[record]()
-		column := buf.base.columns[0]
-		counter := &countingPointerColumn{ColumnBuffer: column, dictionaryOverride: struct{ Dictionary }{column.Dictionary()}}
-		buf.base.columns[0] = counter
-		rows := make([]record, 32)
-		for i := range rows {
-			s := fmt.Sprint(i)
-			rows[i].S = &s
-		}
-		if n, err := buf.Write(rows); n != len(rows) || err != nil {
-			t.Fatal(n, err)
-		}
-		if counter.calls != len(rows) {
-			t.Fatalf("wrapped dictionary: got %d writes, want scalar dispatch", counter.calls)
-		}
-		values := make([]Value, len(rows))
-		if _, err := column.ReadValuesAt(values, 0); err != nil && err != io.EOF {
-			t.Fatal(err)
-		}
-		for i, v := range values {
-			if string(v.ByteArray()) != *rows[i].S {
-				t.Fatalf("value %d: %q", i, v.ByteArray())
+		for _, size := range []int{1, 32} {
+			buf := NewGenericBuffer[record]()
+			column := buf.base.columns[0]
+			counter := &countingPointerColumn{ColumnBuffer: column, dictionaryOverride: struct{ Dictionary }{column.Dictionary()}}
+			buf.base.columns[0] = counter
+			rows := make([]record, size)
+			for i := range rows {
+				s := fmt.Sprint(i)
+				rows[i].S = &s
+			}
+			if n, err := buf.Write(rows); n != len(rows) || err != nil {
+				t.Fatal(n, err)
+			}
+			if counter.calls != len(rows) {
+				t.Fatalf("wrapped dictionary: got %d writes, want scalar dispatch", counter.calls)
+			}
+			values := make([]Value, len(rows))
+			if _, err := column.ReadValuesAt(values, 0); err != nil && err != io.EOF {
+				t.Fatal(err)
+			}
+			for i, v := range values {
+				if string(v.ByteArray()) != *rows[i].S {
+					t.Fatalf("value %d: %q", i, v.ByteArray())
+				}
 			}
 		}
 	})
