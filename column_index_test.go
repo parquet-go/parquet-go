@@ -38,6 +38,17 @@ func TestBinaryColumnIndexMinMax(t *testing.T) {
 			[]byte{1, 2, 3, 5, 6, 7}, false, // should be no hit since it definitely exceeds page max
 			[]byte{2, 3, 4, 5, 0, 0}, false, // should be no hit since it definitely exceeds page max
 		},
+		// A prefix of only 0xff bytes has no successor of the same length.
+		{parquet.ByteArray, parquet.ByteArrayType,
+			[]byte{0xff, 0xff, 0x10}, []byte{0xff, 0xff, 0x42}, 2,
+			[]byte{0xff, 0xff, 0x42}, true,
+			[]byte{0xff, 0xff, 0x43}, false,
+		},
+		{parquet.FixedLenByteArray, parquet.FixedLenByteArrayType(3),
+			[]byte{0xff, 0xff, 0x10}, []byte{0xff, 0xff, 0x42}, 2,
+			[]byte{0xff, 0xff, 0x42}, true,
+			[]byte{0xff, 0xff, 0x43}, false,
+		},
 	}
 	for _, testCase := range testCases {
 		kind := testCase[0].(parquet.Kind)
