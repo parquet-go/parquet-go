@@ -1,6 +1,8 @@
 package parquet_test
 
 import (
+	"errors"
+	"io"
 	"testing"
 
 	"github.com/parquet-go/parquet-go"
@@ -71,4 +73,48 @@ func TestTransformRowWriter(t *testing.T) {
 	}
 
 	assertEqualRows(t, want, buffer.rows)
+}
+
+func TestTransformRowReaderSkipsRows(t *testing.T) {
+	rows := []parquet.Row{
+		{parquet.Int64Value(0)},
+		{parquet.Int64Value(1)},
+		{parquet.Int64Value(2)},
+		{parquet.Int64Value(3)},
+		{parquet.Int64Value(4)},
+	}
+
+	want := []parquet.Row{
+		{parquet.Int64Value(1)},
+		{parquet.Int64Value(3)},
+	}
+
+	// A batch size of one covers calls where every row read so far is skipped.
+	for _, batchSize := range []int{1, 2, 10} {
+		reader := parquet.TransformRowReader(&bufferedRows{rows: rows},
+			func(dst, src parquet.Row) (parquet.Row, error) {
+				if (src[0].Int64() % 2) != 0 {
+					dst = append(dst, src[0])
+				}
+				return dst, nil
+			},
+		)
+
+		var got []parquet.Row
+		buf := make([]parquet.Row, batchSize)
+		for {
+			n, err := reader.ReadRows(buf)
+			for _, row := range buf[:n] {
+				got = append(got, row.Clone())
+			}
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		assertEqualRows(t, want, got)
+	}
 }
