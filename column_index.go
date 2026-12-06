@@ -965,12 +965,25 @@ func truncateLargeMinByteArrayValue(value []byte, sizeLimit int) []byte {
 	return value
 }
 
-// truncateLargeMaxByteArrayValue truncates the given byte array to the given size limit.
-// If the given byte array is truncated, it is incremented by 1 in place.
+// truncateLargeMaxByteArrayValue truncates value to sizeLimit and increments
+// the prefix so the result remains an upper bound.
+//
+// When every byte of the prefix is 0xFF, the increment overflows. The
+// original value is kept, matching parquet-java where BinaryTruncator.increment
+// returns null. An empty prefix, from a size limit of zero, stays empty.
 func truncateLargeMaxByteArrayValue(value []byte, sizeLimit int) []byte {
-	if len(value) > sizeLimit {
-		value = value[:sizeLimit]
-		incrementByteArrayInplace(value)
+	if len(value) <= sizeLimit {
+		return value
+	}
+	prefix := value[:sizeLimit]
+	for _, b := range prefix {
+		if b != 0xFF {
+			incrementByteArrayInplace(prefix)
+			return prefix
+		}
+	}
+	if len(prefix) == 0 {
+		return prefix
 	}
 	return value
 }
