@@ -308,18 +308,24 @@ func OpenFile(r io.ReaderAt, size int64, options ...FileOption) (*File, error) {
 					}
 
 					if c.PrefetchBloomFilters {
-						bloomData := make([]byte, header.NumBytes)
+						// NumBytes is an int32 from the bloom header. Check it
+						// against the bytes still in the file before make.
+						n, err := allocFileRange(offset, size, int64(header.NumBytes), "bloom filter")
+						if err != nil {
+							return nil, fmt.Errorf("reading bloom filter: %w", err)
+						}
+						bloomData := make([]byte, n)
 						if _, err := io.ReadFull(rbuf, bloomData); err != nil {
 							return nil, fmt.Errorf("reading bloom filter data: %w", err)
 						}
 						// Create bloom filter using in-memory data.
-						bf, err := newBloomFilter(bytes.NewReader(bloomData), 0, &header, f.compressionCodecs())
+						bf, err := newBloomFilter(bytes.NewReader(bloomData), 0, int64(len(bloomData)), &header, f.compressionCodecs())
 						if err != nil {
 							return nil, fmt.Errorf("reading bloom filter: %w", err)
 						}
 						cc.bloomFilter.Store(bf)
 					} else {
-						bf, err := newBloomFilter(f, offset, &header, f.compressionCodecs())
+						bf, err := newBloomFilter(f, offset, size, &header, f.compressionCodecs())
 						if err != nil {
 							return nil, fmt.Errorf("reading bloom filter: %w", err)
 						}
@@ -337,6 +343,32 @@ func OpenFile(r io.ReaderAt, size int64, options ...FileOption) (*File, error) {
 
 const maxPageIndexGap = 1 << 20
 
+// exceedsFile reports whether length bytes at offset extend past a file of
+// fileSize bytes. offset and length are non-negative. fileSize-offset is
+// evaluated only after offset is known to fall inside the file.
+func exceedsFile(offset, length, fileSize int64, kind string) error {
+	if offset > fileSize || length > fileSize-offset {
+		return fmt.Errorf("%s range offset=%d length=%d exceeds file size %d", kind, offset, length, fileSize)
+	}
+	return nil
+}
+
+// allocFileRange returns length as a slice length when it is non-negative
+// and fits in the bytes remaining at offset.
+//
+// Callers pass an int32 length stored in the file, widened to int64. A
+// negative length is rejected before make, and a length past the end of the
+// file is rejected before a buffer of that size is allocated.
+func allocFileRange(offset, fileSize, length int64, kind string) (int, error) {
+	if offset < 0 || length < 0 {
+		return 0, fmt.Errorf("invalid %s range: offset=%d length=%d", kind, offset, length)
+	}
+	if err := exceedsFile(offset, length, fileSize, kind); err != nil {
+		return 0, err
+	}
+	return int(length), nil
+}
+
 type pageIndexRange struct {
 	present bool
 	offset  int64
@@ -352,8 +384,8 @@ func (r *pageIndexRange) add(offset int64, length int32, fileSize int64, kind st
 		return nil
 	}
 	n := int64(length)
-	if offset > fileSize || n > fileSize-offset {
-		return fmt.Errorf("%s range offset=%d length=%d exceeds file size %d", kind, offset, length, fileSize)
+	if err := exceedsFile(offset, n, fileSize, kind); err != nil {
+		return err
 	}
 	r.present = true
 	r.total += n
@@ -1121,8 +1153,12 @@ func (c *FileColumnChunk) readColumnIndexFrom(reader io.ReaderAt) (*FileColumnIn
 	if offset == 0 {
 		return nil, nil
 	}
+	n, err := allocFileRange(offset, c.file.size, int64(length), "column index")
+	if err != nil {
+		return nil, err
+	}
 
-	indexData := make([]byte, int(length))
+	indexData := make([]byte, n)
 	var columnIndex format.ColumnIndex
 	if _, err := readAt(reader, indexData, offset); err != nil {
 		return nil, fmt.Errorf("read %d bytes column index at offset %d: %w", length, offset, err)
@@ -1168,8 +1204,12 @@ func (c *FileColumnChunk) readOffsetIndex(reader io.ReaderAt) (*FileOffsetIndex,
 	if offset == 0 {
 		return nil, nil
 	}
+	n, err := allocFileRange(offset, c.file.size, int64(length), "offset index")
+	if err != nil {
+		return nil, err
+	}
 
-	indexData := make([]byte, int(length))
+	indexData := make([]byte, n)
 	var offsetIndex format.OffsetIndex
 	if _, err := readAt(reader, indexData, offset); err != nil {
 		return nil, fmt.Errorf("read %d bytes offset index at offset %d: %w", length, offset, err)
@@ -1245,7 +1285,7 @@ func (c *FileColumnChunk) readBloomFilter(reader io.ReaderAt) (*FileBloomFilter,
 		sectionPos, _ := section.Seek(0, io.SeekCurrent)
 		dataOffset := offset + sectionPos - int64(rbuf.Buffered())
 		var err error
-		filter, err = newBloomFilter(reader, dataOffset, &header, c.file.compressionCodecs())
+		filter, err = newBloomFilter(reader, dataOffset, c.file.size, &header, c.file.compressionCodecs())
 		if err != nil {
 			return nil, fmt.Errorf("reading bloom filter: %w", err)
 		}

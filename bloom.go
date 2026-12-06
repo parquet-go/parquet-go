@@ -78,10 +78,14 @@ func isXxHash(header *format.BloomFilterHeader) bool {
 
 // newBloomFilter reads a split-block bloom filter at offset in file.
 //
+// fileSize is the size of file. offset is an offset into that same reader.
+// A gzip-compressed filter defers its read until Check; NumBytes is checked
+// against the bytes remaining at offset before that buffer is allocated.
+//
 // codecs are the file's compression codecs. A gzip-compressed filter is
 // decompressed with the gzip codec from that list, or with the shared gzip
 // codec when the list has none.
-func newBloomFilter(file io.ReaderAt, offset int64, header *format.BloomFilterHeader, codecs []compress.Codec) (*FileBloomFilter, error) {
+func newBloomFilter(file io.ReaderAt, offset, fileSize int64, header *format.BloomFilterHeader, codecs []compress.Codec) (*FileBloomFilter, error) {
 	if !isSplitBlockAlgorithm(header) || !isXxHash(header) {
 		return nil, nil
 	}
@@ -104,9 +108,23 @@ func newBloomFilter(file io.ReaderAt, offset int64, header *format.BloomFilterHe
 		)
 		lazyCheck := func(_ io.ReaderAt, _ int64, x uint64) (bool, error) {
 			once.Do(func() {
-				buf := make([]byte, compressedSize)
+				// NumBytes is an int32 from the bloom header. Check it
+				// against the bytes still in the file before make.
+				n, err := allocFileRange(offset, fileSize, compressedSize, "bloom filter")
+				if err != nil {
+					decompErr = fmt.Errorf("reading compressed bloom filter: %w", err)
+					return
+				}
+				buf := make([]byte, n)
 				if _, err := file.ReadAt(buf, offset); err != nil {
 					decompErr = fmt.Errorf("reading compressed bloom filter: %w", err)
+					return
+				}
+				// An empty buffer is not a gzip member. Decode panics on it
+				// when the decompressor constructs its reader, so reject it
+				// before calling the codec.
+				if n == 0 {
+					decompErr = fmt.Errorf("reading compressed bloom filter: empty")
 					return
 				}
 				decompressed, decompErr = codec.Decode(nil, buf)
