@@ -1931,6 +1931,10 @@ func TestGenericWriterNilEmbeddedStructPointer(t *testing.T) {
 		ID int64 `parquet:"id"`
 		*Embedded
 	}
+	type Direct struct {
+		ID int64 `parquet:"id"`
+		*Fields
+	}
 	type Result struct {
 		ID int64 `parquet:"id"`
 		Fields
@@ -1950,6 +1954,8 @@ func TestGenericWriterNilEmbeddedStructPointer(t *testing.T) {
 		Record{ID: 5, Embedded: &Embedded{Fields: &Fields{Name: new("next")}}},
 		Record{ID: 6},
 		map[string]any{"id": int64(7)},
+		Direct{ID: 8},
+		Direct{ID: 9, Fields: &full},
 	}
 	want := []Result{
 		{ID: 1, Fields: full},
@@ -1959,6 +1965,8 @@ func TestGenericWriterNilEmbeddedStructPointer(t *testing.T) {
 		{ID: 5, Fields: Fields{Name: new("next")}},
 		{ID: 6},
 		{ID: 7},
+		{ID: 8},
+		{ID: 9, Fields: full},
 	}
 	// A repeated column has no null/empty distinction on readback.
 	for i := range want {
