@@ -63,7 +63,7 @@ func TestRepeatedPointerSliceRoundTrip(t *testing.T) {
 			}
 			assertBytePtrs(t, []*[]byte{&raw, bytesPtr(nil)}, got[0].Bytes)
 			assertTimePtrs(t, []*time.Time{&when, &epoch, &epoch}, got[0].Time)
-			assertBoolPtrs(t, []*bool{&b, boolPtr(false)}, got[0].Bool)
+			assertBoolPtrs(t, []*bool{&b, new(false)}, got[0].Bool)
 			assertFloatPtrs(t, []*float64{&f, floatPtr(0)}, got[0].Float64)
 
 			assertInt64Ptrs(t, []*int64{&z}, got[1].Int64)
@@ -734,8 +734,11 @@ func nilPtr[T any]() *T {
 	var zero T
 	return &zero
 }
-func bytesPtr(b []byte) *[]byte { return &b }
-func boolPtr(v bool) *bool      { return &v }
+
+//go:fix inline
+func bytesPtr(b []byte) *[]byte { return new(b) }
+
+//go:fix inline
 func floatPtr(v float64) *float64 {
-	return &v
+	return new(v)
 }

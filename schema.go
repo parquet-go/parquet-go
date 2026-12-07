@@ -702,8 +702,7 @@ func hasAnonymousStructPointer(t reflect.Type) bool {
 	if t == nil || t.Kind() != reflect.Struct {
 		return false
 	}
-	for i := 0; i < t.NumField(); i++ {
-		f := t.Field(i)
+	for f := range t.Fields() {
 		if !f.Anonymous {
 			continue
 		}
@@ -763,8 +762,8 @@ func setNilPointer(v reflect.Value) {
 }
 
 func structFieldsMissing(v reflect.Value) bool {
-	for i := 0; i < v.NumField(); i++ {
-		if !valueMissing(v.Field(i)) {
+	for _, field := range v.Fields() {
+		if !valueMissing(field) {
 			return false
 		}
 	}
