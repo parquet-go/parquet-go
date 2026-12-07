@@ -120,13 +120,6 @@ func newBloomFilter(file io.ReaderAt, offset, fileSize int64, header *format.Blo
 					decompErr = fmt.Errorf("reading compressed bloom filter: %w", err)
 					return
 				}
-				// An empty buffer is not a gzip member. Decode panics on it
-				// when the decompressor constructs its reader, so reject it
-				// before calling the codec.
-				if n == 0 {
-					decompErr = fmt.Errorf("reading compressed bloom filter: empty")
-					return
-				}
 				decompressed, decompErr = codec.Decode(nil, buf)
 				if decompErr != nil {
 					decompErr = fmt.Errorf("decompressing bloom filter: %w", decompErr)

@@ -3,6 +3,7 @@ package parquet
 import (
 	"bytes"
 	"encoding/binary"
+	"io"
 	"math"
 	"strconv"
 	"strings"
@@ -468,6 +469,86 @@ func assertBloomLengthExceedsFile(t *testing.T, data []byte, length int32) {
 	if dataOffset <= 0 || int64(length) <= remaining {
 		t.Fatalf("NumBytes %d at offset %d does not exceed %d remaining bytes", length, dataOffset, remaining)
 	}
+}
+
+func TestGzipBloomFilterOneByte(t *testing.T) {
+	type bloomRow struct {
+		Name string `parquet:"name"`
+	}
+	var buf bytes.Buffer
+	w := NewGenericWriter[bloomRow](&buf,
+		BloomFilters(SplitBlockFilter(10, "name")),
+		BloomFilterCompression(&Gzip),
+	)
+	if _, err := w.Write([]bloomRow{{Name: "Alice"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data := rewriteBloomNumBytes(t, buf.Bytes(), 1)
+	off, payload := bloomFilterPayload(t, data)
+	if len(payload) != 1 {
+		t.Fatalf("bloom payload is %d bytes, want 1", len(payload))
+	}
+	// The byte on disk is the first byte of a real gzip member. Force the
+	// truncated header the decoder rejects with unexpected EOF.
+	data[off] = 0x1f
+
+	modes := []struct {
+		name string
+		opts []FileOption
+	}{
+		{name: "check"},
+		{name: "prefetch", opts: []FileOption{PrefetchBloomFilters(true)}},
+		{name: "skipped", opts: []FileOption{SkipBloomFilters(true)}},
+	}
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			f, err := OpenFile(bytes.NewReader(data), int64(len(data)), mode.opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bf := f.RowGroups()[0].ColumnChunks()[0].BloomFilter()
+			if bf == nil {
+				t.Fatal("missing bloom filter")
+			}
+			for attempt := range 2 {
+				ok, err := bf.Check(ValueOf("Alice"))
+				if err == nil || !strings.Contains(err.Error(), "unexpected EOF") {
+					t.Fatalf("attempt %d: Check returned %v, %v; want unexpected EOF", attempt+1, ok, err)
+				}
+			}
+			r := NewGenericReader[bloomRow](f)
+			defer r.Close()
+			rows := make([]bloomRow, 1)
+			n, err := r.Read(rows)
+			if n != 1 || rows[0].Name != "Alice" || (err != nil && err != io.EOF) {
+				t.Fatalf("Read: n=%d row=%+v err=%v", n, rows[:n], err)
+			}
+		})
+	}
+}
+
+func bloomFilterPayload(t *testing.T, data []byte) (int, []byte) {
+	t.Helper()
+	meta, _ := readFileMeta(t, data)
+	if len(meta.RowGroups) != 1 || len(meta.RowGroups[0].Columns) != 1 {
+		t.Fatal("fixture has no single column")
+	}
+	offset := meta.RowGroups[0].Columns[0].MetaData.BloomFilterOffset
+	var proto thrift.CompactProtocol
+	reader := proto.NewReaderFromBytes(data[offset:])
+	var header format.BloomFilterHeader
+	if err := thrift.NewDecoder(reader).Decode(&header); err != nil {
+		t.Fatal(err)
+	}
+	dataOff := int(offset) + reader.BytesRead()
+	n := int(header.NumBytes)
+	if dataOff < 0 || n < 0 || dataOff+n > len(data) {
+		t.Fatalf("bloom payload [%d:%d) outside file of %d bytes", dataOff, dataOff+n, len(data))
+	}
+	return dataOff, data[dataOff : dataOff+n]
 }
 
 func replaceFooter(t *testing.T, prefix []byte, meta *format.FileMetaData) []byte {
