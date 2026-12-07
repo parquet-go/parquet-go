@@ -168,6 +168,89 @@ func TestRequiredDecimalPointerBigFloat(t *testing.T) {
 	}
 }
 
+func TestRequiredDecimalPointerScaled(t *testing.T) {
+	schema := NewSchema("row", Group{"V": Decimal(2, 18, Int64Type)})
+	type written struct {
+		V int64
+	}
+	var buf bytes.Buffer
+	w := NewGenericWriter[written](&buf, schema)
+	if _, err := w.Write([]written{{V: 123}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data := buf.Bytes()
+
+	type readInt struct {
+		V *int64
+	}
+	ints := readWithFileSchema[readInt](t, data)
+	if len(ints) != 1 || ints[0].V == nil || *ints[0].V != 123 {
+		t.Fatalf("int64 %#v", ints)
+	}
+
+	type readFloat struct {
+		V *float64
+	}
+	floats := readWithFileSchema[readFloat](t, data)
+	if len(floats) != 1 || floats[0].V == nil || *floats[0].V != 1.23 {
+		t.Fatalf("float64 %#v", floats)
+	}
+}
+
+func TestRequiredTimePointerDuration(t *testing.T) {
+	schema := NewSchema("row", Group{"V": Time(Microsecond)})
+	type written struct {
+		V int64
+	}
+	var buf bytes.Buffer
+	w := NewGenericWriter[written](&buf, schema)
+	if _, err := w.Write([]written{{V: 1_500_000}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	type read struct {
+		V *time.Duration
+	}
+	got := readWithFileSchema[read](t, buf.Bytes())
+	want := 1500 * time.Millisecond
+	if len(got) != 1 || got[0].V == nil || *got[0].V != want {
+		t.Fatalf("got %#v, want %s", got, want)
+	}
+}
+
+func TestRequiredIntervalPointer(t *testing.T) {
+	var raw [12]byte
+	binary.LittleEndian.PutUint32(raw[0:4], 2)
+	binary.LittleEndian.PutUint32(raw[4:8], 3)
+	binary.LittleEndian.PutUint32(raw[8:12], 4)
+	schema := NewSchema("row", Group{"V": IntervalNode()})
+	type written struct {
+		V [12]byte
+	}
+	var buf bytes.Buffer
+	w := NewGenericWriter[written](&buf, schema)
+	if _, err := w.Write([]written{{V: raw}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	type read struct {
+		V *Interval
+	}
+	got := readWithFileSchema[read](t, buf.Bytes())
+	if len(got) != 1 || got[0].V == nil || *got[0].V != (Interval{Months: 2, Days: 3, Milliseconds: 4}) {
+		t.Fatalf("got %#v", got)
+	}
+}
+
 func TestPrimitivePointerLeafAssign(t *testing.T) {
 	type written struct {
 		B   bool

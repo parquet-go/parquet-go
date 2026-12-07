@@ -271,6 +271,11 @@ func (t *timeType) EstimateDecodeSize(numValues int, src []byte, enc encoding.En
 }
 
 func (t *timeType) AssignValue(dst reflect.Value, src Value) error {
+	// A pointer is allocated and assigned as its element, so *time.Duration is
+	// scaled. Delegating to the physical type first would store the raw unit.
+	if dst.Kind() == reflect.Pointer {
+		return assignValueToPointer(dst, src, t.AssignValue)
+	}
 	// Handle time.Duration specially to convert from the stored time unit to nanoseconds.
 	if dst.Type() == reflect.TypeFor[time.Duration]() {
 		nanos, ok := scaleInt64(src.int64(), int64(timeUnitDuration(t.Unit)))

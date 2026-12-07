@@ -574,6 +574,12 @@ func int64FromDecimalBytes(data []byte) (int64, error) {
 }
 
 func (t *decimalType) AssignValue(dst reflect.Value, src Value) error {
+	// *big.Float is assigned below: the scaled value is already a *big.Float.
+	// Other pointers are filled through the element, so *int64 and *float64
+	// receive the same value as the non-pointer destination.
+	if dst.Kind() == reflect.Pointer && dst.Type() != reflect.TypeFor[*big.Float]() {
+		return assignValueToPointer(dst, src, t.AssignValue)
+	}
 	switch t.Type {
 	case Int32Type:
 		switch dst.Kind() {
