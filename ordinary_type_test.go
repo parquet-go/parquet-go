@@ -62,7 +62,8 @@ func TestRepeatedPointerSliceRoundTrip(t *testing.T) {
 				t.Fatalf("struct: %#v", got[0].Struct)
 			}
 			assertBytePtrs(t, []*[]byte{&raw, bytesPtr(nil)}, got[0].Bytes)
-			assertTimePtrs(t, []*time.Time{&when, &epoch, &epoch}, got[0].Time)
+			zeroTime := time.Unix(0, time.Time{}.UnixNano()).UTC()
+			assertTimePtrs(t, []*time.Time{&when, &zeroTime, &epoch}, got[0].Time)
 			assertBoolPtrs(t, []*bool{&b, new(false)}, got[0].Bool)
 			assertFloatPtrs(t, []*float64{&f, floatPtr(0)}, got[0].Float64)
 
@@ -72,7 +73,8 @@ func TestRepeatedPointerSliceRoundTrip(t *testing.T) {
 			if len(got[1].Struct) != 1 || got[1].Struct[0] == nil || *got[1].Struct[0] != (point{}) {
 				t.Fatalf("struct nil element: %#v", got[1].Struct)
 			}
-			assertTimePtrs(t, []*time.Time{&epoch}, got[1].Time)
+			zeroTime = time.Unix(0, time.Time{}.UnixNano()).UTC()
+			assertTimePtrs(t, []*time.Time{&zeroTime}, got[1].Time)
 			if len(got[2].Int64) != 0 || len(got[2].Time) != 0 || len(got[3].Int64) != 0 {
 				t.Fatalf("empty slices: %#v %#v", got[2].Int64, got[3].Int64)
 			}

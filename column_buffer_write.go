@@ -547,12 +547,6 @@ func writeRowsFuncOfPointerValue(elemType reflect.Type, schema *Schema, path col
 	var zero reflect.Value
 	if node != nil && !isOptional && !nilDropsDefinitionLevel && (node.Repeated() || node.Leaf()) {
 		zero = reflect.New(elemType)
-		// time.Time{} is year 1. Its Unix nanoseconds do not fit in int64, so
-		// writing that value and reading it back does not produce a time.
-		// The physical zero of a timestamp column is the Unix epoch.
-		if elemType == reflect.TypeFor[time.Time]() {
-			zero.Elem().Set(reflect.ValueOf(time.Unix(0, 0).UTC()))
-		}
 	}
 
 	return func(columns []ColumnBuffer, levels columnLevels, rows sparse.Array) {

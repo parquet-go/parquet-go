@@ -65,6 +65,8 @@ func (t floatType) AssignValue(dst reflect.Value, src Value) error {
 		fallthrough
 	case reflect.Float64:
 		dst.SetFloat(float64(v))
+	case reflect.Pointer:
+		return assignValueToPointer(dst, src, t.AssignValue)
 	default:
 		dst.Set(reflect.ValueOf(v))
 	}

@@ -514,9 +514,10 @@ func structNodeOf(path []string, t reflect.Type, tagReplacements []StructTagOpti
 // structFieldsOf returns the list of fields for the given path and type. Struct tags are replaced
 // and fields potentially renamed using the provided options.
 //
-// Promoted fields follow Go's rules. An outer field hides a promoted field
-// of the same Go name, and a name promoted from two embeds at the same depth
-// is not included.
+// Promoted fields are kept when their parquet column names differ. When two
+// fields share a column name, the winner is chosen the way encoding/json
+// chooses a dominant field: shallower depth wins, a tagged field wins at the
+// same depth, and fields that are still tied are omitted.
 func structFieldsOf(path []string, t reflect.Type, tagReplacements []StructTagOption) []reflect.StructField {
 	infos := appendStructFields(path, t, nil, nil, 0, tagReplacements)
 	infos = visibleStructFields(infos)
@@ -529,7 +530,7 @@ func structFieldsOf(path []string, t reflect.Type, tagReplacements []StructTagOp
 
 type structFieldInfo struct {
 	field  reflect.StructField
-	goName string
+	tagged bool
 }
 
 func appendStructFields(path []string, t reflect.Type, fields []structFieldInfo, index []int, offset uintptr, tagReplacements []StructTagOption) []structFieldInfo {
@@ -548,7 +549,6 @@ func appendStructFields(path []string, t reflect.Type, fields []structFieldInfo,
 			}
 		}
 
-		goName := f.Name
 		ftags := fromStructTag(f.Tag)
 
 		parquetNameSet := false
@@ -569,6 +569,7 @@ func appendStructFields(path []string, t reflect.Type, fields []structFieldInfo,
 		if !parquetNameSet {
 			if protoName := protoFieldNameFromTag(f.Tag); protoName != "" {
 				f.Name = protoName
+				parquetNameSet = true
 			}
 		}
 
@@ -587,39 +588,67 @@ func appendStructFields(path []string, t reflect.Type, fields []structFieldInfo,
 			fields = appendStructFields(path, ft, fields, fieldIndex, f.Offset, tagReplacements)
 		} else if f.IsExported() {
 			f.Index = fieldIndex
-			fields = append(fields, structFieldInfo{field: f, goName: goName})
+			fields = append(fields, structFieldInfo{field: f, tagged: parquetNameSet})
 		}
 	}
 	return fields
 }
 
-// visibleStructFields keeps the unique shallowest field for each Go name.
-// A name promoted twice at that depth is ambiguous and dropped.
+// visibleStructFields drops promoted fields whose parquet column name loses
+// to another field. The comparison matches encoding/json's dominantField:
+// fields are ordered by depth, then by whether the name came from a tag.
+// The first field dominates unless the next field is tied with it.
 func visibleStructFields(fields []structFieldInfo) []structFieldInfo {
-	type depthCount struct {
-		depth int
-		count int
+	byName := make(map[string][]int, len(fields))
+	for i, f := range fields {
+		byName[f.field.Name] = append(byName[f.field.Name], i)
 	}
-	seen := make(map[string]depthCount, len(fields))
-	for _, f := range fields {
-		depth := len(f.field.Index)
-		cur, ok := seen[f.goName]
-		switch {
-		case !ok || depth < cur.depth:
-			seen[f.goName] = depthCount{depth: depth, count: 1}
-		case depth == cur.depth:
-			cur.count++
-			seen[f.goName] = cur
+	drop := make(map[int]struct{})
+	for _, idxs := range byName {
+		if len(idxs) == 1 {
+			continue
+		}
+		winner, ok := dominantStructField(fields, idxs)
+		for _, i := range idxs {
+			if !ok || i != winner {
+				drop[i] = struct{}{}
+			}
 		}
 	}
-	out := make([]structFieldInfo, 0, len(fields))
-	for _, f := range fields {
-		cur := seen[f.goName]
-		if len(f.field.Index) == cur.depth && cur.count == 1 {
+	if len(drop) == 0 {
+		return fields
+	}
+	out := make([]structFieldInfo, 0, len(fields)-len(drop))
+	for i, f := range fields {
+		if _, ok := drop[i]; !ok {
 			out = append(out, f)
 		}
 	}
 	return out
+}
+
+func dominantStructField(fields []structFieldInfo, idxs []int) (int, bool) {
+	sorted := append([]int(nil), idxs...)
+	slices.SortFunc(sorted, func(i, j int) int {
+		a, b := fields[i], fields[j]
+		if c := len(a.field.Index) - len(b.field.Index); c != 0 {
+			return c
+		}
+		if a.tagged != b.tagged {
+			if a.tagged {
+				return -1
+			}
+			return 1
+		}
+		return slices.Compare(a.field.Index, b.field.Index)
+	})
+	if len(sorted) > 1 {
+		a, b := fields[sorted[0]], fields[sorted[1]]
+		if len(a.field.Index) == len(b.field.Index) && a.tagged == b.tagged {
+			return 0, false
+		}
+	}
+	return sorted[0], true
 }
 
 func (s *structNode) Optional() bool { return false }

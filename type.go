@@ -8,6 +8,21 @@ import (
 	"github.com/parquet-go/parquet-go/format"
 )
 
+// assignValueToPointer stores src in a pointer destination. A null src sets
+// the pointer to nil. Otherwise a new element is allocated and assign fills it.
+func assignValueToPointer(dst reflect.Value, src Value, assign func(reflect.Value, Value) error) error {
+	if src.IsNull() {
+		dst.SetZero()
+		return nil
+	}
+	elem := reflect.New(dst.Type().Elem())
+	if err := assign(elem.Elem(), src); err != nil {
+		return err
+	}
+	dst.Set(elem)
+	return nil
+}
+
 // Kind is an enumeration type representing the physical types supported by the
 // parquet type system.
 type Kind int8

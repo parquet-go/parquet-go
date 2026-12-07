@@ -7,7 +7,6 @@ import (
 	"reflect"
 	"strconv"
 	"sync"
-	"time"
 )
 
 const (
@@ -798,12 +797,6 @@ func deconstructFuncOfLeaf(columnIndex uint16, node Node) (uint16, deconstructFu
 					value = reflect.Value{}
 					break
 				}
-				// See writeRowsFuncOfPointerValue: a nil *time.Time has no
-				// timestamp for time.Time{}, so the physical zero is the epoch.
-				if value.Type().Elem() == reflect.TypeFor[time.Time]() {
-					value = reflect.ValueOf(time.Unix(0, 0).UTC())
-					break
-				}
 				value = reflect.Zero(value.Type().Elem())
 				break
 			}
@@ -1362,19 +1355,6 @@ func reconstructFuncOfGroup(columnIndex uint16, node Node) (uint16, reconstructF
 	}
 }
 
-// assignerHandlesPointer reports whether AssignValue accepts a pointer
-// destination and applies its own nil-versus-value rule.
-//
-//go:noinline
-func assignerHandlesPointer(typ Type) bool {
-	switch typ.(type) {
-	case byteArrayType, *jsonType, *timestampType, fixedLenByteArrayType:
-		return true
-	default:
-		return false
-	}
-}
-
 // embeddedStructType returns the Go struct a group node was built from.
 // Manual groups and leaves have none. GoType is not used: a null leaf panics
 // there, and building a reconstructor must not.
@@ -1393,6 +1373,10 @@ func embeddedStructType(node Node) reflect.Type {
 			node = n.Node
 		case *optionalNode:
 			node = n.Node
+		case *repeatedNode:
+			node = n.Node
+		case *fieldIDNode:
+			node = n.Node
 		case *goNode:
 			node = n.Node
 		default:
@@ -1402,6 +1386,7 @@ func embeddedStructType(node Node) reflect.Type {
 	return nil
 }
 
+//go:noinline
 func reconstructFuncOfLeaf(columnIndex uint16, node Node) (uint16, reconstructFunc) {
 	typ := node.Type()
 	return columnIndex + 1, func(value reflect.Value, _ columnLevels, columns [][]Value) error {
@@ -1409,27 +1394,6 @@ func reconstructFuncOfLeaf(columnIndex uint16, node Node) (uint16, reconstructFu
 		if len(column) == 0 {
 			return fmt.Errorf("no values found in parquet row for column %d", columnIndex)
 		}
-		src := column[0]
-		// Some physical types assign a pointer destination themselves. JSON
-		// "null" in a required *string is one: it stays a nil pointer, which
-		// is not a parquet null. Other leaves, such as []*int64, have no
-		// pointer case and panic in reflect.Value.Set.
-		if value.Kind() == reflect.Pointer && !assignerHandlesPointer(typ) {
-			if src.IsNull() {
-				if value.CanSet() {
-					value.SetZero()
-				}
-				return nil
-			}
-			elem := reflect.New(value.Type().Elem())
-			if err := typ.AssignValue(elem.Elem(), src); err != nil {
-				return err
-			}
-			if value.CanSet() {
-				value.Set(elem)
-			}
-			return nil
-		}
-		return typ.AssignValue(value, src)
+		return typ.AssignValue(value, column[0])
 	}
 }
