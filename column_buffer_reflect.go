@@ -775,7 +775,11 @@ func writeValueFuncOfGroup(columnIndex uint16, node Node) (uint16, writeValueFun
 				fieldValue := reflect.Value{}
 				fieldIndex, ok := structFields[w.fieldName]
 				if ok {
-					fieldValue, _ = value.FieldByIndexErr(fieldIndex)
+					if len(fieldIndex) == 1 {
+						fieldValue = value.Field(fieldIndex[0])
+					} else {
+						fieldValue, _ = value.FieldByIndexErr(fieldIndex)
+					}
 				}
 				w.writeValue(columns, levels, fieldValue)
 			}
