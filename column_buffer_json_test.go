@@ -2252,3 +2252,52 @@ func TestJSONMapConcurrentRowGroups(t *testing.T) {
 		})
 	}
 }
+
+func TestJSONMapScratchClear(t *testing.T) {
+	type keyValue struct {
+		Key   string
+		Value *jsonlite.Value
+	}
+	for _, panicking := range []bool{false, true} {
+		t.Run(fmt.Sprintf("panic=%v", panicking), func(t *testing.T) {
+			var held reflect.Value
+			pool := &sync.Pool{New: func() any {
+				elem := reflect.New(reflect.TypeFor[keyValue]()).Elem()
+				held = elem
+				return &elem
+			}}
+			val, err := jsonlite.Parse(`{"key":"value"}`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stopped := new(int)
+			calls := 0
+			write := func(_ []ColumnBuffer, _ columnLevels, elem reflect.Value) {
+				calls++
+				if elem.Field(0).String() != "key" || elem.Field(1).Interface().(*jsonlite.Value).String() != "value" {
+					t.Fatal("unexpected map entry")
+				}
+				if panicking {
+					panic(stopped)
+				}
+			}
+			func() {
+				defer func() {
+					p := recover()
+					if (panicking && p != stopped) || (!panicking && p != nil) {
+						t.Fatalf("unexpected panic: %v", p)
+					}
+				}()
+				writeJSONToMap(nil, columnLevels{}, val, write, reflect.Value{}, pool)
+			}()
+			if calls != 1 || !held.IsValid() {
+				t.Fatalf("got %d entry writes, scratch valid=%v", calls, held.IsValid())
+			}
+			// Inspect the same backing struct at return, without another Get
+			// that could replace it or clear its references.
+			if !held.IsZero() {
+				t.Fatal("returned map scratch retains its key or JSON value")
+			}
+		})
+	}
+}

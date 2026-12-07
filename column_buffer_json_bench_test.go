@@ -128,7 +128,8 @@ func BenchmarkWriteJSONLeaves(b *testing.B) {
 	}
 }
 
-// BenchmarkWriteJSONMap covers a single buffered row and a full 512-row file.
+// BenchmarkWriteJSONMap covers buffered rows, a full 512-row file, and a fresh
+// writer producing a single-row file.
 func BenchmarkWriteJSONMap(b *testing.B) {
 	type record struct {
 		M any `parquet:"m"`
@@ -139,7 +140,7 @@ func BenchmarkWriteJSONMap(b *testing.B) {
 		if parsed {
 			kind = "Value"
 		}
-		for _, shape := range []string{"singleton", "batch"} {
+		for _, shape := range []string{"singleton", "batch", "fresh"} {
 			b.Run(kind+"/"+shape, func(b *testing.B) {
 				size, doc := 1, `{"k":"v"}`
 				if shape == "batch" {
@@ -160,11 +161,15 @@ func BenchmarkWriteJSONMap(b *testing.B) {
 				w := NewGenericWriter[record](io.Discard, schema)
 				b.ReportAllocs()
 				for b.Loop() {
-					w.Reset(io.Discard)
+					if shape == "fresh" {
+						w = NewGenericWriter[record](io.Discard, schema)
+					} else {
+						w.Reset(io.Discard)
+					}
 					if n, err := w.Write(rows); err != nil || n != len(rows) {
 						b.Fatal(fmt.Sprint(n, err))
 					}
-					if shape == "batch" {
+					if shape != "singleton" {
 						if err := w.Close(); err != nil {
 							b.Fatal(err)
 						}
