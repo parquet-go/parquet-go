@@ -938,8 +938,12 @@ func writeRowsFuncOfStruct(t reflect.Type, schema *Schema, path columnPath, tagR
 
 	return func(buffers []ColumnBuffer, levels columnLevels, rows sparse.Array) {
 		if rows.Len() == 0 {
+			// An empty batch is one missing struct, not zero rows. Every column
+			// records that null. Skipping a promoted field leaves it short of
+			// the columns written by offset.
 			for _, column := range columns {
 				if column.indirect {
+					column.writeValue(buffers, levels, reflect.Value{})
 					continue
 				}
 				column.writeRows(buffers, levels, rows)

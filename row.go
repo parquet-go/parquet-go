@@ -1387,6 +1387,8 @@ func embeddedStructType(node Node) reflect.Type {
 			node = n.root
 		case *structField:
 			node = n.Node
+		case *groupField:
+			node = n.Node
 		case *requiredNode:
 			node = n.Node
 		case *optionalNode:

@@ -347,6 +347,60 @@ func TestEmbeddedStructPointerRoundTrip(t *testing.T) {
 		}
 	})
 
+	// A missing parent is an empty batch. Every column, including fields
+	// promoted through an embedded pointer, has to record that null or the
+	// next row lands in the wrong column.
+	t.Run("missing parent", func(t *testing.T) {
+		type box struct {
+			P *outer `parquet:"p,optional"`
+		}
+		b := int64(9)
+		n := int64(4)
+		rows := []box{
+			{},
+			{P: &outer{B: b, mid: &mid{M: 1, inner: &inner{N: &n, R: 3, L: []int64{8}}}}},
+			{},
+			{P: &outer{B: b}},
+			{},
+		}
+		want := []box{
+			{},
+			{P: &outer{B: b, mid: &mid{M: 1, inner: &inner{N: &n, R: 3, L: []int64{8}}}}},
+			{},
+			{P: &outer{B: b}},
+			{},
+		}
+		for _, got := range roundTripBoth(t, rows) {
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("got %#v\nwant %#v", got, want)
+			}
+		}
+	})
+
+	t.Run("missing list element", func(t *testing.T) {
+		type box struct {
+			L []*outer `parquet:"l,list"`
+		}
+		b := int64(2)
+		rows := []box{
+			{},
+			{L: []*outer{nil}},
+			{L: []*outer{nil, {B: b}, nil, {B: b, mid: &mid{M: 6}}}},
+			{L: []*outer{}},
+		}
+		want := []box{
+			{L: []*outer{}},
+			{L: []*outer{nil}},
+			{L: []*outer{nil, {B: b}, nil, {B: b, mid: &mid{M: 6}}}},
+			{L: []*outer{}},
+		}
+		for _, got := range roundTripBoth(t, rows) {
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("got %#v\nwant %#v", got, want)
+			}
+		}
+	})
+
 	t.Run("zero rows", func(t *testing.T) {
 		generic := writeGeneric[outer](t, nil)
 		reflected := writeReflected[outer](t, nil)
