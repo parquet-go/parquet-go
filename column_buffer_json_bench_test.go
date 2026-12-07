@@ -6,6 +6,8 @@ import (
 	"io"
 	"strings"
 	"testing"
+
+	"github.com/parquet-go/jsonlite"
 )
 
 // BenchmarkWriteJSONShredded measures writing rows whose json.RawMessage
@@ -122,6 +124,53 @@ func BenchmarkWriteJSONLeaves(b *testing.B) {
 		}
 		if err := w.Close(); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkWriteJSONMap covers a single buffered row and a full 512-row file.
+func BenchmarkWriteJSONMap(b *testing.B) {
+	type record struct {
+		M any `parquet:"m"`
+	}
+	schema := NewSchema("row", Group{"m": Map(String(), String())})
+	for _, parsed := range []bool{false, true} {
+		kind := "RawMessage"
+		if parsed {
+			kind = "Value"
+		}
+		for _, shape := range []string{"singleton", "batch"} {
+			b.Run(kind+"/"+shape, func(b *testing.B) {
+				size, doc := 1, `{"k":"v"}`
+				if shape == "batch" {
+					size, doc = 512, `{"method":"GET","status":"200","service":"frontend","region":"west","route":"/items","host":"web-1","level":"info","cache":"hit"}`
+				}
+				rows := make([]record, size)
+				for i := range rows {
+					if parsed {
+						val, err := jsonlite.Parse(doc)
+						if err != nil {
+							b.Fatal(err)
+						}
+						rows[i].M = val
+					} else {
+						rows[i].M = json.RawMessage(doc)
+					}
+				}
+				w := NewGenericWriter[record](io.Discard, schema)
+				b.ReportAllocs()
+				for b.Loop() {
+					w.Reset(io.Discard)
+					if n, err := w.Write(rows); err != nil || n != len(rows) {
+						b.Fatal(fmt.Sprint(n, err))
+					}
+					if shape == "batch" {
+						if err := w.Close(); err != nil {
+							b.Fatal(err)
+						}
+					}
+				}
+			})
 		}
 	}
 }
