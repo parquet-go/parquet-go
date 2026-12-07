@@ -6,6 +6,7 @@ import (
 	"math"
 	"reflect"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/parquet-go/bitpack/unsafecast"
@@ -78,9 +79,9 @@ func writeJSONToGroup(columns []ColumnBuffer, levels columnLevels, val *jsonlite
 }
 
 // writeJSONToMap writes a JSON object as map entries. Null and an empty
-// object write no entries. The elem struct's first field is the string key
+// object write no entries. The pooled struct's first field is the string key
 // and its second field is the *jsonlite.Value.
-func writeJSONToMap(columns []ColumnBuffer, levels columnLevels, val *jsonlite.Value, writeValue writeValueFunc, zero, elem reflect.Value) {
+func writeJSONToMap(columns []ColumnBuffer, levels columnLevels, val *jsonlite.Value, writeValue writeValueFunc, zero reflect.Value, elemPool *sync.Pool) {
 	if val == nil || val.Kind() == jsonlite.Null || (val.Kind() == jsonlite.Object && val.Len() == 0) {
 		writeValue(columns, levels, zero)
 		return
@@ -89,6 +90,12 @@ func writeJSONToMap(columns []ColumnBuffer, levels columnLevels, val *jsonlite.V
 		panic(fmt.Errorf("cannot write JSON value to map column"))
 	}
 
+	elemPtr := elemPool.Get().(*reflect.Value)
+	elem := *elemPtr
+	defer func() {
+		elem.SetZero()
+		elemPool.Put(elemPtr)
+	}()
 	key := elem.Field(0)
 	value := elem.Field(1)
 	levels.repetitionDepth++
