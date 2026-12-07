@@ -1913,6 +1913,85 @@ func TestIssue316WriteValueFuncOfMapWithInvalidValue(t *testing.T) {
 	}
 }
 
+func TestGenericWriterNilEmbeddedStructPointer(t *testing.T) {
+	type Point struct {
+		X int64 `parquet:"x"`
+	}
+	type Fields struct {
+		Count    *int64           `parquet:"count,optional"`
+		Name     *string          `parquet:"name,optional"`
+		Point    *Point           `parquet:"point,optional"`
+		List     []int64          `parquet:"list,list,optional"`
+		Map      map[string]int64 `parquet:"map,optional"`
+		Repeated []int64          `parquet:"repeated"`
+		Required int64            `parquet:"required"`
+	}
+	type Embedded struct{ *Fields }
+	type Record struct {
+		ID int64 `parquet:"id"`
+		*Embedded
+	}
+	type Result struct {
+		ID int64 `parquet:"id"`
+		Fields
+	}
+
+	full := Fields{
+		Count: new(int64(42)), Name: new("hello"), Point: &Point{X: 3},
+		List: []int64{1, 2}, Map: map[string]int64{"a": 4},
+		Repeated: []int64{5, 6}, Required: 7,
+	}
+	zero := Fields{Count: new(int64(0)), Name: new(""), Point: &Point{}}
+	rows := []any{
+		Record{ID: 1, Embedded: &Embedded{Fields: &full}},
+		Record{ID: 2},
+		&Record{ID: 3, Embedded: &Embedded{}},
+		Record{ID: 4, Embedded: &Embedded{Fields: &zero}},
+		Record{ID: 5, Embedded: &Embedded{Fields: &Fields{Name: new("next")}}},
+		Record{ID: 6},
+		map[string]any{"id": int64(7)},
+	}
+	want := []Result{
+		{ID: 1, Fields: full},
+		{ID: 2},
+		{ID: 3},
+		{ID: 4, Fields: zero},
+		{ID: 5, Fields: Fields{Name: new("next")}},
+		{ID: 6},
+		{ID: 7},
+	}
+
+	var buf bytes.Buffer
+	writer := NewGenericWriter[any](&buf, SchemaOf(Result{}))
+	// A nil embedded pointer is a missing field group, not a reflection panic.
+	defer func() {
+		if p := recover(); p != nil {
+			t.Errorf("writing embedded struct pointers panicked: %v", p)
+		}
+	}()
+	for _, row := range rows {
+		if n, err := writer.Write([]any{row}); err != nil || n != 1 {
+			t.Fatalf("Write: got (%d, %v), want (1, nil)", n, err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Read[Result](bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("round trip: got %#v, want %#v", got, want)
+	}
+	if rows[1].(Record).Embedded != nil || rows[2].(*Record).Fields != nil {
+		t.Error("writing allocated a nil embedded pointer")
+	}
+	if full.Count == nil || *full.Count != 42 || zero.Count == nil || *zero.Count != 0 {
+		t.Error("writing changed a promoted pointer field")
+	}
+}
+
 func TestGenericWriterAnyPointerVsOptionalTag(t *testing.T) {
 	tests := []struct {
 		name   string
