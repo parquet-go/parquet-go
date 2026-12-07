@@ -1960,6 +1960,12 @@ func TestGenericWriterNilEmbeddedStructPointer(t *testing.T) {
 		{ID: 6},
 		{ID: 7},
 	}
+	// A repeated column has no null/empty distinction on readback.
+	for i := range want {
+		if want[i].Repeated == nil {
+			want[i].Repeated = []int64{}
+		}
+	}
 
 	var buf bytes.Buffer
 	writer := NewGenericWriter[any](&buf, SchemaOf(Result{}))
