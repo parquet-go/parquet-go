@@ -3,10 +3,14 @@ package parquet
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/parquet-go/jsonlite"
 )
 
 // TestJSONRawMessageLeaf tests writing json.RawMessage to leaf columns (primitives)
@@ -2126,5 +2130,170 @@ func TestJSONRawMessageNumberToTime(t *testing.T) {
 
 	if !reflect.DeepEqual(expectedRecords, readRecords) {
 		t.Errorf("records mismatch:\nexpected: %+v\ngot: %+v", expectedRecords, readRecords)
+	}
+}
+
+// jsonMapKeyType pauses a write after copying its key, before the map value is
+// read. The column buffer otherwise keeps its normal behavior.
+type jsonMapKeyType struct {
+	Type
+	pause func(string)
+}
+
+func (t jsonMapKeyType) NewColumnBuffer(columnIndex, numValues int) ColumnBuffer {
+	return &jsonMapKeyBuffer{ColumnBuffer: t.Type.NewColumnBuffer(columnIndex, numValues), pause: t.pause}
+}
+
+type jsonMapKeyBuffer struct {
+	ColumnBuffer
+	pause func(string)
+}
+
+func (b *jsonMapKeyBuffer) writeByteArray(levels columnLevels, value []byte) {
+	b.ColumnBuffer.writeByteArray(levels, value)
+	b.pause(string(value))
+}
+
+func TestJSONMapConcurrentRowGroups(t *testing.T) {
+	type record struct {
+		M any `parquet:"m"`
+	}
+	type result struct {
+		M map[string]string `parquet:"m"`
+	}
+	for _, parsed := range []bool{false, true} {
+		name := "RawMessage"
+		if parsed {
+			name = "Value"
+		}
+		t.Run(name, func(t *testing.T) {
+			value := func(s string) any {
+				if parsed {
+					v, err := jsonlite.Parse(s)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return v
+				}
+				return json.RawMessage(s)
+			}
+			for _, overlap := range []bool{true, false} {
+				name := "parallel"
+				if overlap {
+					name = "overlapping"
+				}
+				t.Run(name, func(t *testing.T) {
+					key := String()
+					keyWritten, resume := make(chan struct{}), make(chan struct{})
+					if overlap {
+						key = Leaf(jsonMapKeyType{Type: key.Type(), pause: func(k string) {
+							if k == "first" {
+								close(keyWritten)
+								<-resume
+							}
+						}})
+					}
+					var buf bytes.Buffer
+					w := NewGenericWriter[record](&buf, NewSchema("row", Group{"m": Map(key, String())}))
+					groups, rows := 4, 64
+					if overlap {
+						groups, rows = 2, 1
+					}
+					rgs := make([]*GenericConcurrentRowGroupWriter[record], groups)
+					inputs := make([][]record, groups)
+					var want []result
+					for i := range rgs {
+						rgs[i] = w.BeginGenericRowGroup()
+						k, v := fmt.Sprintf("key%d", i), fmt.Sprintf("value%d", i)
+						if overlap && i == 0 {
+							k = "first"
+						}
+						inputs[i] = make([]record, rows)
+						for j := range inputs[i] {
+							inputs[i][j] = record{M: value(fmt.Sprintf(`{%q:%q}`, k, v))}
+							want = append(want, result{M: map[string]string{k: v}})
+						}
+					}
+					var wg sync.WaitGroup
+					for i, rg := range rgs {
+						wg.Go(func() {
+							if overlap && i == 1 {
+								<-keyWritten
+								defer close(resume)
+							}
+							if n, err := rg.Write(inputs[i]); err != nil || n != len(inputs[i]) {
+								t.Errorf("Write: got (%d, %v), want (%d, nil)", n, err, len(inputs[i]))
+							}
+						})
+					}
+					wg.Wait()
+					for _, rg := range rgs {
+						if _, err := rg.Commit(); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := w.Close(); err != nil {
+						t.Fatal(err)
+					}
+					got, err := Read[result](bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(got) != len(want) {
+						t.Fatalf("read %d rows, want %d", len(got), len(want))
+					}
+					for i := range want {
+						if !reflect.DeepEqual(got[i], want[i]) {
+							t.Fatalf("row %d: map entries changed across row groups: got %+v, want %+v", i, got[i], want[i])
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestJSONMapScratchClear(t *testing.T) {
+	for _, panicking := range []bool{false, true} {
+		t.Run(fmt.Sprintf("panic=%v", panicking), func(t *testing.T) {
+			var held reflect.Value
+			pool := &sync.Pool{New: func() any {
+				entry := new(jsonMapEntry)
+				held = reflect.ValueOf(entry).Elem()
+				return entry
+			}}
+			val, err := jsonlite.Parse(`{"key":"value"}`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stopped := new(int)
+			calls := 0
+			write := func(_ []ColumnBuffer, _ columnLevels, elem reflect.Value) {
+				calls++
+				if elem.Field(0).String() != "key" || elem.Field(1).Interface().(*jsonlite.Value).String() != "value" {
+					t.Fatal("unexpected map entry")
+				}
+				if panicking {
+					panic(stopped)
+				}
+			}
+			func() {
+				defer func() {
+					p := recover()
+					if (panicking && p != stopped) || (!panicking && p != nil) {
+						t.Fatalf("unexpected panic: %v", p)
+					}
+				}()
+				writeJSONToMap(nil, columnLevels{}, val, write, reflect.Value{}, pool)
+			}()
+			if calls != 1 || !held.IsValid() {
+				t.Fatalf("got %d entry writes, scratch valid=%v", calls, held.IsValid())
+			}
+			// Inspect the same backing struct at return, without another Get
+			// that could replace it or clear its references.
+			if !held.IsZero() {
+				t.Fatal("returned map scratch retains its key or JSON value")
+			}
+		})
 	}
 }

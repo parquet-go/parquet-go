@@ -551,15 +551,6 @@ func writeValueFuncOfMap(columnIndex uint16, node Node) (uint16, writeValueFunc)
 	nextColumnIndex, writeValue := writeValueFuncOf(columnIndex, schemaOf(keyValueElem))
 	zeroKeyValue := reflect.Zero(keyValueElem)
 
-	// JSON objects are not Go maps. The key-value writer reads whatever the
-	// struct fields hold, so the value field can be a *jsonlite.Value.
-	jsonKey := keyValueElem.Field(0)
-	jsonValue := keyValueElem.Field(1)
-	jsonElem := reflect.New(reflect.StructOf([]reflect.StructField{
-		{Name: jsonKey.Name, Type: reflect.TypeFor[string](), Tag: jsonKey.Tag},
-		{Name: jsonValue.Name, Type: reflect.TypeFor[*jsonlite.Value](), Tag: jsonValue.Tag},
-	})).Elem()
-
 	return nextColumnIndex, func(columns []ColumnBuffer, levels columnLevels, mapValue reflect.Value) {
 		// A map stored in an interface, or a pointer to a map stored there,
 		// has no Len until it is unwrapped. json.RawMessage is handled below.
@@ -575,10 +566,10 @@ func writeValueFuncOfMap(columnIndex uint16, node Node) (uint16, writeValueFunc)
 			if err != nil {
 				panic(fmt.Errorf("failed to parse JSON: %w", err))
 			}
-			writeJSONToMap(columns, levels, val, writeValue, zeroKeyValue, jsonElem)
+			writeJSONToMap(columns, levels, val, writeValue, zeroKeyValue, &jsonMapScratchPool)
 			return
 		case *jsonlite.Value:
-			writeJSONToMap(columns, levels, m, writeValue, zeroKeyValue, jsonElem)
+			writeJSONToMap(columns, levels, m, writeValue, zeroKeyValue, &jsonMapScratchPool)
 			return
 		case protoreflect.Map:
 			if m == nil {
