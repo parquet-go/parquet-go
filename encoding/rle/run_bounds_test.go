@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"math/bits"
+	"slices"
 	"strings"
 	"testing"
 
@@ -143,6 +144,55 @@ func TestDecodeLevelsRejectsWideBitWidth(t *testing.T) {
 	}
 	if len(got) != 0 {
 		t.Fatalf("output = %x, want empty", got)
+	}
+}
+
+func TestDecodeLevelsZeroBitWidthBitPacked(t *testing.T) {
+	enc := &Encoding{BitWidth: 0}
+	for _, groups := range []int{1, 2, 7, 8, 9, 16} {
+		src := packHead(uint64(groups))
+		dst := bytes.Repeat([]byte{0xAA}, groups*8)
+		got, err := enc.DecodeLevels(dst[:0], src)
+		if err != nil {
+			t.Fatalf("groups=%d: DecodeLevels(%x) error: %v", groups, src, err)
+		}
+		want := make([]byte, groups*8)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("groups=%d: DecodeLevels(%x) = %x, want all zeros", groups, src, got)
+		}
+	}
+
+	// Mixed RLE + bit-packed runs at bitWidth=0 with dirty reused dst.
+	mixed := append(rleHead(5), packHead(2)...)
+	dst := bytes.Repeat([]byte{0xAA}, 21)
+	got, err := enc.DecodeLevels(dst[:0], mixed)
+	if err != nil {
+		t.Fatalf("mixed DecodeLevels(%x) error: %v", mixed, err)
+	}
+	if !bytes.Equal(got, make([]byte, 21)) {
+		t.Fatalf("mixed DecodeLevels(%x) = %x, want 21 zero bytes", mixed, got)
+	}
+}
+
+func TestDecodeBytesBitpackMatchesDefault(t *testing.T) {
+	groupCounts := []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 128}
+	for bitWidth := uint(0); bitWidth <= 8; bitWidth++ {
+		for _, groups := range groupCounts {
+			count := uint(groups * 8)
+			src := make([]byte, groups*int(bitWidth))
+			for i := range src {
+				src[i] = byte(i*37 + int(bitWidth)*13 + 0x5A)
+			}
+			src = slices.Clip(src)
+
+			got := bytes.Repeat([]byte{0xAA}, int(count))
+			want := bytes.Repeat([]byte{0xAA}, int(count))
+			decodeBytesBitpack(got, src, count, bitWidth)
+			decodeBytesBitpackDefault(want, src, count, bitWidth)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("bitWidth=%d groups=%d: got %x, want %x", bitWidth, groups, got, want)
+			}
+		}
 	}
 }
 
