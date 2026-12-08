@@ -837,6 +837,10 @@ func writeRowsFuncOfStruct(t reflect.Type, schema *Schema, path columnPath, tagR
 		writeRows  writeRowsFunc
 		writeValue writeValueFunc
 		indirect   bool
+		// zero is written for a required field when the embedded pointer it
+		// is promoted through is nil. The invalid value keeps an optional
+		// field null. It is built once; writers only read it.
+		zero reflect.Value
 	}
 
 	fields := structFieldsOf(path, t, tagReplacements)
@@ -859,10 +863,15 @@ func writeRowsFuncOfStruct(t reflect.Type, schema *Schema, path columnPath, tagR
 			}
 			columnIndex := findColumnIndex(schema, node, columnPath)
 			_, writeValue := writeValueFuncOf(columnIndex, node)
+			var zero reflect.Value
+			if !node.Optional() {
+				zero = reflect.Zero(f.Type)
+			}
 			columns[i] = column{
 				index:      append([]int(nil), f.Index...),
 				writeValue: writeValue,
 				indirect:   true,
+				zero:       zero,
 			}
 			indirect = true
 			continue
@@ -953,7 +962,7 @@ func writeRowsFuncOfStruct(t reflect.Type, schema *Schema, path columnPath, tagR
 				base := reflect.NewAt(t, rows.Index(i)).Elem()
 				field, ok := fieldAtIndex(base, column.index)
 				if !ok {
-					column.writeValue(buffers, levels, reflect.Value{})
+					column.writeValue(buffers, levels, column.zero)
 					continue
 				}
 				column.writeValue(buffers, levels, field)

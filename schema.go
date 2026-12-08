@@ -501,7 +501,7 @@ func structNodeOf(path []string, t reflect.Type, tagReplacements []StructTagOpti
 	}
 
 	for i := range fields {
-		field := structField{name: fields[i].Name, index: fields[i].Index}
+		field := structField{name: fields[i].Name, index: fields[i].Index, gotype: fields[i].Type}
 		tags := fromStructTag(fields[i].Tag)
 		field.Node = makeNodeOf(append(path, fields[i].Name), fields[i].Type, fields[i].Name, tags, tagReplacements)
 
@@ -519,7 +519,7 @@ func structNodeOf(path []string, t reflect.Type, tagReplacements []StructTagOpti
 // chooses a dominant field: shallower depth wins, a tagged field wins at the
 // same depth, and fields that are still tied are omitted.
 func structFieldsOf(path []string, t reflect.Type, tagReplacements []StructTagOption) []reflect.StructField {
-	infos := appendStructFields(path, t, nil, nil, 0, tagReplacements)
+	infos := appendStructFields(path, t, nil, nil, 0, tagReplacements, map[reflect.Type]struct{}{})
 	infos = visibleStructFields(infos)
 	fields := make([]reflect.StructField, len(infos))
 	for i := range infos {
@@ -533,7 +533,17 @@ type structFieldInfo struct {
 	tagged bool
 }
 
-func appendStructFields(path []string, t reflect.Type, fields []structFieldInfo, index []int, offset uintptr, tagReplacements []StructTagOption) []structFieldInfo {
+func appendStructFields(path []string, t reflect.Type, fields []structFieldInfo, index []int, offset uintptr, tagReplacements []StructTagOption, seen map[reflect.Type]struct{}) []structFieldInfo {
+	// A struct embedded through a pointer can name itself, or a pair of structs
+	// can name each other. encoding/json expands each type once per path and
+	// skips a type already on that stack; doing the same keeps the walk finite
+	// and yields the fields that are not part of the cycle.
+	if _, ok := seen[t]; ok {
+		return fields
+	}
+	seen[t] = struct{}{}
+	defer delete(seen, t)
+
 	for i, n := 0, t.NumField(); i < n; i++ {
 		f := t.Field(i)
 
@@ -585,7 +595,7 @@ func appendStructFields(path []string, t reflect.Type, fields []structFieldInfo,
 			if ft.Kind() == reflect.Pointer && ft.Elem().Kind() == reflect.Struct {
 				ft = ft.Elem()
 			}
-			fields = appendStructFields(path, ft, fields, fieldIndex, f.Offset, tagReplacements)
+			fields = appendStructFields(path, ft, fields, fieldIndex, f.Offset, tagReplacements, seen)
 		} else if f.IsExported() {
 			f.Index = fieldIndex
 			fields = append(fields, structFieldInfo{field: f, tagged: parquetNameSet})
@@ -755,10 +765,21 @@ func hasAnonymousStructPointer(t reflect.Type) bool {
 // even when it points at a zero value. A required zero and a nil embedded
 // pointer encode the same column values, so the nil pointer is what reads back.
 func clearZeroEmbeddedPointers(v reflect.Value) {
+	var stack [8]reflect.Type
+	clearZeroEmbeddedPointersStack(v, stack[:0])
+}
+
+func clearZeroEmbeddedPointersStack(v reflect.Value, stack []reflect.Type) {
 	if v.Kind() != reflect.Struct {
 		return
 	}
 	t := v.Type()
+	for _, seen := range stack {
+		if seen == t {
+			return
+		}
+	}
+	stack = append(stack, t)
 	for i := 0; i < t.NumField(); i++ {
 		f := t.Field(i)
 		if !f.Anonymous {
@@ -767,12 +788,12 @@ func clearZeroEmbeddedPointers(v reflect.Value) {
 		fv := v.Field(i)
 		switch fv.Kind() {
 		case reflect.Struct:
-			clearZeroEmbeddedPointers(fv)
+			clearZeroEmbeddedPointersStack(fv, stack)
 		case reflect.Pointer:
 			if fv.IsNil() || fv.Type().Elem().Kind() != reflect.Struct {
 				continue
 			}
-			clearZeroEmbeddedPointers(fv.Elem())
+			clearZeroEmbeddedPointersStack(fv.Elem(), stack)
 			if structFieldsMissing(fv.Elem()) {
 				setNilPointer(fv)
 			}
@@ -799,7 +820,27 @@ func structFieldsMissing(v reflect.Value) bool {
 	return true
 }
 
+// zeroTimeUnixNano is the int64 a zero time.Time stores in a nanosecond
+// timestamp. That instant is outside the range time.Unix round-trips, so the
+// value read back is not IsZero even though it is the same column value.
+var zeroTimeUnixNano = time.Time{}.UnixNano()
+
 func valueMissing(v reflect.Value) bool {
+	if !v.IsValid() {
+		return true
+	}
+	if v.Type() == reflect.TypeFor[time.Time]() {
+		// IsZero is true for time.Time{}. The nanosecond encoding of that
+		// value does not round-trip, so a read-back can be the sentinel
+		// instant below and still be the zero column value. Set copies out
+		// of an unexported embedded field; Interface would panic there.
+		if v.IsZero() {
+			return true
+		}
+		var t time.Time
+		reflect.ValueOf(&t).Elem().Set(v)
+		return t.UnixNano() == zeroTimeUnixNano
+	}
 	switch v.Kind() {
 	case reflect.Pointer, reflect.Interface, reflect.Func, reflect.Chan:
 		return v.IsNil()
@@ -812,10 +853,39 @@ func valueMissing(v reflect.Value) bool {
 	}
 }
 
+// nilEmbeddedStructPointers drops embedded struct pointers before a row is
+// filled in. The read otherwise follows a pointer left in the destination and
+// overwrites a value the caller still holds. A fresh pointer is allocated
+// when a promoted field is stored. Value embeds cannot form a cycle, and a
+// pointer embed is cleared without being followed.
+func nilEmbeddedStructPointers(v reflect.Value) {
+	if !v.IsValid() || v.Kind() != reflect.Struct {
+		return
+	}
+	t := v.Type()
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if !f.Anonymous {
+			continue
+		}
+		fv := v.Field(i)
+		switch fv.Kind() {
+		case reflect.Struct:
+			nilEmbeddedStructPointers(fv)
+		case reflect.Pointer:
+			if fv.Type().Elem().Kind() != reflect.Struct {
+				continue
+			}
+			setNilPointer(fv)
+		}
+	}
+}
+
 type structField struct {
 	Node
-	name  string
-	index []int
+	name   string
+	index  []int
+	gotype reflect.Type
 }
 
 func (f *structField) Name() string { return f.name }
@@ -848,12 +918,30 @@ func (f *structField) value(base reflect.Value, alloc bool) reflect.Value {
 }
 
 // writeColumnValue is the write-side field lookup. It does not allocate a nil
-// embedded struct pointer.
+// embedded struct pointer. A required field behind that nil pointer is the
+// zero value of its Go type, the same value a pointer to the zero struct
+// would write. Optional fields stay invalid so they are written as null.
 func writeColumnValue(field Field, base reflect.Value) reflect.Value {
 	if sf, ok := field.(*structField); ok {
-		return sf.value(base, false)
+		v := sf.value(base, false)
+		if !v.IsValid() {
+			if z, ok := zeroPromotedField(sf, base); ok {
+				return z
+			}
+		}
+		return v
 	}
 	return field.Value(base)
+}
+
+func zeroPromotedField(sf *structField, base reflect.Value) (reflect.Value, bool) {
+	if sf.gotype == nil || sf.Optional() || base.Kind() != reflect.Struct {
+		return reflect.Value{}, false
+	}
+	if !indexReachesPointer(base.Type(), sf.index) {
+		return reflect.Value{}, false
+	}
+	return reflect.Zero(sf.gotype), true
 }
 
 func nodeString(t reflect.Type, name string, tag ...string) string {

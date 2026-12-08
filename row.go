@@ -1330,6 +1330,15 @@ func reconstructFuncOfGroup(columnIndex uint16, node Node) (uint16, reconstructF
 				elem.SetZero()
 			}
 		} else {
+			// Drop embedded pointers the caller left in this slot before any
+			// promoted field is stored. Otherwise the existing pointer is
+			// reused and a row kept from an earlier read changes.
+			if clearEmbedded {
+				if target := reconstructStructTarget(value); target.IsValid() {
+					nilEmbeddedStructPointers(target)
+				}
+			}
+
 			off := uint16(0)
 
 			for i, f := range funcs {
@@ -1342,17 +1351,31 @@ func reconstructFuncOfGroup(columnIndex uint16, node Node) (uint16, reconstructF
 			}
 		}
 
-		if clearEmbedded && value.IsValid() {
-			target := value
-			if target.Kind() == reflect.Pointer && !target.IsNil() {
-				target = target.Elem()
-			}
-			if target.Kind() == reflect.Struct {
+		if clearEmbedded {
+			if target := reconstructStructTarget(value); target.IsValid() {
 				clearZeroEmbeddedPointers(target)
 			}
 		}
 		return nil
 	}
+}
+
+// reconstructStructTarget is the struct a group is being written into.
+// A nil pointer has nowhere to clear embedded fields.
+func reconstructStructTarget(value reflect.Value) reflect.Value {
+	if !value.IsValid() {
+		return reflect.Value{}
+	}
+	if value.Kind() == reflect.Pointer {
+		if value.IsNil() {
+			return reflect.Value{}
+		}
+		value = value.Elem()
+	}
+	if value.Kind() != reflect.Struct {
+		return reflect.Value{}
+	}
+	return value
 }
 
 // embeddedStructType returns the Go struct a group node was built from.
