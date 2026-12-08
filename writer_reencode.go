@@ -3,6 +3,7 @@ package parquet
 import (
 	"errors"
 	"io"
+	"math"
 	"slices"
 	"sync/atomic"
 )
@@ -175,24 +176,45 @@ func (w *Writer) packSegmentsByColumn(segments []RowGroup, schema *Schema, sorti
 // configureBloomFiltersForSegments sizes each column's bloom filter for the
 // total number of values across all segments being packed together. Columns
 // whose value count is only an upper bound (row-range views of repeated
-// columns) are left unallocated so flushFilterPages sizes the filter from the
-// number of values actually written.
+// columns), negative, or large enough that the filter would exceed
+// maxBloomFilterPreallocBytes are left unallocated so flushFilterPages sizes
+// the filter from the number of values actually written.
 func (w *Writer) configureBloomFiltersForSegments(segments []RowGroup) {
 	for i, c := range w.writer.currentRowGroup.columns {
 		if c.columnFilter == nil {
 			continue
 		}
-		total := int64(0)
-		exact := true
-		for _, seg := range segments {
-			chunk := seg.ColumnChunks()[i]
-			exact = exact && chunkNumValuesIsExact(chunk)
-			total += chunk.NumValues()
+		total, ok := sumSourceBloomFilterValues(c, segments, i)
+		if !ok {
+			continue
 		}
-		if exact {
-			c.resizeBloomFilter(total)
+		if _, ok := bloomFilterPreallocSize(c.columnFilter, total); !ok {
+			continue
 		}
+		c.resizeBloomFilter(total)
 	}
+}
+
+// sumSourceBloomFilterValues adds the pre-size counts of column across
+// segments. A negative count, an inexact count, or a sum that overflows is
+// not usable.
+func sumSourceBloomFilterValues(c *ColumnWriter, segments []RowGroup, column int) (int64, bool) {
+	total := int64(0)
+	for _, seg := range segments {
+		chunk := seg.ColumnChunks()[column]
+		if !chunkNumValuesIsExact(chunk) {
+			return 0, false
+		}
+		n, ok := limitSourceBloomFilterValues(c.maxRepetitionLevel, chunk.NumValues(), seg.NumRows())
+		if !ok {
+			return 0, false
+		}
+		if n > 0 && total > math.MaxInt64-n {
+			return 0, false
+		}
+		total += n
+	}
+	return total, true
 }
 
 // writeRowGroupByColumn re-encodes each source column chunk into its destination
