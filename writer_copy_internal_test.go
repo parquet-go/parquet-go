@@ -2004,3 +2004,156 @@ func TestWriteRowGroupMissingSortingColumn(t *testing.T) {
 		t.Errorf("sorting columns = %+v, want %+v", got, want)
 	}
 }
+
+type statsCopyRow struct {
+	ID   int64   `parquet:"id"`
+	Name string  `parquet:"name,dict"`
+	Note *string `parquet:"note,optional"` // always null
+}
+
+// statsLayout captures the statistics-related layout of a column chunk: what
+// the page headers, column index, and chunk metadata record.
+type statsLayout struct {
+	PageStats      format.Statistics // first data page header
+	HasColumnIndex bool
+	IndexBounds    bool // column index has bounds for a non-null page
+	ChunkStats     format.Statistics
+}
+
+func statsLayouts(t *testing.T, data []byte) []statsLayout {
+	t.Helper()
+	f, err := OpenFile(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(f.RowGroups()); n != 1 {
+		t.Fatalf("expected 1 row group, got %d", n)
+	}
+	var layouts []statsLayout
+	for _, cc := range f.RowGroups()[0].ColumnChunks() {
+		fc := cc.(*FileColumnChunk)
+		meta := &fc.chunk.MetaData
+
+		var header format.PageHeader
+		section := io.NewSectionReader(bytes.NewReader(data), meta.DataPageOffset, int64(len(data))-meta.DataPageOffset)
+		if err := thrift.NewDecoder((&thrift.CompactProtocol{}).NewReader(section)).Decode(&header); err != nil {
+			t.Fatal(err)
+		}
+		l := statsLayout{ChunkStats: meta.Statistics}
+		switch {
+		case header.DataPageHeader.Valid:
+			l.PageStats = header.DataPageHeader.V.Statistics
+		case header.DataPageHeaderV2.Valid:
+			l.PageStats = header.DataPageHeaderV2.V.Statistics
+		default:
+			t.Fatalf("first page at DataPageOffset is a %v page", header.Type)
+		}
+		if ci, err := fc.ColumnIndex(); err == nil {
+			l.HasColumnIndex = true
+			for i := range ci.NumPages() {
+				if !ci.NullPage(i) && len(ci.MinValue(i).Bytes()) > 0 {
+					l.IndexBounds = true
+				}
+			}
+		}
+		layouts = append(layouts, l)
+	}
+	return layouts
+}
+
+// TestWriteRowGroupCopyHonorsStatisticsConfig verifies that the L0 copy path
+// fires when the source chunks' page statistics and bounds were written with
+// the same configuration as the writer (including skipped statistics), demotes
+// when they differ, and in every case produces the same statistics layout as
+// writing the rows directly with the writer's configuration.
+func TestWriteRowGroupCopyHonorsStatisticsConfig(t *testing.T) {
+	rows := make([]statsCopyRow, 300)
+	for i := range rows {
+		rows[i] = statsCopyRow{ID: int64(i), Name: fmt.Sprintf("name-%d", i%7)}
+	}
+	write := func(t *testing.T, opts ...WriterOption) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		w := NewGenericWriter[statsCopyRow](&buf, opts...)
+		if _, err := w.Write(rows); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	const numColumns = 3
+	none := []WriterOption{}
+	tests := []struct {
+		name   string
+		src    []WriterOption
+		dst    []WriterOption
+		wantL0 bool
+	}{
+		{"default", none, none, true},
+		{"both skip page statistics", []WriterOption{SkipPageStatistics("name")}, []WriterOption{SkipPageStatistics("name")}, true},
+		{"both disable page statistics", []WriterOption{DataPageStatistics(false)}, []WriterOption{DataPageStatistics(false)}, true},
+		{"both skip page bounds", []WriterOption{SkipPageBounds("name")}, []WriterOption{SkipPageBounds("name")}, true},
+		{"both skip bounds and statistics",
+			[]WriterOption{SkipPageBounds("id"), SkipPageStatistics("id")},
+			[]WriterOption{SkipPageBounds("id"), SkipPageStatistics("id")}, true},
+		{"both deprecated statistics", []WriterOption{DeprecatedDataPageStatistics(true)}, []WriterOption{DeprecatedDataPageStatistics(true)}, true},
+		{"deprecated statistics only in source", []WriterOption{DeprecatedDataPageStatistics(true)}, none, true},
+		{"deprecated statistics only in writer", none, []WriterOption{DeprecatedDataPageStatistics(true)}, true},
+		// An all-null column has no bounds either way, so skipping them is moot.
+		{"skip bounds of all-null column in source", []WriterOption{SkipPageBounds("note")}, none, true},
+		{"skip bounds of all-null column in writer", none, []WriterOption{SkipPageBounds("note")}, true},
+
+		{"skip page statistics only in source", []WriterOption{SkipPageStatistics("name")}, none, false},
+		{"skip page statistics only in writer", none, []WriterOption{SkipPageStatistics("name")}, false},
+		{"skip different page statistics", []WriterOption{SkipPageStatistics("name")}, []WriterOption{SkipPageStatistics("id")}, false},
+		{"disable page statistics only in source", []WriterOption{DataPageStatistics(false)}, none, false},
+		{"disable page statistics only in writer", none, []WriterOption{DataPageStatistics(false)}, false},
+		{"skip page bounds only in source", []WriterOption{SkipPageBounds("name")}, none, false},
+		{"skip page bounds only in writer", none, []WriterOption{SkipPageBounds("name")}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srcData := write(t, tt.src...)
+			src, err := OpenFile(bytes.NewReader(srcData), int64(len(srcData)))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			before := copyPathCounter.Load()
+			var out bytes.Buffer
+			w := NewGenericWriter[statsCopyRow](&out, tt.dst...)
+			if _, err := w.WriteRowGroup(src.RowGroups()[0]); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			copied := copyPathCounter.Load() - before
+			if want := map[bool]int64{true: numColumns, false: 0}[tt.wantL0]; copied != want {
+				t.Fatalf("copied %d column chunks, want %d", copied, want)
+			}
+
+			got := statsLayouts(t, out.Bytes())
+			want := statsLayouts(t, write(t, tt.dst...))
+			if !reflect.DeepEqual(got, want) {
+				for i := range got {
+					if !reflect.DeepEqual(got[i], want[i]) {
+						t.Errorf("column %d statistics layout:\n got: %+v\nwant: %+v", i, got[i], want[i])
+					}
+				}
+			}
+
+			gotRows := make([]statsCopyRow, len(rows)+1)
+			r := NewGenericReader[statsCopyRow](bytes.NewReader(out.Bytes()))
+			n, _ := r.Read(gotRows)
+			r.Close()
+			if !reflect.DeepEqual(gotRows[:n], rows) {
+				t.Fatalf("rows differ after copy: read %d rows", n)
+			}
+		})
+	}
+}

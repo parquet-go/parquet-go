@@ -29,8 +29,10 @@ var disableWriteCopy bool
 // falls back to the regular re-encode path otherwise. It is conservative — it
 // only fires when a verbatim copy is provably indistinguishable from the
 // configured re-encode behavior (matching type, encoding, codec, data page
-// version; no encryption; no writer-requested bloom filter; source statistics
-// and page index present). See docs/merge-copy-optimization.md.
+// version; no encryption; no writer-requested bloom filter unless the source
+// carries an equivalent one; source statistics, bounds, and page index laid out
+// as the writer's statistics configuration would produce them). See
+// docs/merge-copy-optimization.md.
 //
 // Increment 1 is all-or-nothing per row group: every column chunk must be
 // copyable, otherwise the whole row group falls back to the regular path.
@@ -227,9 +229,9 @@ func columnChunkIsCopyable(dst *ColumnWriter, src *FileColumnChunk) bool {
 	if dst.columnFilter != nil && !bloomFilterIsCopyable(dst, src) {
 		return false
 	}
-	// We copy statistics and the page index from the source; require both to be
-	// present so the output honors the writer's statistics configuration.
-	if src.column.ignoreOrder || src.chunk.ColumnIndexOffset == 0 || src.chunk.OffsetIndexOffset == 0 {
+	// Statistics are copied from the source, so they must be trustworthy under
+	// the column's order. The offset index is required to rebuild page locations.
+	if src.column.ignoreOrder || src.chunk.OffsetIndexOffset == 0 {
 		return false
 	}
 	// All data pages must use the configured encoding and data page version, and
@@ -237,7 +239,107 @@ func columnChunkIsCopyable(dst *ColumnWriter, src *FileColumnChunk) bool {
 	if !encodingStatsMatch(meta.EncodingStats, dst) {
 		return false
 	}
+	// The source's bounds (column index and chunk min/max) and page header
+	// statistics are copied as-is, so they must match what the writer's
+	// SkipPageBounds / SkipPageStatistics / DataPageStatistics configuration
+	// would produce. The page header check reads from the source, so it runs
+	// last.
+	if !boundsLayoutMatches(dst, src) {
+		return false
+	}
+	if !pageStatisticsLayoutMatches(dst, src) {
+		return false
+	}
 	return true
+}
+
+// boundsLayoutMatches reports whether the source chunk's min/max bounds (the
+// column index and the chunk statistics) have the layout the destination column
+// would write, so they can be copied verbatim.
+//
+// A writer that records bounds writes a column index and chunk min/max for
+// every chunk with non-null values. A writer configured with SkipPageBounds
+// writes no chunk min/max, and writes a column index only when every page is
+// null (in which case the index carries no bounds).
+func boundsLayoutMatches(dst *ColumnWriter, src *FileColumnChunk) bool {
+	stats := &src.chunk.MetaData.Statistics
+	hasColumnIndex := src.chunk.ColumnIndexOffset != 0
+
+	if dst.writePageBounds {
+		if !hasColumnIndex {
+			return false
+		}
+		// Chunk bounds must be present unless every value is null (or the
+		// chunk is empty), where the writer would not record any either.
+		allNull := stats.NullCount >= src.chunk.MetaData.NumValues
+		return allNull || (stats.MinValue != nil && stats.MaxValue != nil)
+	}
+
+	if stats.MinValue != nil || stats.MaxValue != nil || stats.Min != nil || stats.Max != nil {
+		return false
+	}
+	if !hasColumnIndex {
+		return true
+	}
+	ci, err := src.ColumnIndex()
+	if err != nil {
+		return false
+	}
+	for i := range ci.NumPages() {
+		if !ci.NullPage(i) {
+			return false
+		}
+	}
+	return true
+}
+
+// pageStatisticsLayoutMatches reports whether the source chunk's data page
+// headers carry statistics exactly when the destination column would write
+// them (DataPageStatistics enabled and the column not listed in
+// SkipPageStatistics). The page headers are copied verbatim, so a mismatch
+// would either drop statistics the writer was configured to write or retain
+// statistics it was configured to skip.
+//
+// Only the first data page header is inspected: writers apply the page
+// statistics setting per column, so it is uniform across a chunk's pages, and
+// reading every header would cost one read per page on remote storage. A
+// header whose statistics are all zero is ambiguous when the destination
+// writes statistics (e.g. a page of empty strings with no nulls), so the chunk
+// is conservatively demoted in that case.
+func pageStatisticsLayoutMatches(dst *ColumnWriter, src *FileColumnChunk) bool {
+	meta := &src.chunk.MetaData
+	length := meta.TotalCompressedSize
+	if meta.DictionaryPageOffset != 0 {
+		length -= meta.DataPageOffset - meta.DictionaryPageOffset
+	}
+	if length <= 0 {
+		return false
+	}
+
+	section := io.NewSectionReader(src.file.reader, meta.DataPageOffset, length)
+	rbuf, rbufpool := getBufioReader(section, 1024)
+	defer putBufioReader(rbuf, rbufpool)
+
+	var header format.PageHeader
+	compact := thrift.CompactProtocol{}
+	if err := thrift.NewDecoder(compact.NewReader(rbuf)).Decode(&header); err != nil {
+		return false
+	}
+
+	var stats *format.Statistics
+	switch {
+	case header.Type == format.DataPage && header.DataPageHeader.Valid:
+		stats = &header.DataPageHeader.V.Statistics
+	case header.Type == format.DataPageV2 && header.DataPageHeaderV2.Valid:
+		stats = &header.DataPageHeaderV2.V.Statistics
+	default:
+		return false
+	}
+
+	hasStats := stats.NullCount != 0 || stats.DistinctCount != 0 ||
+		stats.MinValue != nil || stats.MaxValue != nil ||
+		stats.Min != nil || stats.Max != nil
+	return hasStats == dst.writePageStats
 }
 
 // encodingStatsMatch reports whether every page recorded in the source encoding
@@ -342,10 +444,25 @@ func (c *ColumnWriter) loadCopiedChunk(src *FileColumnChunk) error {
 	}
 
 	// Copy the column index verbatim (type matches, so the raw min/max bytes are
-	// directly reusable).
-	ci, err := src.ColumnIndex()
-	if err != nil {
-		return fmt.Errorf("reading source column index: %w", err)
+	// directly reusable). A source written with SkipPageBounds may have no
+	// column index; the copy predicate has verified that the writer would not
+	// write one either, and an empty index is omitted from the output.
+	var columnIndex format.ColumnIndex
+	if src.chunk.ColumnIndexOffset != 0 {
+		ci, err := src.ColumnIndex()
+		if err != nil {
+			return fmt.Errorf("reading source column index: %w", err)
+		}
+		columnIndex = cloneColumnIndex(ci.(*FileColumnIndex).index)
+	}
+
+	// The deprecated chunk Min/Max fields mirror MinValue/MaxValue exactly when
+	// the writer is configured with DeprecatedDataPageStatistics.
+	statistics := cloneStatistics(meta.Statistics)
+	if c.writeDeprecatedStatistics {
+		statistics.Min, statistics.Max = statistics.MinValue, statistics.MaxValue
+	} else {
+		statistics.Min, statistics.Max = nil, nil
 	}
 
 	// Rebuild page locations relative to the start of the data region; the writer
@@ -367,9 +484,9 @@ func (c *ColumnWriter) loadCopiedChunk(src *FileColumnChunk) error {
 		dictLength:            dictLength,
 		dataOffset:            dataOffset,
 		dataLength:            dataLength,
-		columnIndex:           cloneColumnIndex(ci.(*FileColumnIndex).index),
+		columnIndex:           columnIndex,
 		sizeStats:             cloneSizeStatistics(meta.SizeStatistics),
-		statistics:            cloneStatistics(meta.Statistics),
+		statistics:            statistics,
 		geospatial:            cloneGeospatialStatistics(meta.GeospatialStatistics),
 		encodingStats:         slices.Clone(meta.EncodingStats),
 		numValues:             meta.NumValues,

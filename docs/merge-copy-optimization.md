@@ -118,9 +118,17 @@ Demotions required to preserve the invariant:
 - **Incompatible bloom-filter configuration** (writer wants a filter the source
   lacks) → demote to **L3** (decode and rebuild). Most columns have no filter, so
   the gains hold.
-- **Missing source statistics** + writer configured to write stats → demote to
-  **L3** (decode and compute). Conservative: respect the writer config rather
-  than silently dropping stats.
+- **Statistics layout mismatch** → demote to **L3** (decode and compute). The
+  source's page header statistics, column index, and chunk min/max are copied
+  as-is, so they must match what the writer's `DataPageStatistics`,
+  `SkipPageStatistics`, and `SkipPageBounds` configuration would produce for the
+  column: a source missing stats the writer would write is demoted (respect the
+  config rather than silently dropping stats), and so is a source carrying stats
+  the writer was told to skip. When both skip the same stats, the copy proceeds.
+  Page header statistics are checked on the first data page only (the setting is
+  per column, and reading every header would cost one read per page). The
+  deprecated chunk `Min`/`Max` fields are normalized to the writer's
+  `DeprecatedDataPageStatistics` setting rather than demoting.
 
 ### Hard disqualifiers (force L3 / full decode)
 
