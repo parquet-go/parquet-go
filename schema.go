@@ -774,10 +774,8 @@ func clearZeroEmbeddedPointersStack(v reflect.Value, stack []reflect.Type) {
 		return
 	}
 	t := v.Type()
-	for _, seen := range stack {
-		if seen == t {
-			return
-		}
+	if slices.Contains(stack, t) {
+		return
 	}
 	stack = append(stack, t)
 	for i := 0; i < t.NumField(); i++ {
