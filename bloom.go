@@ -13,6 +13,7 @@ import (
 	"github.com/parquet-go/parquet-go/deprecated"
 	"github.com/parquet-go/parquet-go/encoding"
 	"github.com/parquet-go/parquet-go/format"
+	"github.com/parquet-go/parquet-go/internal/bytealg"
 )
 
 // BloomFilter is an interface allowing applications to test whether a key
@@ -273,7 +274,17 @@ type splitBlockEncoding struct {
 }
 
 func (splitBlockEncoding) EncodeBoolean(dst []byte, src []byte) ([]byte, error) {
-	splitBlockEncodeUint8(bloom.MakeSplitBlockFilter(dst), src)
+	// Booleans are bit-packed. Insert each distinct value at most once.
+	// Padding bits may add false positives, but cannot cause false negatives.
+	hasFalse := bytealg.Count(src, 0xFF) != len(src)
+	hasTrue := bytealg.Count(src, 0) != len(src)
+	filter := bloom.MakeSplitBlockFilter(dst)
+	if hasFalse {
+		filter.Insert(xxhash.Sum64Uint8(0))
+	}
+	if hasTrue {
+		filter.Insert(xxhash.Sum64Uint8(1))
+	}
 	return dst, nil
 }
 
@@ -347,16 +358,6 @@ func splitBlockEncodeFixedLenByteArray(filter bloom.SplitBlockFilter, data []byt
 	}
 
 	filter.InsertBulk(buffer)
-}
-
-func splitBlockEncodeUint8(filter bloom.SplitBlockFilter, values []uint8) {
-	buffer := make([]uint64, filterEncodeBufferSize)
-
-	for i := 0; i < len(values); {
-		n := xxhash.MultiSum64Uint8(buffer, values[i:])
-		filter.InsertBulk(buffer[:n])
-		i += n
-	}
 }
 
 func splitBlockEncodeUint32(filter bloom.SplitBlockFilter, values []uint32) {

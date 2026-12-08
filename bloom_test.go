@@ -1,6 +1,7 @@
 package parquet
 
 import (
+	"bytes"
 	"math/rand"
 	"testing"
 
@@ -155,6 +156,19 @@ func TestSplitBlockFilter(t *testing.T) {
 				t.Error(err)
 			}
 		})
+	}
+}
+
+func TestSplitBlockFilterBooleanInPlace(t *testing.T) {
+	filter := make(bloom.SplitBlockFilter, 1)
+	enc := SplitBlockFilter(10).Encoding()
+	if _, err := enc.EncodeBoolean(filter.Bytes(), filter.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	want := make(bloom.SplitBlockFilter, 1)
+	want.Insert(BooleanValue(false).hash(bloom.XXH64{}))
+	if !bytes.Equal(filter.Bytes(), want.Bytes()) {
+		t.Fatal("encoding in place changed the source bits before hashing them")
 	}
 }
 
