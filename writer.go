@@ -997,27 +997,20 @@ func (rg *ConcurrentRowGroupWriter) reset() {
 	}
 }
 
-// maxBloomFilterPreallocBytes is the largest bloom filter allocated from a
-// source value count when copying a row group.
-//
-// The normal write path sizes a filter from the values it has already written
-// and does not consult this limit. A source count whose filter would be
-// larger is left unallocated; flushFilterPages then sizes the filter from the
-// values actually written, so a consistent file still gets Size of that count.
-// 16 MiB covers a row group of about ten million values at 10 bits per value.
+// maxBloomFilterPreallocBytes is the total bloom-filter memory one call to
+// configureBloomFilters or configureBloomFiltersForSegments may allocate from
+// source value counts. The budget is shared by every column in that call.
+// A column that does not fit in what remains is left unallocated, and
+// flushFilterPages sizes it from the values written. The normal write path
+// does not consult this limit.
 const maxBloomFilterPreallocBytes = 16 << 20
 
-// limitSourceBloomFilterValues returns the value count used to pre-size a
-// bloom filter for one source column, or false when that count must not be
-// used.
-//
-// A negative count is not a size. A non-repeated column holds at most one
-// value per row of the row group being copied, so the count is limited to
-// numRows, the same bound used when an input row group is split across output
-// row groups. Repeated columns may contain more values than rows; those counts
-// are returned unchanged and the caller applies maxBloomFilterPreallocBytes.
-func limitSourceBloomFilterValues(maxRepetitionLevel byte, numValues, numRows int64) (int64, bool) {
-	if numValues < 0 || numRows < 0 {
+// columnBloomValues returns the value count used to pre-size one column's
+// bloom filter. A negative count is not a size. A non-repeated column holds
+// at most one value per row, so the count is limited to numRows. Repeated
+// columns may hold more values than rows; those counts are returned unchanged.
+func columnBloomValues(maxRepetitionLevel byte, numValues, numRows int64) (int64, bool) {
+	if numValues < 0 {
 		return 0, false
 	}
 	if maxRepetitionLevel == 0 && numValues > numRows {
@@ -1026,22 +1019,8 @@ func limitSourceBloomFilterValues(maxRepetitionLevel byte, numValues, numRows in
 	return numValues, true
 }
 
-// bloomFilterPreallocSize reports the filter width for numValues when that
-// width can be allocated from a source count. A negative width (from an
-// overflowing size calculation) or a width above maxBloomFilterPreallocBytes
-// is refused so the caller leaves the filter unallocated.
-func bloomFilterPreallocSize(filter BloomFilterColumn, numValues int64) (int, bool) {
-	if filter == nil || numValues < 0 {
-		return 0, false
-	}
-	n := filter.Size(numValues)
-	if n < 0 || n > maxBloomFilterPreallocBytes {
-		return 0, false
-	}
-	return n, true
-}
-
 func (rg *ConcurrentRowGroupWriter) configureBloomFilters(columnChunks []ColumnChunk, numRows int64) {
+	budget := maxBloomFilterPreallocBytes
 	for i, c := range rg.columns {
 		if c.columnFilter == nil {
 			continue
@@ -1054,7 +1033,7 @@ func (rg *ConcurrentRowGroupWriter) configureBloomFilters(columnChunks []ColumnC
 		if !chunkNumValuesIsExact(columnChunks[i]) {
 			continue
 		}
-		values, ok := limitSourceBloomFilterValues(c.maxRepetitionLevel, columnChunks[i].NumValues(), numRows)
+		values, ok := columnBloomValues(c.maxRepetitionLevel, columnChunks[i].NumValues(), numRows)
 		if !ok {
 			continue
 		}
@@ -1072,9 +1051,11 @@ func (rg *ConcurrentRowGroupWriter) configureBloomFilters(columnChunks []ColumnC
 			// output group holds at most maxRows values.
 			values = min(values, rg.maxRows)
 		}
-		if _, ok := bloomFilterPreallocSize(c.columnFilter, values); !ok {
+		n := c.columnFilter.Size(values)
+		if n < 0 || n > budget {
 			continue
 		}
+		budget -= n
 		c.resizeBloomFilter(values)
 	}
 }

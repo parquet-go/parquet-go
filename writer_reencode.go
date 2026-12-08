@@ -175,46 +175,44 @@ func (w *Writer) packSegmentsByColumn(segments []RowGroup, schema *Schema, sorti
 
 // configureBloomFiltersForSegments sizes each column's bloom filter for the
 // total number of values across all segments being packed together. Columns
-// whose value count is only an upper bound (row-range views of repeated
-// columns), negative, or large enough that the filter would exceed
-// maxBloomFilterPreallocBytes are left unallocated so flushFilterPages sizes
-// the filter from the number of values actually written.
+// share maxBloomFilterPreallocBytes. A column whose count is negative, only
+// an upper bound, or whose filter does not fit in the remaining budget is
+// left unallocated so flushFilterPages sizes it from the values written.
 func (w *Writer) configureBloomFiltersForSegments(segments []RowGroup) {
+	budget := maxBloomFilterPreallocBytes
 	for i, c := range w.writer.currentRowGroup.columns {
 		if c.columnFilter == nil {
 			continue
 		}
-		total, ok := sumSourceBloomFilterValues(c, segments, i)
+		total := int64(0)
+		ok := true
+		for _, seg := range segments {
+			chunk := seg.ColumnChunks()[i]
+			if !chunkNumValuesIsExact(chunk) {
+				ok = false
+				break
+			}
+			n, valuesOK := columnBloomValues(c.maxRepetitionLevel, chunk.NumValues(), seg.NumRows())
+			if !valuesOK {
+				ok = false
+				break
+			}
+			if n > 0 && total > math.MaxInt64-n {
+				ok = false
+				break
+			}
+			total += n
+		}
 		if !ok {
 			continue
 		}
-		if _, ok := bloomFilterPreallocSize(c.columnFilter, total); !ok {
+		n := c.columnFilter.Size(total)
+		if n < 0 || n > budget {
 			continue
 		}
+		budget -= n
 		c.resizeBloomFilter(total)
 	}
-}
-
-// sumSourceBloomFilterValues adds the pre-size counts of column across
-// segments. A negative count, an inexact count, or a sum that overflows is
-// not usable.
-func sumSourceBloomFilterValues(c *ColumnWriter, segments []RowGroup, column int) (int64, bool) {
-	total := int64(0)
-	for _, seg := range segments {
-		chunk := seg.ColumnChunks()[column]
-		if !chunkNumValuesIsExact(chunk) {
-			return 0, false
-		}
-		n, ok := limitSourceBloomFilterValues(c.maxRepetitionLevel, chunk.NumValues(), seg.NumRows())
-		if !ok {
-			return 0, false
-		}
-		if n > 0 && total > math.MaxInt64-n {
-			return 0, false
-		}
-		total += n
-	}
-	return total, true
 }
 
 // writeRowGroupByColumn re-encodes each source column chunk into its destination
