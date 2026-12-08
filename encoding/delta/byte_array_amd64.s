@@ -139,6 +139,7 @@ test:
 
     MOVB $1, R12
 done:
+    VZEROUPPER
     MOVQ R10, totalPrefixLength+56(FP)
     MOVQ R11, totalSuffixLength+64(FP)
     MOVB R12, ok+72(FP)
