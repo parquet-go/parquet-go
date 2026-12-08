@@ -2254,17 +2254,13 @@ func TestJSONMapConcurrentRowGroups(t *testing.T) {
 }
 
 func TestJSONMapScratchClear(t *testing.T) {
-	type keyValue struct {
-		Key   string
-		Value *jsonlite.Value
-	}
 	for _, panicking := range []bool{false, true} {
 		t.Run(fmt.Sprintf("panic=%v", panicking), func(t *testing.T) {
 			var held reflect.Value
 			pool := &sync.Pool{New: func() any {
-				elem := reflect.New(reflect.TypeFor[keyValue]()).Elem()
-				held = elem
-				return &elem
+				entry := new(jsonMapEntry)
+				held = reflect.ValueOf(entry).Elem()
+				return entry
 			}}
 			val, err := jsonlite.Parse(`{"key":"value"}`)
 			if err != nil {

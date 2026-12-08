@@ -16,6 +16,14 @@ import (
 
 var jsonNull jsonlite.Value
 
+// MAP entry writers look up the key and value by their parquet field names.
+type jsonMapEntry struct {
+	Key   string          `parquet:"key"`
+	Value *jsonlite.Value `parquet:"value"`
+}
+
+var jsonMapScratchPool = sync.Pool{New: func() any { return new(jsonMapEntry) }}
+
 func init() {
 	v, _ := jsonlite.Parse("null")
 	jsonNull = *v
@@ -90,19 +98,17 @@ func writeJSONToMap(columns []ColumnBuffer, levels columnLevels, val *jsonlite.V
 		panic(fmt.Errorf("cannot write JSON value to map column"))
 	}
 
-	elemPtr := elemPool.Get().(*reflect.Value)
-	elem := *elemPtr
+	entry := elemPool.Get().(*jsonMapEntry)
 	defer func() {
-		elem.SetZero()
-		elemPool.Put(elemPtr)
+		*entry = jsonMapEntry{}
+		elemPool.Put(entry)
 	}()
-	key := elem.Field(0)
-	value := elem.Field(1)
+	elem := reflect.ValueOf(entry).Elem()
 	levels.repetitionDepth++
 	levels.definitionLevel++
 	for k, v := range val.Object {
-		key.SetString(k)
-		value.Set(reflect.ValueOf(v))
+		entry.Key = k
+		entry.Value = v
 		writeValue(columns, levels, elem)
 		levels.repetitionLevel = levels.repetitionDepth
 	}
