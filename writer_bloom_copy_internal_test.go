@@ -459,6 +459,29 @@ func readBloomBytes(t *testing.T, file *File, rowGroup, column int) []byte {
 	return bits
 }
 
+// TestColumnBloomValuesRejectsNegativeRows locks the case where a negative
+// row count would be copied into the value count. SplitBlockFilter.Size
+// converts the count with uint, and some negative counts wrap to a byte
+// size inside the shared budget. That filter would be kept, and
+// flushFilterPages does not rebuild a non-empty filter.
+func TestColumnBloomValuesRejectsNegativeRows(t *testing.T) {
+	u := uint64(1)<<63 + 1
+	numRows := int64(u)
+	size := SplitBlockFilter(bloomCopyBits, "id").Size(numRows)
+	if numRows >= 0 || size <= 0 || size > maxBloomFilterPreallocBytes {
+		t.Fatalf("Size(%d) = %d, want a negative count whose size fits in %d", numRows, size, maxBloomFilterPreallocBytes)
+	}
+	if _, ok := columnBloomValues(0, 10, numRows); ok {
+		t.Fatal("negative row count was used as a non-repeated value count")
+	}
+	if _, ok := columnBloomValues(1, 10, numRows); ok {
+		t.Fatal("negative row count was accepted for a repeated column")
+	}
+	if got, ok := columnBloomValues(0, 4, 17); !ok || got != 4 {
+		t.Fatalf("consistent count = (%d, %v), want (4, true)", got, ok)
+	}
+}
+
 func BenchmarkWriteRowGroupBloom(b *testing.B) {
 	const numRows = 50_000
 	rows := makeBenchRows(numRows)

@@ -1006,11 +1006,14 @@ func (rg *ConcurrentRowGroupWriter) reset() {
 const maxBloomFilterPreallocBytes = 16 << 20
 
 // columnBloomValues returns the value count used to pre-size one column's
-// bloom filter. A negative count is not a size. A non-repeated column holds
-// at most one value per row, so the count is limited to numRows. Repeated
-// columns may hold more values than rows; those counts are returned unchanged.
+// bloom filter. A negative value count or row count is not a size: a negative
+// row count would otherwise be copied into the value count, and Size wraps
+// some of those counts to a byte length inside the prealloc budget.
+// A non-repeated column holds at most one value per row, so a usable count
+// is limited to numRows. Repeated columns may hold more values than rows;
+// those counts are returned unchanged.
 func columnBloomValues(maxRepetitionLevel byte, numValues, numRows int64) (int64, bool) {
-	if numValues < 0 {
+	if numValues < 0 || numRows < 0 {
 		return 0, false
 	}
 	if maxRepetitionLevel == 0 && numValues > numRows {
@@ -1050,6 +1053,9 @@ func (rg *ConcurrentRowGroupWriter) configureBloomFilters(columnChunks []ColumnC
 			// Non-repeated columns hold at most one value per row, so a full
 			// output group holds at most maxRows values.
 			values = min(values, rg.maxRows)
+		}
+		if values < 0 {
+			continue
 		}
 		n := c.columnFilter.Size(values)
 		if n < 0 || n > budget {
