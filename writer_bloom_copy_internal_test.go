@@ -386,9 +386,10 @@ func TestWriteRowGroupBloomFilterBudget(t *testing.T) {
 				}
 			})
 			// The shared budget is one filter per row group. The copy also builds
-			// the tiny filters for the columns that did not fit, so allow
-			// slack, and reject anything on the order of one filter per column.
-			limit := uint64(256 << 20)
+			// the tiny filters for the columns that did not fit. The race
+			// detector inflates TotalAlloc, so the ceiling is 512 MiB: still
+			// far under one filter per column.
+			limit := uint64(512 << 20)
 			if delta >= limit || delta >= uint64(one)*cols/2 {
 				t.Fatalf("allocated %d bytes, want under %d (one filter is %d, %d columns)", delta, limit, one, cols)
 			}
