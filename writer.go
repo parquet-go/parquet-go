@@ -997,7 +997,33 @@ func (rg *ConcurrentRowGroupWriter) reset() {
 	}
 }
 
+// maxBloomFilterPreallocBytes is the total bloom-filter memory one call to
+// configureBloomFilters or configureBloomFiltersForSegments may allocate from
+// source value counts. The budget is shared by every column in that call.
+// A column that does not fit in what remains is left unallocated, and
+// flushFilterPages sizes it from the values written. The normal write path
+// does not consult this limit.
+const maxBloomFilterPreallocBytes = 16 << 20
+
+// columnBloomValues returns the value count used to pre-size one column's
+// bloom filter. A negative value count or row count is not a size: a negative
+// row count would otherwise be copied into the value count, and Size wraps
+// some of those counts to a byte length inside the prealloc budget.
+// A non-repeated column holds at most one value per row, so a usable count
+// is limited to numRows. Repeated columns may hold more values than rows;
+// those counts are returned unchanged.
+func columnBloomValues(maxRepetitionLevel byte, numValues, numRows int64) (int64, bool) {
+	if numValues < 0 || numRows < 0 {
+		return 0, false
+	}
+	if maxRepetitionLevel == 0 && numValues > numRows {
+		numValues = numRows
+	}
+	return numValues, true
+}
+
 func (rg *ConcurrentRowGroupWriter) configureBloomFilters(columnChunks []ColumnChunk, numRows int64) {
+	budget := maxBloomFilterPreallocBytes
 	for i, c := range rg.columns {
 		if c.columnFilter == nil {
 			continue
@@ -1010,7 +1036,10 @@ func (rg *ConcurrentRowGroupWriter) configureBloomFilters(columnChunks []ColumnC
 		if !chunkNumValuesIsExact(columnChunks[i]) {
 			continue
 		}
-		values := columnChunks[i].NumValues()
+		values, ok := columnBloomValues(c.maxRepetitionLevel, columnChunks[i].NumValues(), numRows)
+		if !ok {
+			continue
+		}
 		if numRows > rg.maxRows {
 			// The input will be split across multiple output row groups, so the
 			// whole-input value count over-sizes each group's filter.
@@ -1025,6 +1054,14 @@ func (rg *ConcurrentRowGroupWriter) configureBloomFilters(columnChunks []ColumnC
 			// output group holds at most maxRows values.
 			values = min(values, rg.maxRows)
 		}
+		if values < 0 {
+			continue
+		}
+		n := c.columnFilter.Size(values)
+		if n < 0 || n > budget {
+			continue
+		}
+		budget -= n
 		c.resizeBloomFilter(values)
 	}
 }
