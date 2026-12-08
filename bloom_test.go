@@ -4,9 +4,9 @@ import (
 	"math/rand"
 	"testing"
 
-	"github.com/parquet-go/bitpack/unsafecast"
 	"github.com/parquet-go/parquet-go/bloom"
 	"github.com/parquet-go/parquet-go/deprecated"
+	"github.com/parquet-go/parquet-go/encoding/plain"
 	"github.com/parquet-go/parquet-go/internal/quick"
 )
 
@@ -29,7 +29,11 @@ func TestSplitBlockFilter(t *testing.T) {
 			scenario: "BOOLEAN",
 			function: func(values []bool) bool {
 				filter := newFilter(len(values))
-				enc.EncodeBoolean(filter.Bytes(), unsafecast.Slice[byte](values))
+				var bits []byte
+				for i, v := range values {
+					bits = plain.AppendBoolean(bits, i, v)
+				}
+				enc.EncodeBoolean(filter.Bytes(), bits)
 				for _, v := range values {
 					if !check(filter, ValueOf(v)) {
 						return false

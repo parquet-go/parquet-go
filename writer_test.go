@@ -1866,6 +1866,86 @@ func TestWriterGenerateBloomFilters(t *testing.T) {
 	}
 }
 
+func TestWriterBooleanBloomFilter(t *testing.T) {
+	type Row struct {
+		Value bool `parquet:"value"`
+	}
+
+	for _, version := range []int{v1, v2} {
+		for _, codec := range []compress.Codec{&parquet.Uncompressed, &parquet.Gzip} {
+			t.Run(fmt.Sprintf("v%d/%s", version, codec), func(t *testing.T) {
+				check := func(rows []Row) {
+					t.Helper()
+					var buf bytes.Buffer
+					w := parquet.NewGenericWriter[Row](&buf,
+						parquet.BloomFilters(parquet.SplitBlockFilter(10, "value")),
+						parquet.BloomFilterCompression(codec),
+						parquet.Compression(codec),
+						parquet.DataPageVersion(version),
+						parquet.PageBufferSize(8),
+					)
+					if _, err := w.Write(rows); err != nil {
+						t.Fatal(err)
+					}
+					if err := w.Close(); err != nil {
+						t.Fatal(err)
+					}
+					f, err := parquet.OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+					if err != nil {
+						t.Fatal(err)
+					}
+					filter := f.RowGroups()[0].ColumnChunks()[0].BloomFilter()
+					if filter == nil {
+						t.Fatal("missing boolean bloom filter")
+					}
+					for i, row := range rows {
+						if ok, err := filter.Check(parquet.BooleanValue(row.Value)); err != nil {
+							t.Fatal(err)
+						} else if !ok {
+							t.Fatalf("bloom filter does not contain %t at row %d of %d", row.Value, i, len(rows))
+						}
+					}
+					got, err := parquet.Read[Row](bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !slices.Equal(got, rows) {
+						t.Fatal("boolean rows differ after round trip")
+					}
+				}
+
+				// Cover every packed byte and every partially filled final byte.
+				for n := 1; n <= 8; n++ {
+					rows := make([]Row, n)
+					for pattern := range 1 << n {
+						for i := range rows {
+							rows[i].Value = pattern&(1<<i) != 0
+						}
+						check(rows)
+					}
+				}
+
+				// Exercise multiple bytes and pages, including a change only at the end.
+				for _, n := range []int{9, 16, 17, 1023, 1024, 1025} {
+					for _, pattern := range []func(int) bool{
+						func(int) bool { return false },
+						func(int) bool { return true },
+						func(i int) bool { return i%2 != 0 },
+						func(i int) bool { return i == n-1 },
+						func(i int) bool { return i != n-1 },
+					} {
+						rows := make([]Row, n)
+						for i := range rows {
+							rows[i].Value = pattern(i)
+						}
+						check(rows)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestBloomFilterForDict(t *testing.T) {
 	type testStruct struct {
 		A string `parquet:"a,dict"`
