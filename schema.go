@@ -847,7 +847,14 @@ func valueMissing(v reflect.Value) bool {
 	case reflect.Slice, reflect.Map:
 		return v.IsNil() || v.Len() == 0
 	case reflect.Struct:
-		return v.IsZero()
+		// IsZero is enough when every field is the zero bit pattern. A nested
+		// time.Time can be the non-round-tripping nanosecond zero, whose bits
+		// are not zero, so the struct has to be judged field by field. The
+		// same rule already decides a direct field of the embedded struct.
+		if v.IsZero() {
+			return true
+		}
+		return structFieldsMissing(v)
 	default:
 		return v.IsZero()
 	}

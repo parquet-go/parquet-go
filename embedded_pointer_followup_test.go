@@ -209,6 +209,71 @@ func TestNilEmbeddedTimeMatchesZero(t *testing.T) {
 		}
 	})
 
+	t.Run("nested zero time", func(t *testing.T) {
+		type embeddedClock struct {
+			T time.Time
+		}
+		type namedClock struct {
+			Box struct {
+				T time.Time
+			}
+		}
+		type deepClock struct {
+			Mid struct {
+				embeddedClock
+			}
+		}
+		type rowE struct {
+			*embeddedClock
+			Z int64
+		}
+		type rowN struct {
+			*namedClock
+			Z int64
+		}
+		type rowD struct {
+			*deepClock
+			Z int64
+		}
+		for _, got := range roundTripBoth(t, []rowE{{Z: 1}, {embeddedClock: &embeddedClock{T: when}, Z: 2}, {}}) {
+			if got[0].embeddedClock != nil || got[2].embeddedClock != nil {
+				t.Fatalf("nil embedded clock read back %#v", got)
+			}
+			if got[1].embeddedClock == nil || !got[1].T.Equal(when) || got[1].Z != 2 {
+				t.Fatalf("present nested time %#v", got[1])
+			}
+		}
+		for _, got := range roundTripBoth(t, []rowN{{Z: 1}, {namedClock: &namedClock{Box: struct{ T time.Time }{T: when}}}}) {
+			if got[0].namedClock != nil {
+				t.Fatalf("nil named clock read back %#v", got[0])
+			}
+			if got[1].namedClock == nil || !got[1].Box.T.Equal(when) {
+				t.Fatalf("present named clock %#v", got[1])
+			}
+		}
+		for _, got := range roundTripBoth(t, []rowD{{Z: 3}, {deepClock: &deepClock{Mid: struct{ embeddedClock }{embeddedClock: embeddedClock{T: when}}}}}) {
+			if got[0].deepClock != nil {
+				t.Fatalf("nil deep clock read back %#v", got[0])
+			}
+			if got[1].deepClock == nil || !got[1].Mid.T.Equal(when) {
+				t.Fatalf("present deep clock %#v", got[1])
+			}
+		}
+		// A nested zero time beside another present field keeps the pointer.
+		type withSibling struct {
+			embeddedClock
+			N int64
+		}
+		type rowS struct {
+			*withSibling
+			Z int64
+		}
+		got := readTypedRows[rowS](t, writeGeneric(t, []rowS{{withSibling: &withSibling{N: 5}, Z: 1}}))
+		if got[0].withSibling == nil || got[0].N != 5 || got[0].T.UnixNano() != (time.Time{}).UnixNano() {
+			t.Fatalf("nested zero beside a value: %#v", got[0])
+		}
+	})
+
 	t.Run("generic encodings", func(t *testing.T) {
 		data := writeGeneric(t, nilRows[:1])
 		if got, want := columnInt64s(t, data, 0), []int64{time.Time{}.UnixNano()}; !reflect.DeepEqual(got, want) {
