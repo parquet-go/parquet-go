@@ -170,6 +170,7 @@ func (col *repeatedColumnBuffer) swapReorderingBuffer(buf *repeatedColumnBuffer)
 }
 
 func (col *repeatedColumnBuffer) Reset() {
+	col.reordered = false
 	col.base.Reset()
 	col.rows = col.rows[:0]
 	col.repetitionLevels.Resize(0)
