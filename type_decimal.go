@@ -338,8 +338,7 @@ func (i *decimalColumnIndexer) IndexPage(numValues, numNulls int64, min, max Val
 	if i.missingBounds {
 		return
 	}
-	i.observeBounds(numValues, numNulls, min, max)
-	if i.missingBounds {
+	if !i.observeBounds(numValues, numNulls, min, max) {
 		return
 	}
 	i.minValues = append(i.minValues, copyBytes(min.byteArray()))

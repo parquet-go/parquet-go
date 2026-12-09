@@ -177,14 +177,20 @@ func TestColumnIndexerMissingBounds(t *testing.T) {
 								}
 								return
 							}
-							if len(index.NullPages) != len(sc.wantNull) {
-								t.Fatalf("null pages %v, want %v", index.NullPages, sc.wantNull)
+							if len(index.NullPages) != len(sc.wantNull) || len(index.MinValues) != len(sc.wantNull) || len(index.MaxValues) != len(sc.wantNull) {
+								t.Fatalf("bounds lengths null=%d min=%d max=%d, want %d", len(index.NullPages), len(index.MinValues), len(index.MaxValues), len(sc.wantNull))
+							}
+							if index.BoundaryOrder != sc.order {
+								t.Errorf("boundary order = %v, want %v", index.BoundaryOrder, sc.order)
 							}
 							for i, nullPage := range sc.wantNull {
 								if index.NullPages[i] != nullPage {
 									t.Fatalf("page %d null=%v, want %v", i, index.NullPages[i], nullPage)
 								}
-								if nullPage || kind.nullOnly {
+								if nullPage {
+									if len(index.MinValues[i]) != 0 || len(index.MaxValues[i]) != 0 {
+										t.Errorf("null page %d bounds = %x/%x, want empty", i, index.MinValues[i], index.MaxValues[i])
+									}
 									continue
 								}
 								gotMin := kind.typ.Kind().Value(index.MinValues[i])
@@ -590,6 +596,7 @@ type indexerScenario struct {
 	wantNull         []bool
 	wantMin, wantMax []valuePick
 	needsValue       bool
+	order            format.BoundaryOrder
 }
 
 func columnIndexerScenarios(kind indexerKind) []indexerScenario {
@@ -599,12 +606,13 @@ func columnIndexerScenarios(kind indexerKind) []indexerScenario {
 	all := []indexerScenario{
 		{name: "no pages", drop: true},
 		{name: "zero values", steps: []indexerStep{page(0, 0, pickNull, pickNull)}, wantNull: []bool{true}},
-		{name: "one null page", steps: []indexerStep{page(1, 1, pickNull, pickNull)}, wantNull: []bool{true}},
+		{name: "one null page", steps: []indexerStep{page(1, 1, pickZero, pickNonzero)}, wantNull: []bool{true}},
 		{name: "many null pages", steps: []indexerStep{page(2, 2, pickNull, pickNull), page(4, 4, pickZero, pickNonzero)}, wantNull: []bool{true, true}},
 		{name: "one value", needsValue: true, steps: []indexerStep{page(1, 0, pickNonzero, pickNonzero)}, wantNull: []bool{false}, wantMin: []valuePick{pickNonzero}, wantMax: []valuePick{pickNonzero}},
 		{name: "one zero", needsValue: true, steps: []indexerStep{page(3, 1, pickZero, pickZero)}, wantNull: []bool{false}, wantMin: []valuePick{pickZero}, wantMax: []valuePick{pickZero}},
-		{name: "zero then value", needsValue: true, steps: []indexerStep{page(1, 0, pickZero, pickZero), page(1, 0, pickNonzero, pickNonzero)}, wantNull: []bool{false, false}, wantMin: []valuePick{pickZero, pickNonzero}, wantMax: []valuePick{pickZero, pickNonzero}},
-		{name: "value then zero", needsValue: true, steps: []indexerStep{page(1, 0, pickNonzero, pickNonzero), page(1, 0, pickZero, pickZero)}, wantNull: []bool{false, false}, wantMin: []valuePick{pickNonzero, pickZero}, wantMax: []valuePick{pickNonzero, pickZero}},
+		{name: "zero then value", needsValue: true, order: format.Ascending, steps: []indexerStep{page(1, 0, pickZero, pickZero), page(1, 0, pickNonzero, pickNonzero)}, wantNull: []bool{false, false}, wantMin: []valuePick{pickZero, pickNonzero}, wantMax: []valuePick{pickZero, pickNonzero}},
+		{name: "value then zero", needsValue: true, order: format.Descending, steps: []indexerStep{page(1, 0, pickNonzero, pickNonzero), page(1, 0, pickZero, pickZero)}, wantNull: []bool{false, false}, wantMin: []valuePick{pickNonzero, pickZero}, wantMax: []valuePick{pickNonzero, pickZero}},
+		{name: "null between values", needsValue: true, order: format.Ascending, steps: []indexerStep{page(1, 0, pickNonzero, pickNonzero), page(3, 3, pickZero, pickNonzero), page(1, 0, pickNonzero, pickNonzero)}, wantNull: []bool{false, true, false}, wantMin: []valuePick{pickNonzero, pickNull, pickNonzero}, wantMax: []valuePick{pickNonzero, pickNull, pickNonzero}},
 		{name: "null then value", needsValue: true, steps: []indexerStep{page(1, 1, pickNull, pickNull), page(2, 0, pickNonzero, pickNonzero)}, wantNull: []bool{true, false}, wantMin: []valuePick{pickNull, pickNonzero}, wantMax: []valuePick{pickNull, pickNonzero}},
 		{name: "missing min and max", needsValue: true, drop: true, steps: []indexerStep{page(1, 0, pickNull, pickNull)}},
 		{name: "missing min", needsValue: true, drop: true, steps: []indexerStep{page(2, 0, pickNull, pickNonzero)}},
