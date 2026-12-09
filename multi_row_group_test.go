@@ -2,8 +2,10 @@ package parquet_test
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"strconv"
+	"sync/atomic"
 	"testing"
 
 	"github.com/parquet-go/parquet-go"
@@ -202,6 +204,204 @@ func TestMultiBloomFilterCheck(t *testing.T) {
 			t.Errorf("Check(%d) = false, expected true (value was written)", i)
 		}
 	}
+}
+
+func TestMultiRowGroupBloomFilter(t *testing.T) {
+	type Record struct {
+		ID int64 `parquet:"id"`
+	}
+
+	var filtered, unfiltered, encrypted, buffered [3]parquet.RowGroup
+	key := aes128Key(0xA1)
+	for i := range filtered {
+		rows := []Record{{ID: int64(i + 1)}}
+		for _, form := range []string{"unfiltered", "filtered", "encrypted"} {
+			var output bytes.Buffer
+			var options []parquet.WriterOption
+			if form == "filtered" {
+				options = append(options, parquet.BloomFilters(parquet.SplitBlockFilter(10, "id")))
+			}
+			var fileOptions []parquet.FileOption
+			if form == "encrypted" {
+				options = append(options, parquet.WithEncryption(&parquet.EncryptionConfig{FooterKey: key, EncryptedFooter: true}))
+				fileOptions = append(fileOptions, parquet.WithDecryption(&staticKeyRetriever{footerKey: key}))
+			}
+			if err := parquet.Write(&output, rows, options...); err != nil {
+				t.Fatal(err)
+			}
+			file, err := parquet.OpenFile(bytes.NewReader(output.Bytes()), int64(output.Len()), fileOptions...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if form == "filtered" {
+				filtered[i] = file.RowGroups()[0]
+			} else if form == "encrypted" {
+				encrypted[i] = file.RowGroups()[0]
+			} else {
+				unfiltered[i] = file.RowGroups()[0]
+			}
+		}
+		buffer := parquet.NewGenericBuffer[Record]()
+		if _, err := buffer.Write(rows); err != nil {
+			t.Fatal(err)
+		}
+		buffered[i] = buffer
+	}
+
+	for source, missing := range map[string][3]parquet.RowGroup{
+		"file":           unfiltered,
+		"encrypted_file": encrypted,
+		"buffer":         buffered,
+	} {
+		for mask := range 1 << len(filtered) {
+			groups := make([]parquet.RowGroup, len(filtered))
+			for i := range groups {
+				groups[i] = missing[i]
+				if mask&(1<<i) != 0 {
+					groups[i] = filtered[i]
+				}
+			}
+			for shape, group := range map[string]parquet.RowGroup{
+				"flat":   parquet.MultiRowGroup(groups...),
+				"nested": parquet.MultiRowGroup(parquet.MultiRowGroup(groups[:2]...), groups[2]),
+			} {
+				t.Run(source+"/"+strconv.FormatInt(int64(mask), 2)+"/"+shape, func(t *testing.T) {
+					filter := group.ColumnChunks()[0].BloomFilter()
+					wantFilter := mask == (1<<len(groups))-1
+					if wantFilter && filter == nil {
+						t.Fatal("BloomFilter() = nil when every chunk has a filter")
+					}
+					// A nil filter keeps the chunk eligible for a scan. A non-nil
+					// filter must not exclude any of the constituent groups' values.
+					for i := range groups {
+						value := int64(i + 1)
+						if filter != nil {
+							if ok, err := filter.Check(parquet.Int64Value(value)); err != nil {
+								t.Fatal(err)
+							} else if !ok {
+								t.Errorf("Check(%d) = false for a present value", value)
+							}
+						}
+					}
+					if wantFilter && filter != nil {
+						if ok, err := filter.Check(parquet.Int64Value(100)); err != nil {
+							t.Fatal(err)
+						} else if ok {
+							t.Error("Check(100) = true, want false for this absent value")
+						}
+					}
+				})
+			}
+		}
+	}
+
+	empty, err := parquet.MergeRowGroups(nil, parquet.SchemaOf(new(Record)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, groups := range map[string][]parquet.RowGroup{
+		"empty":          {empty, empty},
+		"empty_filtered": {empty, filtered[0], empty},
+	} {
+		t.Run(name, func(t *testing.T) {
+			filter := parquet.MultiRowGroup(groups...).ColumnChunks()[0].BloomFilter()
+			if filter == nil {
+				t.Fatal("BloomFilter() = nil with an empty filter")
+			}
+			if ok, err := filter.Check(parquet.Int64Value(1)); err != nil || ok != (name == "empty_filtered") {
+				t.Errorf("Check(1) = %t, %v", ok, err)
+			}
+		})
+	}
+}
+
+// A read error must remain visible to the consumer. Retrying may discover
+// that the encrypted filter cannot be decompressed at all.
+func TestMultiRowGroupBloomFilterError(t *testing.T) {
+	type Record struct {
+		ID int64 `parquet:"id"`
+	}
+	key := aes128Key(0xA1)
+	var outputs [2]bytes.Buffer
+	for i := range outputs {
+		if err := parquet.Write(&outputs[i], []Record{{ID: int64(i + 1)}},
+			parquet.WithEncryption(&parquet.EncryptionConfig{FooterKey: key, EncryptedFooter: true}),
+			parquet.BloomFilters(parquet.SplitBlockFilter(10, "id")),
+			parquet.BloomFilterCompression(&parquet.Gzip),
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	empty, err := parquet.MergeRowGroups(nil, parquet.SchemaOf(new(Record)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, skip := range []bool{false, true} {
+		for _, shape := range []string{"flat", "nested", "merged"} {
+			t.Run(strconv.FormatBool(skip)+"/"+shape, func(t *testing.T) {
+				reader := &bloomFilterErrorReaderAt{ReaderAt: bytes.NewReader(outputs[0].Bytes())}
+				file, err := parquet.OpenFile(reader, int64(outputs[0].Len()),
+					parquet.WithDecryption(&staticKeyRetriever{footerKey: key}),
+					parquet.FileCompressionCodecs(errGzipCodec{}),
+					parquet.SkipBloomFilters(skip),
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				other, err := parquet.OpenFile(bytes.NewReader(outputs[1].Bytes()), int64(outputs[1].Len()),
+					parquet.WithDecryption(&staticKeyRetriever{footerKey: key}),
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				groups := []parquet.RowGroup{file.RowGroups()[0], other.RowGroups()[0]}
+				group := parquet.MultiRowGroup(groups...)
+				switch shape {
+				case "nested":
+					group = parquet.MultiRowGroup(parquet.MultiRowGroup(groups...), empty)
+				case "merged":
+					group, err = parquet.MergeRowGroups(groups, file.Schema())
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				reader.fail.Store(true)
+				filter := group.ColumnChunks()[0].BloomFilter()
+				if filter == nil {
+					t.Fatal("BloomFilter() = nil after a read error")
+				}
+				again := filter.(parquet.ColumnChunk).BloomFilter()
+				if again == nil {
+					t.Fatal("reacquired BloomFilter() = nil after a read error")
+				}
+				if _, err := again.Check(parquet.Int64Value(1)); !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Errorf("Check(1) error = %v, want the read error", err)
+				}
+				// Use the same filter after the read error. An unavailable child
+				// cannot justify excluding either a present or an absent value.
+				for _, value := range []int64{1, 0} {
+					if ok, err := filter.Check(parquet.Int64Value(value)); err != nil || !ok {
+						t.Errorf("Check(%d) = %t, %v after retry", value, ok, err)
+					}
+				}
+				if got := file.RowGroups()[0].ColumnChunks()[0].BloomFilter(); got != nil {
+					t.Error("direct BloomFilter() != nil when decompression fails")
+				}
+			})
+		}
+	}
+}
+
+type bloomFilterErrorReaderAt struct {
+	io.ReaderAt
+	fail atomic.Bool
+}
+
+func (r *bloomFilterErrorReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if r.fail.Swap(false) {
+		return 0, io.ErrUnexpectedEOF
+	}
+	return r.ReaderAt.ReadAt(p, off)
 }
 
 func TestMultiBloomFilterReadAtIdempotency(t *testing.T) {

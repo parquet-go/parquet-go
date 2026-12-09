@@ -5,11 +5,14 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"math/bits"
+	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/parquet-go/parquet-go/encoding"
@@ -1543,4 +1546,259 @@ func TestOpenFileOptimisticReadSectionHooksAndSuffixReuse(t *testing.T) {
 			}
 		})
 	}
+}
+
+type bloomFilterWrappedChunk struct{ ColumnChunk }
+type bloomFilterWrappedRowGroup struct {
+	RowGroup
+	columns []ColumnChunk
+}
+
+func (g bloomFilterWrappedRowGroup) ColumnChunks() []ColumnChunk { return g.columns }
+
+func TestMultiRowGroupBloomFilterCache(t *testing.T) {
+	type row struct {
+		ID int64 `parquet:"id"`
+	}
+	key := bytes.Repeat([]byte{1}, 16)
+	for _, rowCount := range []int{512, 32768} {
+		for _, groupCount := range []int{2, 8} {
+			for _, wrapped := range []bool{false, true} {
+				for _, gzip := range []bool{false, true} {
+					var outputs [2]bytes.Buffer
+					options := []WriterOption{
+						WithEncryption(&EncryptionConfig{FooterKey: key, EncryptedFooter: true}),
+						BloomFilters(SplitBlockFilter(10, "id")),
+					}
+					if gzip {
+						options = append(options, BloomFilterCompression(&Gzip))
+					}
+					rows := make([]row, rowCount)
+					for i := range rows {
+						rows[i].ID = int64(i + 1)
+					}
+					for i, values := range [][]row{rows, {{ID: int64(rowCount + 1)}}} {
+						if err := Write(&outputs[i], values, options...); err != nil {
+							t.Fatal(err)
+						}
+					}
+					for _, shape := range []string{"flat", "async", "nested", "converted", "merged"} {
+						for _, missing := range []bool{false, true} {
+							t.Run(fmt.Sprintf("rows=%d/groups=%d/wrapped=%t/gzip=%t/%s/missing=%t", rowCount, groupCount, wrapped, gzip, shape, missing), func(t *testing.T) {
+								chunks := make([]*FileColumnChunk, groupCount)
+								groups := make([]RowGroup, len(chunks))
+								for i := range groups {
+									output := &outputs[0]
+									if i == len(groups)-1 {
+										output = &outputs[1]
+									}
+									reader := bytes.NewReader(output.Bytes())
+									var acquisitions atomic.Int32
+									offset := int64(-1)
+									once := readerAtFunc(func(p []byte, off int64) (int, error) {
+										if off == offset && acquisitions.Add(1) > 1 {
+											return 0, io.ErrUnexpectedEOF
+										}
+										return reader.ReadAt(p, off)
+									})
+									file, err := OpenFile(once, int64(output.Len()), WithDecryption(schemeKeys{footer: key}))
+									if err != nil {
+										t.Fatal(err)
+									}
+									groups[i] = file.RowGroups()[0]
+									chunks[i] = groups[i].ColumnChunks()[0].(*FileColumnChunk)
+									// A successful acquisition is readable only once. Eager
+									// discovery must not discard it and require a replay.
+									offset = chunks[i].chunk.MetaData.BloomFilterOffset
+									if wrapped {
+										columns := slices.Clone(groups[i].ColumnChunks())
+										for j, column := range columns {
+											columns[j] = bloomFilterWrappedChunk{column}
+										}
+										groups[i] = bloomFilterWrappedRowGroup{groups[i], columns}
+									}
+									if shape == "async" {
+										groups[i] = AsyncRowGroup(groups[i])
+									}
+								}
+								if missing {
+									buffer := NewGenericBuffer[row]()
+									if _, err := buffer.Write([]row{{ID: int64(rowCount + 2)}}); err != nil {
+										t.Fatal(err)
+									}
+									groups = append(groups, buffer)
+								}
+								group := MultiRowGroup(groups...)
+								if shape == "merged" {
+									var err error
+									group, err = MergeRowGroups(groups, SchemaOf(new(row)))
+									if err != nil {
+										t.Fatal(err)
+									}
+								}
+								if shape == "nested" {
+									group = MultiRowGroup(group, groups[0])
+								}
+								if shape == "converted" {
+									target := SchemaOf(new(struct {
+										ID int64  `parquet:"id"`
+										Z  *int64 `parquet:"z,optional"`
+									}))
+									conversion, err := Convert(target, group.Schema())
+									if err != nil {
+										t.Fatal(err)
+									}
+									converted := ConvertRowGroup(group, conversion)
+									group = MultiRowGroup(converted, converted)
+								}
+								filter := group.ColumnChunks()[0].BloomFilter()
+								if filter == nil {
+									t.Fatal("BloomFilter() = nil for a combined column")
+								}
+								if missing {
+									total := 0
+									for _, chunk := range chunks {
+										total += bloomFilterBackingSize(t, chunk.bloomFilter.Load())
+									}
+									if total != 0 {
+										t.Errorf("availability retained %d unused bloom backing bytes", total)
+									}
+								}
+								if !missing {
+									if n := bloomFilterBackingSize(t, filter); n != 0 {
+										t.Errorf("availability retained %d unused bloom backing bytes", n)
+									}
+									ready := make(chan struct{})
+									release, done := make(chan struct{}), make(chan struct{})
+									go func(held BloomFilter) {
+										defer close(done)
+										close(ready)
+										<-release
+										if ok, err := held.Check(Int64Value(1)); err != nil || !ok {
+											t.Errorf("held Check(1) = %t, %v", ok, err)
+										}
+									}(filter)
+									<-ready
+									t.Cleanup(func() { close(release); <-done })
+									// Reacquiring through the embedded ColumnChunk must
+									// also leave the constituent filters unloaded.
+									filter = filter.(ColumnChunk).BloomFilter()
+								}
+								for _, chunk := range chunks {
+									if chunk.bloomFilter.Load() != nil {
+										t.Error("availability check cached an unused encrypted bloom filter")
+									}
+								}
+								// Keep another getter's live reference across the
+								// combined filter's next consumption.
+								if gzip && shape == "flat" && !missing {
+									ready := make(chan *FileBloomFilter)
+									release, done := make(chan struct{}), make(chan struct{})
+									go func() {
+										defer close(done)
+										held, err := chunks[0].BloomFilterFrom(chunks[0].file.reader)
+										if err != nil {
+											t.Error(err)
+										}
+										ready <- held
+										<-release
+										if held != nil {
+											if ok, err := held.Check(Int64Value(int64(rowCount))); err != nil || !ok {
+												t.Errorf("held Check(%d) = %t, %v", rowCount, ok, err)
+											}
+										}
+									}()
+									held := <-ready
+									t.Cleanup(func() { close(release); <-done })
+									acquired := filter.(multiBloomFilter).chunks[0].BloomFilter()
+									if acquired != held {
+										t.Error("combined consumer did not use the winning cached filter")
+									}
+								}
+								// Only the next actual consumer should populate the cache.
+								if ok, err := filter.Check(Int64Value(1)); err != nil || !ok {
+									t.Errorf("Check(1) = %t, %v", ok, err)
+								}
+								if chunks[0].bloomFilter.Load() == nil || chunks[len(chunks)-1].bloomFilter.Load() != nil {
+									t.Error("early hit did not cache only the consumed filter")
+								}
+								if missing {
+									if ok, err := filter.Check(Int64Value(int64(rowCount + 2))); err != nil || !ok {
+										t.Errorf("Check(%d) = %t, %v for a value in the unfiltered group", rowCount+2, ok, err)
+									}
+								} else {
+									if got, want := bloomFilterBackingSize(t, filter), bloomFilterBackingSize(t, chunks[0].bloomFilter.Load()); got != want {
+										t.Errorf("first hit retained %d bloom backing bytes, want only the consumed %d", got, want)
+									}
+									if ok, err := filter.Check(Int64Value(int64(rowCount + 1))); err != nil || !ok {
+										t.Errorf("later Check(%d) = %t, %v", rowCount+1, ok, err)
+									}
+									if chunks[len(chunks)-1].bloomFilter.Load() == nil {
+										t.Error("later hit did not consume its filter")
+									}
+									if ok, err := filter.Check(Int64Value(int64(rowCount))); err != nil || !ok {
+										t.Errorf("carried-over Check(%d) = %t, %v", rowCount, ok, err)
+									}
+								}
+							})
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Inspect storage without calling getters, Size or Check: those can consume
+// filter acquisitions. A new owner must be added explicitly to this walk.
+func bloomFilterBackingSize(t *testing.T, filter BloomFilter) int {
+	t.Helper()
+	seen := make(map[*bytes.Reader]bool)
+	var chunkBytes func(ColumnChunk) int
+	var filterBytes func(BloomFilter) int
+	chunkBytes = func(chunk ColumnChunk) int {
+		switch c := chunk.(type) {
+		case *FileColumnChunk:
+			return filterBytes(c.bloomFilter.Load())
+		case bloomFilterWrappedChunk:
+			return chunkBytes(c.ColumnChunk)
+		case *asyncColumnChunk:
+			return chunkBytes(c.ColumnChunk)
+		case *convertedColumnChunk:
+			return chunkBytes(c.chunk)
+		case *multiColumnChunk:
+			n := 0
+			for _, child := range c.chunks {
+				n += chunkBytes(child)
+			}
+			return n
+		default:
+			t.Fatalf("unrecognized bloom chunk owner %T", chunk)
+			return 0
+		}
+	}
+	filterBytes = func(filter BloomFilter) int {
+		if filter == nil {
+			return 0
+		}
+		if combined, ok := filter.(multiBloomFilter); ok {
+			return chunkBytes(combined.multiColumnChunk)
+		}
+		if value := reflect.ValueOf(filter); value.Kind() == reflect.Pointer && value.IsNil() {
+			return 0
+		}
+		if outer, ok := filter.(interface {
+			Outer() (io.ReaderAt, int64, int64)
+		}); ok {
+			reader, _, _ := outer.Outer()
+			if bits, ok := reader.(*bytes.Reader); ok && !seen[bits] {
+				seen[bits] = true
+				return reflect.ValueOf(bits).Elem().FieldByName("s").Cap()
+			}
+			return 0
+		}
+		t.Fatalf("unrecognized bloom filter owner %T", filter)
+		return 0
+	}
+	return filterBytes(filter)
 }
