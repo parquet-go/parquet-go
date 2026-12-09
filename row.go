@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"strconv"
 	"sync"
+
+	"github.com/parquet-go/parquet-go/format"
 )
 
 const (
@@ -530,6 +532,7 @@ func makeKeyValueType(keyValueElem reflect.Type, actualKey, actualVal reflect.Ty
 func deconstructFuncOfMap(columnIndex uint16, node Node) (uint16, deconstructFunc) {
 	keyValue, keyOnly, ok := mapKeyValue(node)
 	if !ok {
+		// Reconstruct loads the deconstructor and the reconstructor together.
 		// Building this function must not panic; calling it still does, which
 		// is the write path for a MAP group with an invalid shape.
 		return columnIndex + numLeafColumnsOf(node), func([][]Value, columnLevels, reflect.Value) {
@@ -975,8 +978,6 @@ func reconstructFuncOfList(columnIndex uint16, node Node, name string) (uint16, 
 	return reconstructFuncOfRepeated(columnIndex, elem, elemName)
 }
 
-const maxCachedMapDecoderNodes = 1024
-
 //go:noinline
 func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFunc) {
 	keyValue, keyOnly, ok := mapKeyValue(node)
@@ -990,14 +991,19 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 	if keyOnly {
 		return reconstructFuncOfRepeated(columnIndex, fieldByName(keyValue, "key"), "key")
 	}
+	keyValueElem := keyValue.GoType().Elem()
+	keyValueSchema := schemaOf(keyValueElem)
 	keyInteger, keyUnsigned, keyBits := mapKeyIntegerFormat(fieldByName(keyValue, "key"))
 	valueNode := fieldByName(keyValue, "value")
 	var hasCollections bool
 	var invalidList bool
-	valueNodes := 0
+	_, fileValue := keyValue.(*Column)
 	forEachNodeOf("value", valueNode, func(name string, child Node) {
-		valueNodes++
 		hasCollections = hasCollections || isList(child) || isMap(child)
+		switch logicalTypeValueOf(child.Type().LogicalType()).(type) {
+		case *format.JsonType, *format.DecimalType, *format.VariantType:
+			fileValue = false
+		}
 		if isList(child) {
 			_, _, ok := listLogicalElement(child, name)
 			invalidList = invalidList || !ok
@@ -1008,31 +1014,38 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 			return fmt.Errorf("map value contains a node with logical type LIST that does not match a supported list shape")
 		}
 	}
-	var keyType reflect.Type
-	if _, fromFile := keyValue.(*Column); fromFile && numLeafColumnsOf(node) != 0 {
-		if hasCollections {
-			keyType = fieldByName(keyValue, "key").GoType()
-		} else if !valueNode.Leaf() || !valueNode.Required() ||
-			valueNode.Type().Kind() == ByteArray || valueNode.Type().Kind() == FixedLenByteArray ||
-			!EqualNodes(valueNode, nodeOf(nil, valueNode.GoType(), noTags, nil)) {
-			return reconstructFuncOfFileMap(columnIndex, node, keyValue, valueNode, valueNodes)
+	if !hasCollections || EqualNodes(Required(keyValue), keyValueSchema) {
+		nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, keyValueSchema, "")
+		r := &mapReconstructor{keyValueElem, reconstruct, keyInteger, keyUnsigned, keyBits}
+		if fileValue && !hasCollections && (valueNode.Optional() || !valueNode.Leaf() || !EqualNodes(valueNode, fieldByName(keyValueSchema, "value"))) {
+			// Preserve file value nodes for any, but keep concrete Go schemas
+			// and typed destinations on their existing reconstruction path.
+			valueColumnIndex, reconstructKey := reconstructFuncOf(columnIndex, fieldByName(keyValueSchema, "key"), "key")
+			_, reconstructValue := reconstructFuncOf(valueColumnIndex, valueNode, "value")
+			untyped := (&collectionMapReconstructor{
+				keyType: keyValueElem.Field(0).Type, keyColumns: int(valueColumnIndex - columnIndex),
+				reconstructKey: reconstructKey, reconstructValue: reconstructValue,
+				keyInteger: keyInteger, keyUnsigned: keyUnsigned, keyBits: keyBits,
+			}).reconstruct
+			return nextColumnIndex, func(value reflect.Value, levels columnLevels, columns [][]Value) error {
+				t := value.Type()
+				if t.Kind() == reflect.Map {
+					t = t.Elem()
+				}
+				if t.Kind() == reflect.Interface && t.NumMethod() == 0 {
+					return untyped(value, levels, columns)
+				}
+				return r.reconstruct(value, levels, columns)
+			}
 		}
-	}
-	if keyType == nil {
-		keyValueElem := keyValue.GoType().Elem()
-		keyValueSchema := schemaOf(keyValueElem)
-		if !hasCollections || EqualNodes(Required(keyValue), keyValueSchema) {
-			nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, keyValueSchema, "")
-			return nextColumnIndex, (&mapReconstructor{keyValueElem, reconstruct, keyInteger, keyUnsigned, keyBits}).reconstruct
-		}
-		keyType = keyValueElem.Field(0).Type
+		return nextColumnIndex, r.reconstruct
 	}
 
 	keyNode := fieldByName(keyValue, "key")
 	valueColumnIndex, reconstructKey := reconstructFuncOf(columnIndex, keyNode, "key")
 	nextColumnIndex, reconstructValue := reconstructFuncOf(valueColumnIndex, valueNode, "value")
 	return nextColumnIndex, (&collectionMapReconstructor{
-		keyType:          keyType,
+		keyType:          keyValueElem.Field(0).Type,
 		keyColumns:       int(valueColumnIndex - columnIndex),
 		reconstructKey:   reconstructKey,
 		reconstructValue: reconstructValue,
@@ -1040,82 +1053,6 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 		keyUnsigned:      keyUnsigned,
 		keyBits:          keyBits,
 	}).reconstruct
-}
-
-// File-derived Go types describe physical values and cannot represent every
-// Parquet field name. Only concrete destinations need that reflected schema.
-func reconstructFuncOfFileMap(columnIndex uint16, node, keyValue, valueNode Node, valueNodes int) (uint16, reconstructFunc) {
-	nextColumnIndex := columnIndex + numLeafColumnsOf(node)
-	keyNode := fieldByName(keyValue, "key")
-	keyType := keyNode.GoType()
-	keyInteger, keyUnsigned, keyBits := mapKeyIntegerFormat(keyNode)
-	valueColumnIndex := columnIndex + numLeafColumnsOf(keyNode)
-	decoderNodes := valueNodes
-	forEachNodeOf("key", keyNode, func(_ string, _ Node) { decoderNodes++ })
-	cache := decoderNodes <= maxCachedMapDecoderNodes
-	var legacy onceValue[reconstructFunc]
-	makeLegacy := func() *reconstructFunc {
-		t := keyValue.GoType().Elem()
-		_, reconstruct := reconstructFuncOf(columnIndex, schemaOf(t), "")
-		var f reconstructFunc = (&mapReconstructor{t, reconstruct, keyInteger, keyUnsigned, keyBits}).reconstruct
-		return &f
-	}
-	original := func() reconstructFunc {
-		physicalKey := nodeOf(nil, keyType, noTags, nil)
-		if cache && !keyNode.Leaf() {
-			// Unquoting Go tags can copy arbitrarily long names. Reuse the
-			// file schema's existing backing before caching these fields.
-			names := make(map[string]string)
-			forEachNodeOf("key", keyNode, func(name string, _ Node) { names[name] = name })
-			forEachNodeOf("key", physicalKey, func(_ string, node Node) {
-				if field, ok := node.(*structField); ok {
-					if name, ok := names[field.name]; ok {
-						field.name = name
-					}
-				}
-			})
-		}
-		_, reconstructKey := reconstructFuncOf(columnIndex, physicalKey, "key")
-		end, reconstructValue := reconstructFuncOf(valueColumnIndex, valueNode, "value")
-		if end != nextColumnIndex {
-			return func(reflect.Value, columnLevels, [][]Value) error {
-				return fmt.Errorf("map value schema has inconsistent column count")
-			}
-		}
-		return (&collectionMapReconstructor{
-			keyType: keyType, keyColumns: int(valueColumnIndex - columnIndex),
-			reconstructKey: reconstructKey, reconstructValue: reconstructValue,
-			keyInteger: keyInteger, keyUnsigned: keyUnsigned, keyBits: keyBits,
-		}).reconstructUntyped
-	}
-	if cache {
-		var cached onceValue[reconstructFunc]
-		build := original
-		original = func() reconstructFunc {
-			return *cached.load(func() *reconstructFunc {
-				f := build()
-				return &f
-			})
-		}
-	}
-	return nextColumnIndex, func(value reflect.Value, levels columnLevels, columns [][]Value) error {
-		t := value.Type()
-		if t.Kind() == reflect.Map {
-			t = t.Elem()
-		}
-		if t.Kind() != reflect.Interface || t.NumMethod() != 0 {
-			return (*legacy.load(makeLegacy))(value, levels, columns)
-		}
-		if columns[0][0].definitionLevel < levels.definitionLevel+1 {
-			t := value.Type()
-			if t.Kind() == reflect.Interface {
-				t = reflect.TypeFor[map[string]any]()
-			}
-			value.Set(reflect.MakeMap(t))
-			return nil
-		}
-		return original()(value, levels, columns)
-	}
 }
 
 type collectionMapReconstructor struct {
@@ -1142,35 +1079,11 @@ func (r *collectionMapReconstructor) reconstruct(value reflect.Value, levels col
 	}
 
 	b := acquireValuesSliceBuffer()
-	key := reflect.New(r.keyType).Elem()
-	elem := reflect.New(t.Elem()).Elem()
-	return r.reconstructEntries(value, levels, columns, t, b, key, elem)
-}
-
-// reconstructUntyped is selected only for nonempty flat file maps whose
-// element type is an empty interface. Its pooled scratch is always two words.
-func (r *collectionMapReconstructor) reconstructUntyped(value reflect.Value, levels columnLevels, columns [][]Value) error {
-	levels.repetitionDepth++
-	levels.definitionLevel++
-	t := value.Type()
-	if t.Kind() == reflect.Interface {
-		t = reflect.TypeFor[map[string]any]()
-	}
-	b := acquireValuesSliceBuffer()
-	key := reflect.New(r.keyType).Elem()
-	elem := b.mapEntry
-	if !elem.IsValid() || elem.Type() != t.Elem() {
-		elem = reflect.New(t.Elem()).Elem()
-		b.mapEntry = elem
-	}
-	return r.reconstructEntries(value, levels, columns, t, b, key, elem)
-}
-
-func (r *collectionMapReconstructor) reconstructEntries(value reflect.Value, levels columnLevels, columns [][]Value, t reflect.Type, b *valuesSliceBuffer, key, elem reflect.Value) error {
 	values := b.reserve(len(columns))
 	for i, column := range columns {
 		values[i] = column[0:0:len(column)]
 	}
+
 	n := 0
 	for i := 0; i < len(columns[0]); {
 		i++
@@ -1179,6 +1092,11 @@ func (r *collectionMapReconstructor) reconstructEntries(value reflect.Value, lev
 			i++
 		}
 	}
+
+	// The key keeps its source type until conversion. Values use the actual
+	// destination type, without constructing a combined entry type per row.
+	key := reflect.New(r.keyType).Elem()
+	elem := reflect.New(t.Elem()).Elem()
 	m := reflect.MakeMapWithSize(t, n)
 	value.Set(m)
 	for range n {
