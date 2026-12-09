@@ -2020,6 +2020,25 @@ type statsLayout struct {
 	ChunkStats     format.Statistics
 }
 
+// dataPageStatistics decodes the data page header at offset in data and
+// returns its statistics.
+func dataPageStatistics(t *testing.T, data []byte, offset int64) format.Statistics {
+	t.Helper()
+	var header format.PageHeader
+	section := io.NewSectionReader(bytes.NewReader(data), offset, int64(len(data))-offset)
+	if err := thrift.NewDecoder((&thrift.CompactProtocol{}).NewReader(section)).Decode(&header); err != nil {
+		t.Fatal(err)
+	}
+	switch {
+	case header.DataPageHeader.Valid:
+		return header.DataPageHeader.V.Statistics
+	case header.DataPageHeaderV2.Valid:
+		return header.DataPageHeaderV2.V.Statistics
+	}
+	t.Fatalf("page at offset %d is a %v page, not a data page", offset, header.Type)
+	return format.Statistics{}
+}
+
 func statsLayouts(t *testing.T, data []byte) []statsLayout {
 	t.Helper()
 	f, err := OpenFile(bytes.NewReader(data), int64(len(data)))
@@ -2033,20 +2052,9 @@ func statsLayouts(t *testing.T, data []byte) []statsLayout {
 	for _, cc := range f.RowGroups()[0].ColumnChunks() {
 		fc := cc.(*FileColumnChunk)
 		meta := &fc.chunk.MetaData
-
-		var header format.PageHeader
-		section := io.NewSectionReader(bytes.NewReader(data), meta.DataPageOffset, int64(len(data))-meta.DataPageOffset)
-		if err := thrift.NewDecoder((&thrift.CompactProtocol{}).NewReader(section)).Decode(&header); err != nil {
-			t.Fatal(err)
-		}
-		l := statsLayout{ChunkStats: meta.Statistics}
-		switch {
-		case header.DataPageHeader.Valid:
-			l.PageStats = header.DataPageHeader.V.Statistics
-		case header.DataPageHeaderV2.Valid:
-			l.PageStats = header.DataPageHeaderV2.V.Statistics
-		default:
-			t.Fatalf("first page at DataPageOffset is a %v page", header.Type)
+		l := statsLayout{
+			PageStats:  dataPageStatistics(t, data, meta.DataPageOffset),
+			ChunkStats: meta.Statistics,
 		}
 		if ci, err := fc.ColumnIndex(); err == nil {
 			l.HasColumnIndex = true
@@ -2136,8 +2144,12 @@ func TestWriteRowGroupCopyHonorsStatisticsConfig(t *testing.T) {
 			}
 
 			copied := copyPathCounter.Load() - before
-			if want := map[bool]int64{true: numColumns, false: 0}[tt.wantL0]; copied != want {
-				t.Fatalf("copied %d column chunks, want %d", copied, want)
+			wantCopied := int64(0)
+			if tt.wantL0 {
+				wantCopied = numColumns
+			}
+			if copied != wantCopied {
+				t.Fatalf("copied %d column chunks, want %d", copied, wantCopied)
 			}
 
 			got := statsLayouts(t, out.Bytes())
@@ -2226,16 +2238,7 @@ func testWriteRowGroupCopyAmbiguousPageStatistics(t *testing.T, srcSkips bool) {
 		t.Fatalf("expected multiple pages, got %d", len(locations))
 	}
 	for i, loc := range locations {
-		var header format.PageHeader
-		section := io.NewSectionReader(bytes.NewReader(out.Bytes()), loc.Offset, int64(loc.CompressedPageSize))
-		if err := thrift.NewDecoder((&thrift.CompactProtocol{}).NewReader(section)).Decode(&header); err != nil {
-			t.Fatal(err)
-		}
-		stats := header.DataPageHeader.V.Statistics
-		if header.DataPageHeaderV2.Valid {
-			stats = header.DataPageHeaderV2.V.Statistics
-		}
-		if stats.MinValue != nil || stats.MaxValue != nil || stats.Min != nil || stats.Max != nil {
+		if stats := dataPageStatistics(t, out.Bytes(), loc.Offset); stats.MinValue != nil || stats.MaxValue != nil || stats.Min != nil || stats.Max != nil {
 			t.Fatalf("page %d header retains statistics skipped by the writer: %+v", i, stats)
 		}
 	}

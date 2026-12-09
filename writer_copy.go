@@ -257,40 +257,21 @@ func columnChunkIsCopyable(dst *ColumnWriter, src *FileColumnChunk) bool {
 // column index and the chunk statistics) have the layout the destination column
 // would write, so they can be copied verbatim.
 //
-// A writer that records bounds writes a column index and chunk min/max for
-// every chunk with non-null values. A writer configured with SkipPageBounds
-// writes no chunk min/max, and writes a column index only when every page is
-// null (in which case the index carries no bounds).
+// A writer that records bounds writes a column index, and chunk min/max unless
+// every value is null. A writer configured with SkipPageBounds writes no chunk
+// min/max, and writes a column index only when every value is null (in which
+// case the index carries no bounds). The deprecated chunk Min/Max fields are
+// normalized by loadCopiedChunk, so they are not checked here.
 func boundsLayoutMatches(dst *ColumnWriter, src *FileColumnChunk) bool {
-	stats := &src.chunk.MetaData.Statistics
+	meta := &src.chunk.MetaData
 	hasColumnIndex := src.chunk.ColumnIndexOffset != 0
+	hasChunkBounds := meta.Statistics.MinValue != nil && meta.Statistics.MaxValue != nil
+	allNull := meta.Statistics.NullCount >= meta.NumValues
 
 	if dst.writePageBounds {
-		if !hasColumnIndex {
-			return false
-		}
-		// Chunk bounds must be present unless every value is null (or the
-		// chunk is empty), where the writer would not record any either.
-		allNull := stats.NullCount >= src.chunk.MetaData.NumValues
-		return allNull || (stats.MinValue != nil && stats.MaxValue != nil)
+		return hasColumnIndex && (hasChunkBounds || allNull)
 	}
-
-	if stats.MinValue != nil || stats.MaxValue != nil || stats.Min != nil || stats.Max != nil {
-		return false
-	}
-	if !hasColumnIndex {
-		return true
-	}
-	ci, err := src.ColumnIndex()
-	if err != nil {
-		return false
-	}
-	for i := range ci.NumPages() {
-		if !ci.NullPage(i) {
-			return false
-		}
-	}
-	return true
+	return meta.Statistics.MinValue == nil && meta.Statistics.MaxValue == nil && (!hasColumnIndex || allNull)
 }
 
 // pageStatisticsLayoutMatches reports whether the source chunk's data page
@@ -310,16 +291,17 @@ func boundsLayoutMatches(dst *ColumnWriter, src *FileColumnChunk) bool {
 // carry min/max values. See pageStatisticsSkipped for how the two are told
 // apart; chunks where they cannot be are demoted.
 func pageStatisticsLayoutMatches(dst *ColumnWriter, src *FileColumnChunk) bool {
-	meta := &src.chunk.MetaData
-	length := meta.TotalCompressedSize
-	if meta.DictionaryPageOffset != 0 {
-		length -= meta.DataPageOffset - meta.DictionaryPageOffset
-	}
-	if length <= 0 {
+	oi, err := src.OffsetIndex()
+	if err != nil {
 		return false
 	}
+	index := oi.(*FileOffsetIndex).index
+	if len(index.PageLocations) == 0 {
+		return false
+	}
+	first := index.PageLocations[0]
 
-	section := io.NewSectionReader(src.file.reader, meta.DataPageOffset, length)
+	section := io.NewSectionReader(src.file.reader, first.Offset, int64(first.CompressedPageSize))
 	rbuf, rbufpool := getBufioReader(section, 1024)
 	defer putBufioReader(rbuf, rbufpool)
 
@@ -330,11 +312,14 @@ func pageStatisticsLayoutMatches(dst *ColumnWriter, src *FileColumnChunk) bool {
 	}
 
 	var stats *format.Statistics
+	var numValues, numNulls int32 // only data page v2 headers record numNulls
 	switch {
 	case header.Type == format.DataPage && header.DataPageHeader.Valid:
-		stats = &header.DataPageHeader.V.Statistics
+		h := &header.DataPageHeader.V
+		stats, numValues = &h.Statistics, h.NumValues
 	case header.Type == format.DataPageV2 && header.DataPageHeaderV2.Valid:
-		stats = &header.DataPageHeaderV2.V.Statistics
+		h := &header.DataPageHeaderV2.V
+		stats, numValues, numNulls = &h.Statistics, h.NumValues, h.NumNulls
 	default:
 		return false
 	}
@@ -347,7 +332,7 @@ func pageStatisticsLayoutMatches(dst *ColumnWriter, src *FileColumnChunk) bool {
 	}
 	// The header has no statistics. If the writer writes them, the chunk is
 	// either missing statistics or ambiguous; demote in both cases.
-	return !dst.writePageStats && pageStatisticsSkipped(src, &header)
+	return !dst.writePageStats && pageStatisticsSkipped(src, index, numValues, numNulls)
 }
 
 // pageStatisticsSkipped reports whether the source chunk's first data page,
@@ -357,28 +342,19 @@ func pageStatisticsLayoutMatches(dst *ColumnWriter, src *FileColumnChunk) bool {
 // Recorded statistics are all zero only when the page has values, no nulls,
 // and an empty min and max, which only BYTE_ARRAY values can have (all other
 // physical types encode to at least one byte). So the statistics were skipped
-// when the page has nulls (data page v2 headers record the count), when the
-// column is not BYTE_ARRAY, or when the offset index records a non-zero
-// unencoded size for the page, meaning at least one value is non-empty. When
-// none of these hold the header is ambiguous and the chunk is demoted.
-func pageStatisticsSkipped(src *FileColumnChunk, header *format.PageHeader) bool {
+// when the page has nulls, when the column is not BYTE_ARRAY, or when the
+// offset index records a non-zero unencoded size for the page, meaning at
+// least one value is non-empty. When none of these hold the header is
+// ambiguous and the chunk is demoted.
+func pageStatisticsSkipped(src *FileColumnChunk, index *format.OffsetIndex, numValues, numNulls int32) bool {
 	switch {
-	case header.DataPageHeader.Valid && header.DataPageHeader.V.NumValues == 0,
-		header.DataPageHeaderV2.Valid && header.DataPageHeaderV2.V.NumValues == 0:
+	case numValues == 0:
 		return false // an empty page has no statistics to record either way
-	case header.DataPageHeaderV2.Valid && header.DataPageHeaderV2.V.NumNulls > 0:
+	case numNulls > 0, src.chunk.MetaData.Type != format.ByteArray:
 		return true
 	}
-	if src.chunk.MetaData.Type != format.ByteArray {
-		return true
-	}
-	oi, err := src.OffsetIndex()
-	if err != nil {
-		return false
-	}
-	index := oi.(*FileOffsetIndex).index
 	sizes := index.UnencodedByteArrayDataBytes
-	return len(sizes) > 0 && len(sizes) == len(index.PageLocations) && sizes[0] > 0
+	return len(sizes) == len(index.PageLocations) && sizes[0] > 0
 }
 
 // encodingStatsMatch reports whether every page recorded in the source encoding
