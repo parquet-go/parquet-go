@@ -127,10 +127,13 @@ Demotions required to preserve the invariant:
   the writer was told to skip. When both skip the same bounds, the copy
   proceeds. Page header statistics are checked on the first data page only (the
   setting is per column, and reading every header would cost one read per page).
-  A header with all-zero statistics is ambiguous (skipped statistics look the
-  same as a page of empty strings with no nulls, whose later pages may carry
-  min/max), so such chunks always demote; sources written with skipped page
-  statistics therefore take the re-encode path. The
+  A header with all-zero statistics usually means statistics were skipped, but
+  a writer recording them produces the same header for a page of empty strings
+  with no nulls, whose later pages may carry min/max. The two are told apart
+  without extra reads: recorded statistics can only be all zero for a
+  `BYTE_ARRAY` page with no nulls (data page v2 headers record the null count)
+  whose offset index reports zero unencoded bytes. Chunks that remain ambiguous
+  demote. The
   deprecated chunk `Min`/`Max` fields are normalized to the writer's
   `DeprecatedDataPageStatistics` setting rather than demoting.
 

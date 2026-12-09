@@ -294,21 +294,21 @@ func boundsLayoutMatches(dst *ColumnWriter, src *FileColumnChunk) bool {
 }
 
 // pageStatisticsLayoutMatches reports whether the source chunk's data page
-// headers carry statistics and the destination column writes them
+// headers carry statistics exactly when the destination column writes them
 // (DataPageStatistics enabled and the column not listed in
-// SkipPageStatistics). The page headers are copied verbatim, so copying in any
-// other case could drop statistics the writer was configured to write or
-// retain statistics it was configured to skip.
-//
-// A header whose statistics are all zero is ambiguous: it is what a writer
-// skipping page statistics produces, but also what a writer recording them
-// produces for a page of empty byte arrays with no nulls, whose later pages
-// may still carry min/max values. Such chunks are always demoted, so sources
-// written with skipped page statistics take the re-encode path.
+// SkipPageStatistics). The page headers are copied verbatim, so a mismatch
+// would either drop statistics the writer was configured to write or retain
+// statistics it was configured to skip.
 //
 // Only the first data page header is inspected: writers apply the page
 // statistics setting per column, so it is uniform across a chunk's pages, and
 // reading every header would cost one read per page on remote storage.
+//
+// A header whose statistics are all zero is what a writer skipping page
+// statistics produces, but a writer recording them produces the same header
+// for a page of empty byte arrays with no nulls, whose later pages may still
+// carry min/max values. See pageStatisticsSkipped for how the two are told
+// apart; chunks where they cannot be are demoted.
 func pageStatisticsLayoutMatches(dst *ColumnWriter, src *FileColumnChunk) bool {
 	meta := &src.chunk.MetaData
 	length := meta.TotalCompressedSize
@@ -342,7 +342,43 @@ func pageStatisticsLayoutMatches(dst *ColumnWriter, src *FileColumnChunk) bool {
 	hasStats := stats.NullCount != 0 || stats.DistinctCount != 0 ||
 		stats.MinValue != nil || stats.MaxValue != nil ||
 		stats.Min != nil || stats.Max != nil
-	return hasStats && dst.writePageStats
+	if hasStats {
+		return dst.writePageStats
+	}
+	// The header has no statistics. If the writer writes them, the chunk is
+	// either missing statistics or ambiguous; demote in both cases.
+	return !dst.writePageStats && pageStatisticsSkipped(src, &header)
+}
+
+// pageStatisticsSkipped reports whether the source chunk's first data page,
+// whose header has all-zero statistics, was written with page statistics
+// skipped rather than recorded for a page whose min and max are empty.
+//
+// Recorded statistics are all zero only when the page has values, no nulls,
+// and an empty min and max, which only BYTE_ARRAY values can have (all other
+// physical types encode to at least one byte). So the statistics were skipped
+// when the page has nulls (data page v2 headers record the count), when the
+// column is not BYTE_ARRAY, or when the offset index records a non-zero
+// unencoded size for the page, meaning at least one value is non-empty. When
+// none of these hold the header is ambiguous and the chunk is demoted.
+func pageStatisticsSkipped(src *FileColumnChunk, header *format.PageHeader) bool {
+	switch {
+	case header.DataPageHeader.Valid && header.DataPageHeader.V.NumValues == 0,
+		header.DataPageHeaderV2.Valid && header.DataPageHeaderV2.V.NumValues == 0:
+		return false // an empty page has no statistics to record either way
+	case header.DataPageHeaderV2.Valid && header.DataPageHeaderV2.V.NumNulls > 0:
+		return true
+	}
+	if src.chunk.MetaData.Type != format.ByteArray {
+		return true
+	}
+	oi, err := src.OffsetIndex()
+	if err != nil {
+		return false
+	}
+	index := oi.(*FileOffsetIndex).index
+	sizes := index.UnencodedByteArrayDataBytes
+	return len(sizes) > 0 && len(sizes) == len(index.PageLocations) && sizes[0] > 0
 }
 
 // encodingStatsMatch reports whether every page recorded in the source encoding

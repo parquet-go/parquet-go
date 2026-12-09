@@ -2093,18 +2093,21 @@ func TestWriteRowGroupCopyHonorsStatisticsConfig(t *testing.T) {
 		wantL0 bool
 	}{
 		{"default", none, none, true},
-		{"both skip page statistics", []WriterOption{SkipPageStatistics("name")}, []WriterOption{SkipPageStatistics("name")}, false},
-		{"both disable page statistics", []WriterOption{DataPageStatistics(false)}, []WriterOption{DataPageStatistics(false)}, false},
+		{"both skip page statistics", []WriterOption{SkipPageStatistics("name")}, []WriterOption{SkipPageStatistics("name")}, true},
+		{"both disable page statistics", []WriterOption{DataPageStatistics(false)}, []WriterOption{DataPageStatistics(false)}, true},
 		{"both skip page bounds", []WriterOption{SkipPageBounds("name")}, []WriterOption{SkipPageBounds("name")}, true},
 		{"both skip bounds and statistics",
 			[]WriterOption{SkipPageBounds("id"), SkipPageStatistics("id")},
-			[]WriterOption{SkipPageBounds("id"), SkipPageStatistics("id")}, false},
+			[]WriterOption{SkipPageBounds("id"), SkipPageStatistics("id")}, true},
 		{"both deprecated statistics", []WriterOption{DeprecatedDataPageStatistics(true)}, []WriterOption{DeprecatedDataPageStatistics(true)}, true},
 		{"deprecated statistics only in source", []WriterOption{DeprecatedDataPageStatistics(true)}, none, true},
 		{"deprecated statistics only in writer", none, []WriterOption{DeprecatedDataPageStatistics(true)}, true},
 		// An all-null column has no bounds either way, so skipping them is moot.
 		{"skip bounds of all-null column in source", []WriterOption{SkipPageBounds("note")}, none, true},
 		{"skip bounds of all-null column in writer", none, []WriterOption{SkipPageBounds("note")}, true},
+		// The all-null BYTE_ARRAY column has no unencoded bytes, so only the
+		// data page v2 null count shows that its statistics were skipped.
+		{"both skip statistics of all-null column", []WriterOption{SkipPageStatistics("note")}, []WriterOption{SkipPageStatistics("note")}, true},
 
 		{"skip page statistics only in source", []WriterOption{SkipPageStatistics("name")}, none, false},
 		{"skip page statistics only in writer", none, []WriterOption{SkipPageStatistics("name")}, false},
@@ -2164,6 +2167,13 @@ func TestWriteRowGroupCopyHonorsStatisticsConfig(t *testing.T) {
 // writer configured to skip page statistics, which would retain the later
 // pages' statistics.
 func TestWriteRowGroupCopyAmbiguousPageStatistics(t *testing.T) {
+	t.Run("source records statistics", func(t *testing.T) { testWriteRowGroupCopyAmbiguousPageStatistics(t, false) })
+	// With statistics skipped on both sides the copy would be correct, but the
+	// first header cannot be told apart from the case above, so it demotes too.
+	t.Run("source skips statistics", func(t *testing.T) { testWriteRowGroupCopyAmbiguousPageStatistics(t, true) })
+}
+
+func testWriteRowGroupCopyAmbiguousPageStatistics(t *testing.T, srcSkips bool) {
 	type row struct {
 		S string `parquet:"s"`
 	}
@@ -2172,8 +2182,12 @@ func TestWriteRowGroupCopyAmbiguousPageStatistics(t *testing.T) {
 		rows[i].S = "secret"
 	}
 
+	srcOpts := []WriterOption{PageBufferSize(64)}
+	if srcSkips {
+		srcOpts = append(srcOpts, SkipPageStatistics("s"))
+	}
 	var srcBuf bytes.Buffer
-	sw := NewGenericWriter[row](&srcBuf, PageBufferSize(64))
+	sw := NewGenericWriter[row](&srcBuf, srcOpts...)
 	if _, err := sw.Write(rows); err != nil {
 		t.Fatal(err)
 	}
@@ -2249,17 +2263,28 @@ func makeSkipBoundsRows(start, n int) []skipBoundsRow {
 }
 
 // TestWriteRowGroupCopySkipPageBounds verifies that row groups written with
-// SkipPageBounds on some columns take the L0 copy path when the writer skips
-// the same bounds, both for direct WriteRowGroup calls and for merges of
+// SkipPageBounds (optionally with SkipPageStatistics) on some columns take the
+// L0 copy path when the writer skips the same bounds and statistics, both for direct WriteRowGroup calls and for merges of
 // non-overlapping files, and that the output matches a direct write with the
 // writer's configuration.
 func TestWriteRowGroupCopySkipPageBounds(t *testing.T) {
-	opts := []WriterOption{
+	base := []WriterOption{
 		SkipPageBounds("blob"),
 		SkipPageBounds("note"),
 		PageBufferSize(512), // many pages per chunk
 		SortingWriterConfig(SortingColumns(Ascending("id"))),
 	}
+	t.Run("bounds", func(t *testing.T) { testWriteRowGroupCopySkipPageBounds(t, base) })
+	// The note column starts with an all-null page, exercising detection of
+	// skipped page statistics through the data page v2 null count; blob and id
+	// exercise the offset index and physical type checks.
+	t.Run("bounds and statistics", func(t *testing.T) {
+		testWriteRowGroupCopySkipPageBounds(t, append(slices.Clone(base),
+			SkipPageStatistics("blob"), SkipPageStatistics("note"), SkipPageStatistics("id")))
+	})
+}
+
+func testWriteRowGroupCopySkipPageBounds(t *testing.T, opts []WriterOption) {
 	write := func(t *testing.T, rows []skipBoundsRow) []byte {
 		t.Helper()
 		var buf bytes.Buffer
@@ -2336,7 +2361,7 @@ func TestWriteRowGroupCopySkipPageBounds(t *testing.T) {
 
 		before := copyPathCounter.Load()
 		var out bytes.Buffer
-		w := NewGenericWriter[skipBoundsRow](&out, append(opts, MaxRowsPerRowGroup(500))...)
+		w := NewGenericWriter[skipBoundsRow](&out, append(slices.Clone(opts), MaxRowsPerRowGroup(500))...)
 		if _, err := w.WriteRowGroup(merged); err != nil {
 			t.Fatal(err)
 		}
