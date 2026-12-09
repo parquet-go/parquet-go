@@ -2,6 +2,8 @@ package parquet
 
 import (
 	"io"
+	"slices"
+	"sort"
 	"testing"
 )
 
@@ -443,6 +445,151 @@ func TestRepeatedColumnBufferReadValuesAt(t *testing.T) {
 			t.Errorf("value[3]: expected 30 with repetition level 1")
 		}
 	})
+}
+
+func TestBufferReadValuesAtReordered(t *testing.T) {
+	type element struct{ Value *int32 }
+	type group struct{ Values []int64 }
+	type row struct {
+		Key    int64
+		Values []element
+		Words  []string `parquet:",dict"`
+		Groups []group
+	}
+	x, y := int32(10), int32(20)
+	rows := []row{
+		{Key: 4, Values: []element{{&y}, {}, {&x}}, Words: []string{"four", ""}, Groups: []group{{[]int64{40, 41}}, {}}},
+		{Key: 1},
+		{Key: 3, Values: []element{{}, {&x}}, Words: []string{"three"}, Groups: []group{{}, {[]int64{30}}}},
+		{Key: 2, Values: []element{{}}, Words: []string{"", "two"}, Groups: []group{{[]int64{20, 21, 22}}}},
+	}
+	equal := func(a, b Value) bool {
+		return Equal(a, b) && a.Kind() == b.Kind() && a.Column() == b.Column() &&
+			a.RepetitionLevel() == b.RepetitionLevel() && a.DefinitionLevel() == b.DefinitionLevel()
+	}
+	schema := SchemaOf(new(row))
+	for _, api := range []string{"Buffer", "GenericBuffer"} {
+		for _, order := range []string{"written", "ascending", "descending"} {
+			t.Run(api+"/"+order, func(t *testing.T) {
+				var buf interface {
+					sort.Interface
+					ColumnBuffers() []ColumnBuffer
+				}
+				config := SortingRowGroupConfig(SortingColumns(Ascending("Key")))
+				if api == "Buffer" {
+					b := NewBuffer(schema, config)
+					for i := range rows {
+						if err := b.Write(&rows[i]); err != nil {
+							t.Fatal(err)
+						}
+					}
+					buf = b
+				} else {
+					b := NewGenericBuffer[row](config)
+					if _, err := b.Write(rows); err != nil {
+						t.Fatal(err)
+					}
+					buf = b
+				}
+				expected := slices.Clone(rows)
+				if order != "written" {
+					direction := 1
+					if order == "descending" {
+						direction = -1
+						sort.Sort(sort.Reverse(buf))
+					} else {
+						sort.Sort(buf)
+					}
+					slices.SortFunc(expected, func(a, b row) int { return direction * int(a.Key-b.Key) })
+				}
+				want := make([][]Value, len(buf.ColumnBuffers()))
+				for i := range expected {
+					for _, v := range schema.Deconstruct(nil, &expected[i]) {
+						want[v.Column()] = append(want[v.Column()], v)
+					}
+				}
+				columns := buf.ColumnBuffers()
+				before := make([]*repeatedColumnBuffer, len(columns))
+				bases := make([]ColumnBuffer, len(columns))
+				for i, col := range columns[1:] {
+					before[i+1] = col.Clone().(*repeatedColumnBuffer)
+					bases[i+1] = col.(*repeatedColumnBuffer).base
+				}
+				// Parallel readers must not materialize a page on the shared buffer.
+				t.Run("readers", func(t *testing.T) {
+					for range 2 {
+						t.Run("read", func(t *testing.T) {
+							t.Parallel()
+							for column, col := range buf.ColumnBuffers() {
+								if column == 0 {
+									continue // The required sorting key is not repeated.
+								}
+								for offset := -1; offset <= len(want[column])+1; offset++ {
+									for length := 0; length <= len(want[column])+1; length++ {
+										sentinel := Int32Value(-1)
+										values := make([]Value, length+1)
+										for i := range values {
+											values[i] = sentinel
+										}
+										n, err := col.ReadValuesAt(values[:length], int64(offset))
+										count := 0
+										switch {
+										case offset < 0:
+											if err == nil || err == io.EOF {
+												t.Fatalf("ReadValuesAt negative offset: %v", err)
+											}
+										case offset >= len(want[column]):
+											if err != io.EOF {
+												t.Fatalf("ReadValuesAt end offset: %v", err)
+											}
+										default:
+											count = min(length, len(want[column])-offset)
+											if err != nil {
+												t.Fatalf("ReadValuesAt: %v", err)
+											}
+										}
+										if n != count {
+											t.Fatalf("ReadValuesAt count: got %d, want %d", n, count)
+										}
+										for i, got := range values {
+											expected := sentinel
+											if i < count {
+												expected = want[column][offset+i]
+											}
+											if !equal(got, expected) {
+												t.Fatalf("ReadValuesAt column=%d offset=%d length=%d value=%d: got %#v, want %#v", column, offset, length, i, got, expected)
+											}
+										}
+									}
+								}
+							}
+						})
+					}
+				})
+				for column, col := range columns {
+					if column > 0 {
+						col := col.(*repeatedColumnBuffer)
+						old := before[column]
+						if col.base != bases[column] || col.reordering != nil || col.reordered != old.reordered ||
+							!slices.Equal(col.rows, old.rows) ||
+							!slices.Equal(col.repetitionLevels.Slice(), old.repetitionLevels.Slice()) ||
+							!slices.Equal(col.definitionLevels.Slice(), old.definitionLevels.Slice()) {
+							t.Fatal("ReadValuesAt materialized or changed the column")
+						}
+					}
+					values := make([]Value, len(want[column]))
+					if n, err := col.Page().Values().ReadValues(values); n != len(values) || (err != nil && err != io.EOF) {
+						t.Fatalf("page read: n=%d err=%v", n, err)
+					}
+					for i, got := range values {
+						if !equal(got, want[column][i]) {
+							t.Fatalf("page column=%d value=%d: got %#v, want %#v", column, i, got, want[column][i])
+						}
+					}
+				}
+			})
+		}
+	}
 }
 
 // Helper function to create an int32 value with levels
