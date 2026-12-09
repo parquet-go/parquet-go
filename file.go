@@ -2314,10 +2314,17 @@ func (r *optimisticFileReaderAt) ReadAt(p []byte, off int64) (n int, err error) 
 	if off >= 0 && int64(len(p)) > r.offset-off {
 		prefix := int(r.offset - off)
 		rn, err := r.reader.ReadAt(p[:prefix], off)
-		if err != nil || rn < prefix {
+		// The prefix ends at the optimistic buffer, so it is not EOF. A full
+		// prefix is success even when the reader also returns an error (often
+		// io.EOF). A short read with a nil error would make ReadAt return
+		// n < len(p) and a nil error, which io.ReaderAt forbids.
+		if rn < prefix {
+			if err == nil {
+				err = io.ErrUnexpectedEOF
+			}
 			return rn, err
 		}
-		n = rn + copy(p[prefix:], r.footer)
+		n = prefix + copy(p[prefix:], r.footer)
 		if n < len(p) {
 			return n, io.EOF
 		}
