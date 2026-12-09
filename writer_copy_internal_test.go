@@ -2093,12 +2093,12 @@ func TestWriteRowGroupCopyHonorsStatisticsConfig(t *testing.T) {
 		wantL0 bool
 	}{
 		{"default", none, none, true},
-		{"both skip page statistics", []WriterOption{SkipPageStatistics("name")}, []WriterOption{SkipPageStatistics("name")}, true},
-		{"both disable page statistics", []WriterOption{DataPageStatistics(false)}, []WriterOption{DataPageStatistics(false)}, true},
+		{"both skip page statistics", []WriterOption{SkipPageStatistics("name")}, []WriterOption{SkipPageStatistics("name")}, false},
+		{"both disable page statistics", []WriterOption{DataPageStatistics(false)}, []WriterOption{DataPageStatistics(false)}, false},
 		{"both skip page bounds", []WriterOption{SkipPageBounds("name")}, []WriterOption{SkipPageBounds("name")}, true},
 		{"both skip bounds and statistics",
 			[]WriterOption{SkipPageBounds("id"), SkipPageStatistics("id")},
-			[]WriterOption{SkipPageBounds("id"), SkipPageStatistics("id")}, true},
+			[]WriterOption{SkipPageBounds("id"), SkipPageStatistics("id")}, false},
 		{"both deprecated statistics", []WriterOption{DeprecatedDataPageStatistics(true)}, []WriterOption{DeprecatedDataPageStatistics(true)}, true},
 		{"deprecated statistics only in source", []WriterOption{DeprecatedDataPageStatistics(true)}, none, true},
 		{"deprecated statistics only in writer", none, []WriterOption{DeprecatedDataPageStatistics(true)}, true},
@@ -2156,4 +2156,198 @@ func TestWriteRowGroupCopyHonorsStatisticsConfig(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestWriteRowGroupCopyAmbiguousPageStatistics verifies that a source whose
+// first data page header has all-zero statistics because the page holds only
+// empty strings (while later pages carry min/max values) is not copied into a
+// writer configured to skip page statistics, which would retain the later
+// pages' statistics.
+func TestWriteRowGroupCopyAmbiguousPageStatistics(t *testing.T) {
+	type row struct {
+		S string `parquet:"s"`
+	}
+	rows := make([]row, 2000)
+	for i := 100; i < len(rows); i++ {
+		rows[i].S = "secret"
+	}
+
+	var srcBuf bytes.Buffer
+	sw := NewGenericWriter[row](&srcBuf, PageBufferSize(64))
+	if _, err := sw.Write(rows); err != nil {
+		t.Fatal(err)
+	}
+	if err := sw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	src, err := OpenFile(bytes.NewReader(srcBuf.Bytes()), int64(srcBuf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	before := copyPathCounter.Load()
+	var out bytes.Buffer
+	w := NewGenericWriter[row](&out, SkipPageStatistics("s"), PageBufferSize(64))
+	if _, err := w.WriteRowGroup(src.RowGroups()[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if copied := copyPathCounter.Load() - before; copied != 0 {
+		t.Fatalf("copied %d column chunks, want 0", copied)
+	}
+
+	f, err := OpenFile(bytes.NewReader(out.Bytes()), int64(out.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := f.RowGroups()[0].ColumnChunks()[0].(*FileColumnChunk)
+	oi, err := fc.OffsetIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	locations := oi.(*FileOffsetIndex).index.PageLocations
+	if len(locations) < 2 {
+		t.Fatalf("expected multiple pages, got %d", len(locations))
+	}
+	for i, loc := range locations {
+		var header format.PageHeader
+		section := io.NewSectionReader(bytes.NewReader(out.Bytes()), loc.Offset, int64(loc.CompressedPageSize))
+		if err := thrift.NewDecoder((&thrift.CompactProtocol{}).NewReader(section)).Decode(&header); err != nil {
+			t.Fatal(err)
+		}
+		stats := header.DataPageHeader.V.Statistics
+		if header.DataPageHeaderV2.Valid {
+			stats = header.DataPageHeaderV2.V.Statistics
+		}
+		if stats.MinValue != nil || stats.MaxValue != nil || stats.Min != nil || stats.Max != nil {
+			t.Fatalf("page %d header retains statistics skipped by the writer: %+v", i, stats)
+		}
+	}
+}
+
+// Fields are in alphabetical order because MergeRowGroups orders the merged
+// schema's fields by name.
+type skipBoundsRow struct {
+	Blob string  `parquet:"blob"`
+	ID   int64   `parquet:"id"`
+	Note *string `parquet:"note,optional"` // mix of null and non-null pages
+}
+
+func makeSkipBoundsRows(start, n int) []skipBoundsRow {
+	rows := make([]skipBoundsRow, n)
+	for i := range rows {
+		id := start + i
+		rows[i] = skipBoundsRow{ID: int64(id), Blob: fmt.Sprintf("<html>%d</html>", id)}
+		if (i/100)%2 == 1 {
+			note := fmt.Sprintf("note-%d", id)
+			rows[i].Note = &note
+		}
+	}
+	return rows
+}
+
+// TestWriteRowGroupCopySkipPageBounds verifies that row groups written with
+// SkipPageBounds on some columns take the L0 copy path when the writer skips
+// the same bounds, both for direct WriteRowGroup calls and for merges of
+// non-overlapping files, and that the output matches a direct write with the
+// writer's configuration.
+func TestWriteRowGroupCopySkipPageBounds(t *testing.T) {
+	opts := []WriterOption{
+		SkipPageBounds("blob"),
+		SkipPageBounds("note"),
+		PageBufferSize(512), // many pages per chunk
+		SortingWriterConfig(SortingColumns(Ascending("id"))),
+	}
+	write := func(t *testing.T, rows []skipBoundsRow) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		w := NewGenericWriter[skipBoundsRow](&buf, opts...)
+		if _, err := w.Write(rows); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	open := func(t *testing.T, data []byte) *File {
+		t.Helper()
+		f, err := OpenFile(bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	readRows := func(t *testing.T, data []byte, n int) []skipBoundsRow {
+		t.Helper()
+		got := make([]skipBoundsRow, n+1)
+		r := NewGenericReader[skipBoundsRow](bytes.NewReader(data))
+		defer r.Close()
+		m, _ := r.Read(got)
+		return got[:m]
+	}
+
+	t.Run("row group", func(t *testing.T) {
+		rows := makeSkipBoundsRows(0, 1000)
+		src := open(t, write(t, rows))
+
+		before := copyPathCounter.Load()
+		var out bytes.Buffer
+		w := NewGenericWriter[skipBoundsRow](&out, opts...)
+		if _, err := w.WriteRowGroup(src.RowGroups()[0]); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if copied := copyPathCounter.Load() - before; copied != 3 {
+			t.Fatalf("copied %d column chunks, want 3", copied)
+		}
+
+		got := statsLayouts(t, out.Bytes())
+		want := statsLayouts(t, write(t, rows))
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("statistics layout differs from a direct write:\n got: %+v\nwant: %+v", got, want)
+		}
+		for _, i := range []int{0, 2} { // blob and note
+			if got[i].HasColumnIndex || got[i].ChunkStats.MinValue != nil || got[i].ChunkStats.MaxValue != nil {
+				t.Fatalf("column %d retains bounds skipped by the writer: %+v", i, got[i])
+			}
+		}
+		if !reflect.DeepEqual(readRows(t, out.Bytes(), len(rows)), rows) {
+			t.Fatal("rows differ after copy")
+		}
+	})
+
+	t.Run("merge", func(t *testing.T) {
+		first := makeSkipBoundsRows(0, 500)
+		second := makeSkipBoundsRows(1000, 500)
+		f1 := open(t, write(t, first))
+		f2 := open(t, write(t, second))
+		merged, err := MergeRowGroups(
+			[]RowGroup{f1.RowGroups()[0], f2.RowGroups()[0]},
+			SortingRowGroupConfig(SortingColumns(Ascending("id"))),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		before := copyPathCounter.Load()
+		var out bytes.Buffer
+		w := NewGenericWriter[skipBoundsRow](&out, append(opts, MaxRowsPerRowGroup(500))...)
+		if _, err := w.WriteRowGroup(merged); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if copied := copyPathCounter.Load() - before; copied != 6 {
+			t.Fatalf("copied %d column chunks, want 6", copied)
+		}
+		if !reflect.DeepEqual(readRows(t, out.Bytes(), 1000), slices.Concat(first, second)) {
+			t.Fatal("merged rows differ")
+		}
+	})
 }

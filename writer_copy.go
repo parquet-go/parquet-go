@@ -294,18 +294,21 @@ func boundsLayoutMatches(dst *ColumnWriter, src *FileColumnChunk) bool {
 }
 
 // pageStatisticsLayoutMatches reports whether the source chunk's data page
-// headers carry statistics exactly when the destination column would write
-// them (DataPageStatistics enabled and the column not listed in
-// SkipPageStatistics). The page headers are copied verbatim, so a mismatch
-// would either drop statistics the writer was configured to write or retain
-// statistics it was configured to skip.
+// headers carry statistics and the destination column writes them
+// (DataPageStatistics enabled and the column not listed in
+// SkipPageStatistics). The page headers are copied verbatim, so copying in any
+// other case could drop statistics the writer was configured to write or
+// retain statistics it was configured to skip.
+//
+// A header whose statistics are all zero is ambiguous: it is what a writer
+// skipping page statistics produces, but also what a writer recording them
+// produces for a page of empty byte arrays with no nulls, whose later pages
+// may still carry min/max values. Such chunks are always demoted, so sources
+// written with skipped page statistics take the re-encode path.
 //
 // Only the first data page header is inspected: writers apply the page
 // statistics setting per column, so it is uniform across a chunk's pages, and
-// reading every header would cost one read per page on remote storage. A
-// header whose statistics are all zero is ambiguous when the destination
-// writes statistics (e.g. a page of empty strings with no nulls), so the chunk
-// is conservatively demoted in that case.
+// reading every header would cost one read per page on remote storage.
 func pageStatisticsLayoutMatches(dst *ColumnWriter, src *FileColumnChunk) bool {
 	meta := &src.chunk.MetaData
 	length := meta.TotalCompressedSize
@@ -339,7 +342,7 @@ func pageStatisticsLayoutMatches(dst *ColumnWriter, src *FileColumnChunk) bool {
 	hasStats := stats.NullCount != 0 || stats.DistinctCount != 0 ||
 		stats.MinValue != nil || stats.MaxValue != nil ||
 		stats.Min != nil || stats.Max != nil
-	return hasStats == dst.writePageStats
+	return hasStats && dst.writePageStats
 }
 
 // encodingStatsMatch reports whether every page recorded in the source encoding

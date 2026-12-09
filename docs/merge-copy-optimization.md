@@ -124,9 +124,13 @@ Demotions required to preserve the invariant:
   `SkipPageStatistics`, and `SkipPageBounds` configuration would produce for the
   column: a source missing stats the writer would write is demoted (respect the
   config rather than silently dropping stats), and so is a source carrying stats
-  the writer was told to skip. When both skip the same stats, the copy proceeds.
-  Page header statistics are checked on the first data page only (the setting is
-  per column, and reading every header would cost one read per page). The
+  the writer was told to skip. When both skip the same bounds, the copy
+  proceeds. Page header statistics are checked on the first data page only (the
+  setting is per column, and reading every header would cost one read per page).
+  A header with all-zero statistics is ambiguous (skipped statistics look the
+  same as a page of empty strings with no nulls, whose later pages may carry
+  min/max), so such chunks always demote; sources written with skipped page
+  statistics therefore take the re-encode path. The
   deprecated chunk `Min`/`Max` fields are normalized to the writer's
   `DeprecatedDataPageStatistics` setting rather than demoting.
 
