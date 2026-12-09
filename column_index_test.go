@@ -549,6 +549,9 @@ func TestFixedLenByteArrayColumnIndexResetMissingBounds(t *testing.T) {
 // boundary order, including when an entire row group is null.
 func TestColumnIndexNullPages(t *testing.T) {
 	for _, kind := range skipPageBoundsKinds {
+		if !kind.optional {
+			continue
+		}
 		t.Run(kind.name, func(t *testing.T) {
 			for _, test := range []struct {
 				name  string
