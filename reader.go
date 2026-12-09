@@ -16,8 +16,8 @@ import (
 type GenericReader[T any] struct {
 	base Reader
 	read readFunc[T]
-	// iterHold retains rows Iter has already pulled and not yet yielded.
-	// It is nil unless an iteration stopped in the middle of a batch.
+	// iterHold retains an interrupted Iter batch or raw rows remaining
+	// after a reconstruction error.
 	iterHold *iterHold[T]
 }
 
@@ -138,8 +138,17 @@ func (r *GenericReader[T]) ReadRows(rows []Row) (int, error) {
 	if r.base.openErr != nil {
 		return 0, r.base.openErr
 	}
-	if r.iterHold != nil {
-		return 0, errIterRowsBuffered
+	if hold := r.iterHold; hold != nil {
+		if hold.raw == nil {
+			return 0, errIterRowsBuffered
+		}
+		n := copy(rows, hold.raw)
+		hold.raw = hold.raw[n:]
+		if len(hold.raw) != 0 {
+			return n, nil
+		}
+		r.iterHold = hold.next
+		return n, hold.err
 	}
 	return r.base.ReadRows(rows)
 }
@@ -201,6 +210,12 @@ func (r *GenericReader[T]) readRows(rows []T) (int, error) {
 
 			for i, row := range r.base.rowbuf[:n] {
 				if err2 := schema.Reconstruct(&rows[nTotal+i], row); err2 != nil {
+					// The source may be forward-only. Keep its unread suffix and
+					// batch error until the caller consumes them, before another
+					// source read can invalidate these borrowed rows.
+					if i+1 < n || err != nil {
+						r.iterHold = &iterHold[T]{raw: r.base.rowbuf[i+1 : n], err: err}
+					}
 					return nTotal + i, err2
 				}
 			}

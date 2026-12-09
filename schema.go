@@ -31,16 +31,12 @@ import (
 // be passed by referenced after being created because their internal state
 // contains synchronization primitives that are not safe to copy.
 type Schema struct {
-	name  string
-	root  Node
-	funcs onceValue[schemaFuncs]
-	state onceValue[schemaState]
-	cache onceValue[schemaCache]
-}
-
-type schemaFuncs struct {
-	deconstruct deconstructFunc
-	reconstruct reconstructFunc
+	name        string
+	root        Node
+	deconstruct onceValue[deconstructFunc]
+	reconstruct onceValue[reconstructFunc]
+	state       onceValue[schemaState]
+	cache       onceValue[schemaCache]
 }
 
 type schemaState struct {
@@ -242,7 +238,7 @@ func dereference(t reflect.Type) reflect.Type {
 
 func makeDeconstructFunc(node Node) (deconstruct deconstructFunc) {
 	if schema, _ := node.(*Schema); schema != nil {
-		return schema.lazyLoadFuncs().deconstruct
+		return *schema.lazyLoadDeconstructFunc()
 	}
 	if !node.Leaf() {
 		_, deconstruct = deconstructFuncOf(0, node)
@@ -252,7 +248,7 @@ func makeDeconstructFunc(node Node) (deconstruct deconstructFunc) {
 
 func makeReconstructFunc(node Node) (reconstruct reconstructFunc) {
 	if schema, _ := node.(*Schema); schema != nil {
-		return schema.lazyLoadFuncs().reconstruct
+		return *schema.lazyLoadReconstructFunc()
 	}
 	if !node.Leaf() {
 		name := ""
@@ -264,12 +260,17 @@ func makeReconstructFunc(node Node) (reconstruct reconstructFunc) {
 	return reconstruct
 }
 
-func (s *Schema) lazyLoadFuncs() *schemaFuncs {
-	return s.funcs.load(func() *schemaFuncs {
-		return &schemaFuncs{
-			deconstruct: makeDeconstructFunc(s.root),
-			reconstruct: makeReconstructFunc(s.root),
-		}
+func (s *Schema) lazyLoadDeconstructFunc() *deconstructFunc {
+	return s.deconstruct.load(func() *deconstructFunc {
+		f := makeDeconstructFunc(s.root)
+		return &f
+	})
+}
+
+func (s *Schema) lazyLoadReconstructFunc() *reconstructFunc {
+	return s.reconstruct.load(func() *reconstructFunc {
+		f := makeReconstructFunc(s.root)
+		return &f
 	})
 }
 
@@ -349,7 +350,7 @@ func (s *Schema) GoType() reflect.Type { return s.root.GoType() }
 // parquet schema.
 func (s *Schema) Deconstruct(row Row, value any) Row {
 	state := s.lazyLoadState()
-	funcs := s.lazyLoadFuncs()
+	deconstruct := s.lazyLoadDeconstructFunc()
 	columns := make([][]Value, len(state.columns))
 	values := make([]Value, len(state.columns))
 
@@ -365,7 +366,7 @@ func (s *Schema) Deconstruct(row Row, value any) Row {
 		}
 		v = v.Elem()
 	}
-	funcs.deconstruct(columns, columnLevels{}, v)
+	(*deconstruct)(columns, columnLevels{}, v)
 	return appendRow(row, columns)
 }
 
@@ -397,7 +398,7 @@ func (s *Schema) Reconstruct(value any, row Row) error {
 	b := acquireValuesSliceBuffer()
 
 	state := s.lazyLoadState()
-	funcs := s.lazyLoadFuncs()
+	reconstruct := s.lazyLoadReconstructFunc()
 	columns := b.reserve(len(state.columns))
 	// Missing columns must not reuse values left in the pooled buffer.
 	clear(columns)
@@ -408,7 +409,7 @@ func (s *Schema) Reconstruct(value any, row Row) error {
 		return true
 	})
 	// we avoid the defer penalty by releasing b manually
-	err := funcs.reconstruct(v, columnLevels{}, columns)
+	err := (*reconstruct)(v, columnLevels{}, columns)
 	b.release()
 	return err
 }

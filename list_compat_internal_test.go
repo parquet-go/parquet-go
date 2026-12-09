@@ -2,11 +2,19 @@ package parquet
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"io"
+	"math"
+	"math/big"
 	"os"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/parquet-go/parquet-go/variant"
 )
 
 func TestListLogicalElementRules(t *testing.T) {
@@ -631,7 +639,7 @@ func TestReadNestedMapValues(t *testing.T) {
 	wantAny := []any{
 		obj{
 			"lists":   obj{"a": []any{int32(1), nil, int32(2)}, "b": []any{}},
-			"maps":    obj{"a": obj{"x": p(1), "y": p(2)}, "b": obj{}},
+			"maps":    obj{"a": obj{"x": int32(1), "y": int32(2)}, "b": obj{}},
 			"structs": obj{"a": obj{"values": []any{int32(3), nil, int32(4)}}, "b": obj{"values": []any{}}},
 		},
 		obj{"lists": obj{"c": nil}, "maps": obj{"c": nil}, "structs": obj{"c": nil, "d": obj{"values": nil}}},
@@ -1080,5 +1088,536 @@ func TestConvertMissingFieldInNonComparableList(t *testing.T) {
 	want := []Row{{Int32Value(0).Level(0, 1, 0)}}
 	if !reflect.DeepEqual(rows, want) {
 		t.Fatalf("got %v, want %v", rows, want)
+	}
+}
+
+func TestReadMapLogicalValues(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		node  Node
+		value Value
+		want  any
+	}{
+		{"enum", Enum(), ByteArrayValue([]byte("blue")), "blue"},
+		{"binary", Leaf(ByteArrayType), ByteArrayValue([]byte("bytes")), "bytes"},
+		{"fixed", Leaf(FixedLenByteArrayType(3)), FixedLenByteArrayValue([]byte{1, 2, 3}), []byte{1, 2, 3}},
+		{"uint32", Uint(32), Int32Value(-1), uint32(math.MaxUint32)},
+		{"decimal32", Decimal(2, 9, Int32Type), Int32Value(125), float32(1.25)},
+		{"decimal64", Decimal(2, 18, Int64Type), Int64Value(125), float64(1.25)},
+		{"decimal bytes", Decimal(2, 4, ByteArrayType), ByteArrayValue([]byte{0, 125}), new(big.Float).SetPrec(192).SetFloat64(1.25)},
+		{"decimal fixed", Decimal(2, 4, FixedLenByteArrayType(2)), FixedLenByteArrayValue([]byte{255, 131}), new(big.Float).SetPrec(192).SetFloat64(-1.25)},
+		{"json", JSON(), ByteArrayValue([]byte(`{"name":"alice","n":1}`)), map[string]any{"name": "alice", "n": float64(1)}},
+		{"json null", JSON(), ByteArrayValue([]byte(`null`)), nil},
+		{"comma field", Group{"full,name": String()}, ByteArrayValue([]byte("alice")), map[string]any{"full,name": "alice"}},
+		{"optional comma field", Optional(Group{"full,name": String()}), ByteArrayValue([]byte("alice")), map[string]any{"full,name": "alice"}},
+		{"escaped field", Group{"full\\name": String()}, ByteArrayValue([]byte("alice")), map[string]any{"full\\name": "alice"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := Group{"m": Map(String(), test.node), "v": test.node}
+			mapLevel, topLevel := 1, 0
+			if test.node.Optional() {
+				mapLevel++
+				topLevel++
+			}
+			f := writeTestFile(t, root, []Row{{
+				NullValue().Level(0, 0, 0),
+				NullValue().Level(0, 0, 1),
+				test.value.Level(0, topLevel, 2),
+			}, {
+				ByteArrayValue([]byte("key")).Level(0, 1, 0),
+				test.value.Level(0, mapLevel, 1),
+				test.value.Level(0, topLevel, 2),
+			}})
+			equal := func(got any) bool {
+				if want, ok := test.want.(*big.Float); ok {
+					n, ok := got.(*big.Float)
+					return ok && n.Cmp(want) == 0
+				}
+				return reflect.DeepEqual(got, test.want)
+			}
+			defer func() {
+				if v := recover(); v != nil {
+					t.Errorf("logical map values: reconstruction panicked: %v", v)
+				}
+			}()
+			for _, got := range [][]any{readGeneric[any](t, f), readClassic[any](t, f)} {
+				if empty := got[0].(map[string]any)["m"].(map[string]any); len(empty) != 0 {
+					t.Errorf("logical map values: empty map has entries: %#v", empty)
+				}
+				row := got[1].(map[string]any)
+				m := row["m"].(map[string]any)
+				if !equal(m["key"]) || !equal(row["v"]) {
+					t.Errorf("logical map values: map=%#v, top-level=%#v, want %#v", m["key"], row["v"], test.want)
+				}
+			}
+		})
+	}
+}
+
+func TestReadMapJSONValueAfterError(t *testing.T) {
+	root := Group{"m": Map(String(), JSON()), "z": String()}
+	good := Row{
+		ByteArrayValue([]byte("good")).Level(0, 1, 0),
+		ByteArrayValue([]byte(`{"n":1}`)).Level(0, 1, 1),
+	}
+	small := Row{
+		ByteArrayValue([]byte("next")).Level(0, 1, 0),
+		ByteArrayValue([]byte(`{}`)).Level(0, 1, 1),
+		ByteArrayValue([]byte("current")).Level(0, 0, 2),
+	}
+	want := map[string]any{"m": map[string]any{"next": map[string]any{}}, "z": "current"}
+	for _, invalid := range []string{"", "{", `{"n":1`, `{"n":1}x`, `{"n":1}{}`} {
+		t.Run(invalid, func(t *testing.T) {
+			bad := Row{good[0], ByteArrayValue([]byte("bad")).Level(1, 1, 0), good[1], ByteArrayValue([]byte(invalid)).Level(1, 1, 1), small[2]}
+			f := writeTestFile(t, root, []Row{bad, small})
+			r := NewGenericReader[any](f)
+			defer r.Close()
+			batch := make([]any, 1)
+			if n, err := r.Read(batch); n != 0 || err == nil || err == io.EOF {
+				t.Fatalf("invalid JSON map value: n=%d err=%v", n, err)
+			}
+			retained := batch[0]
+			partial := map[string]any{}
+			if !reflect.DeepEqual(retained, partial) {
+				t.Errorf("partial map: got %#v, want %#v", retained, partial)
+			}
+			if n, err := r.Read(batch); n != 1 || (err != nil && err != io.EOF) {
+				t.Fatalf("read after error: n=%d err=%v", n, err)
+			}
+			if !reflect.DeepEqual(batch[0], want) || !reflect.DeepEqual(retained, partial) {
+				t.Errorf("maps after error: got %#v, retained %#v", batch[0], retained)
+			}
+			// Reuse the same schema and destination after an error, then omit
+			// a later required column. Pooled scratch must not fill it in.
+			for range 2 {
+				if err := f.Schema().Reconstruct(&batch[0], bad); err == nil {
+					t.Fatal("invalid JSON map value was accepted")
+				}
+				if err := f.Schema().Reconstruct(&batch[0], small); err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(batch[0], want) {
+					t.Errorf("reconstruct after error: got %#v, want %#v", batch[0], want)
+				}
+				if err := f.Schema().Reconstruct(&batch[0], small[:2]); err == nil || !strings.Contains(err.Error(), "no values found") {
+					t.Errorf("missing later column: got %#v, error %v", batch[0], err)
+				}
+			}
+		})
+	}
+}
+
+func TestReadMapVariantValues(t *testing.T) {
+	shredded, err := ShreddedVariant(String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	shreddedObject, err := ShreddedVariant(Group{"name": String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, node := range map[string]Node{"unshredded": Variant(), "shredded": shredded, "shredded object": shreddedObject} {
+		t.Run(name, func(t *testing.T) {
+			want := []any{"hello", map[string]any{"name": "alice"}, map[string]any{"name": "alice", "other": "extra"}, []byte{1, 2}, nil}
+			rows := make([]Row, len(want))
+			for i, value := range want {
+				metadata, data, err := variant.Marshal(value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				row := Row{ByteArrayValue([]byte("key")).Level(0, 1, 0), ByteArrayValue(metadata).Level(0, 1, 1)}
+				if name == "shredded object" {
+					if object, ok := value.(map[string]any); ok {
+						if extra, ok := object["other"]; ok {
+							metadata, data, err = variant.Marshal(map[string]any{"other": extra})
+							if err != nil {
+								t.Fatal(err)
+							}
+							row[1] = ByteArrayValue(metadata).Level(0, 1, 1)
+							row = append(row, ByteArrayValue(data).Level(0, 2, 2))
+						} else {
+							row = append(row, NullValue().Level(0, 1, 2))
+						}
+						row = append(row, NullValue().Level(0, 2, 3), ByteArrayValue([]byte(object["name"].(string))).Level(0, 3, 4))
+					} else {
+						row = append(row, ByteArrayValue(data).Level(0, 2, 2), NullValue().Level(0, 1, 3), NullValue().Level(0, 1, 4))
+					}
+				} else if name == "shredded" {
+					if text, ok := value.(string); ok {
+						row = append(row, NullValue().Level(0, 1, 2), ByteArrayValue([]byte(text)).Level(0, 2, 3))
+					} else {
+						row = append(row, ByteArrayValue(data).Level(0, 2, 2), NullValue().Level(0, 1, 3))
+					}
+				} else {
+					row = append(row, ByteArrayValue(data).Level(0, 1, 2))
+				}
+				rows[i] = row
+				want[i] = map[string]any{"m": map[string]any{"key": value}}
+			}
+			file := writeTestFile(t, Group{"m": Map(String(), node)}, rows)
+			for _, got := range [][]any{readGeneric[any](t, file), readClassic[any](t, file)} {
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("variant map values: got %#v, want %#v", got, want)
+				}
+			}
+		})
+	}
+	t.Run("both variant values present", func(t *testing.T) {
+		metadata, data, err := variant.Marshal("one")
+		if err != nil {
+			t.Fatal(err)
+		}
+		file := writeTestFile(t, Group{"m": Map(String(), shredded)}, []Row{{
+			ByteArrayValue([]byte("key")).Level(0, 1, 0), ByteArrayValue(metadata).Level(0, 1, 1),
+			ByteArrayValue(data).Level(0, 2, 2), ByteArrayValue([]byte("two")).Level(0, 2, 3),
+		}})
+		reader := NewGenericReader[any](file)
+		defer reader.Close()
+		if n, err := reader.Read(make([]any, 1)); n != 0 || err == nil || err == io.EOF {
+			t.Fatalf("invalid variant value accepted: n=%d err=%v", n, err)
+		}
+	})
+	for _, extra := range []bool{false, true} {
+		t.Run(fmt.Sprintf("invalid column count/extra=%t", extra), func(t *testing.T) {
+			fields := Group{"metadata": Leaf(ByteArrayType)}
+			row := Row{ByteArrayValue([]byte("key")).Level(0, 1, 0), ByteArrayValue([]byte{0x11, 0, 0}).Level(0, 1, 1)}
+			if extra {
+				fields["value"], fields["zz_extra"] = Leaf(ByteArrayType), Int(32)
+				_, data, err := variant.Marshal("hello")
+				if err != nil {
+					t.Fatal(err)
+				}
+				row = append(row, ByteArrayValue(data).Level(0, 1, 2), Int32Value(10).Level(0, 1, 3))
+			}
+			file := writeTestFile(t, Group{"m": Map(String(), variantNode{fields})}, []Row{row})
+			reader := NewGenericReader[any](file)
+			defer reader.Close()
+			if n, err := reader.Read(make([]any, 1)); n != 0 || err == nil || err == io.EOF {
+				t.Fatalf("expected invalid variant schema error: n=%d err=%v", n, err)
+			}
+		})
+	}
+}
+
+func TestReadMapLargeKey(t *testing.T) {
+	var key [2048]byte
+	key[0], key[len(key)-1] = 'a', 'z'
+	file := writeTestFile(t, Group{"m": Map(Leaf(FixedLenByteArrayType(len(key))), Optional(Int(32)))}, []Row{{
+		FixedLenByteArrayValue(key[:]).Level(0, 1, 0), Int32Value(42).Level(0, 2, 1),
+	}})
+	var got struct {
+		M map[[2048]byte]any `parquet:"m"`
+	}
+	row := readAllRows(t, fileBytes(t, file))[0]
+	if err := file.Schema().Reconstruct(&got, row); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range row {
+		if value.Kind() == FixedLenByteArray {
+			for i := range value.ByteArray() {
+				value.ByteArray()[i] = 0
+			}
+		}
+	}
+	if !reflect.DeepEqual(got.M, map[[2048]byte]any{key: int32(42)}) {
+		t.Fatal("large map key or logical value changed")
+	}
+}
+
+func TestReadMapGroupKey(t *testing.T) {
+	for _, name := range []string{"a", "-", "escaped\\name", strings.Repeat(`\`, 1<<16)} {
+		file := writeTestFile(t, Group{"m": Map(Group{name: Int(32)}, Optional(Int(32)))}, []Row{{
+			Int32Value(1).Level(0, 1, 0), Int32Value(42).Level(0, 2, 1),
+		}})
+		keyValue, _, _ := mapKeyValue(file.Schema().Fields()[0])
+		keyType := fieldByName(keyValue, "key").GoType()
+		dst := reflect.New(reflect.StructOf([]reflect.StructField{{
+			Name: "M", Type: reflect.MapOf(keyType, reflect.TypeFor[any]()), Tag: `parquet:"m"`,
+		}}))
+		row := readAllRows(t, fileBytes(t, file))[0]
+		wantKey := int64(1)
+		if name == "-" {
+			// Keep the existing ignored Go-key field without shifting values
+			// into the key column when compiling the value decoder.
+			wantKey = 0
+		}
+		for range 2 {
+			if err := file.Schema().Reconstruct(dst.Interface(), row); err != nil {
+				t.Fatal(err)
+			}
+			m := dst.Elem().Field(0)
+			keys := m.MapKeys()
+			if len(keys) != 1 || keys[0].Field(0).Int() != wantKey || m.MapIndex(keys[0]).Interface() != int32(42) {
+				t.Fatal("group map key or logical value changed")
+			}
+		}
+	}
+}
+
+func TestReadMapWideValues(t *testing.T) {
+	// Include the key and value group in the decoder's node count.
+	for _, width := range []int{0, 1024 - 2, 1024 - 1, MaxColumnIndex - 1} {
+		t.Run(fmt.Sprint(width), func(t *testing.T) {
+			value := make(Group, width)
+			wantValue := make(map[string]any, width)
+			row := Row{ByteArrayValue([]byte("key")).Level(0, 1, 0)}
+			for i := range width {
+				name := fmt.Sprintf("f%05d", i)
+				value[name], wantValue[name] = Int(32), int32(i)
+				row = append(row, Int32Value(int32(i)).Level(0, 1, i+1))
+			}
+			root := Group{"m": Map(String(), value)}
+			var got []any
+			if width == MaxColumnIndex-1 {
+				// Exercise the largest column count accepted by OpenFile.
+				// Only the parsed schema is needed to reconstruct this row.
+				file := writeTestFile(t, root, nil)
+				got = make([]any, 2)
+				for i := range got {
+					if err := file.Schema().Reconstruct(&got[i], row); err != nil {
+						t.Fatal(err)
+					}
+				}
+			} else {
+				file := writeTestFile(t, root, []Row{row, row})
+				got = readGeneric[any](t, file)
+			}
+			want := map[string]any{"m": map[string]any{"key": wantValue}}
+			for _, got := range got {
+				if !reflect.DeepEqual(got, want) {
+					t.Fatal("wide map value changed")
+				}
+			}
+		})
+	}
+}
+
+func TestReadMapConcreteValue(t *testing.T) {
+	type record struct {
+		M map[string]time.Duration `parquet:"m"`
+	}
+	file := writeTestFile(t, Group{"m": Map(String(), Time(Microsecond))}, []Row{{
+		ByteArrayValue([]byte("key")).Level(0, 1, 0), Int64Value(10).Level(0, 1, 1),
+	}})
+	reader := NewGenericReader[record](file, file.Schema())
+	defer reader.Close()
+	rows := make([]record, 1)
+	if n, err := reader.Read(rows); n != 1 || (err != nil && err != io.EOF) {
+		t.Fatalf("read concrete map: n=%d err=%v", n, err)
+	}
+	// The untyped-value repair must not newly apply TIME's duration scaling
+	// to concrete elements reconstructed with an explicit file schema.
+	if !reflect.DeepEqual(rows[0].M, map[string]time.Duration{"key": 10}) {
+		t.Fatalf("concrete map value changed: %#v", rows[0].M)
+	}
+}
+
+// Forward-only Rows are supported by RowSeeker. Decoding a buffered row must
+// not require rewinding this source to recover the rest of the batch.
+type mapValueRowGroup struct {
+	RowGroup
+	sourceError bool
+}
+
+func (g mapValueRowGroup) Rows() Rows {
+	return &mapValueRows{Rows: g.RowGroup.Rows(), sourceError: g.sourceError}
+}
+
+type mapValueRows struct {
+	Rows
+	position    int64
+	sourceError bool
+}
+
+func (r *mapValueRows) ReadRows(rows []Row) (int, error) {
+	n, err := r.Rows.ReadRows(rows)
+	r.position += int64(n)
+	if r.sourceError && n > 0 {
+		r.sourceError = false
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
+func (r *mapValueRows) SeekToRow(index int64) error {
+	if index < r.position {
+		return errors.New("cannot seek backward")
+	}
+	if err := r.Rows.SeekToRow(index); err != nil {
+		return err
+	}
+	r.position = index
+	return nil
+}
+
+func TestReadMapValueBatchAfterError(t *testing.T) {
+	for _, kind := range []string{"JSON", "VARIANT"} {
+		var node Node = JSON()
+		var metadata []byte
+		values := [][]byte{[]byte(`"first"`), []byte(`"last"`)}
+		invalid := []byte(`[1,]`)
+		if kind == "VARIANT" {
+			node = Variant()
+			for i, text := range []string{"first", "last"} {
+				var err error
+				metadata, values[i], err = variant.Marshal(text)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			invalid = []byte{3}
+		}
+		for _, badRows := range [][]int{{0}, {1}, {2}, {0, 1}, {0, 2}} {
+			badAt := badRows[0]
+			rows := make([]Row, 3)
+			for i := range rows {
+				data := values[1]
+				if slices.Contains(badRows, i) {
+					data = invalid
+				} else if i < badAt {
+					data = values[0]
+				}
+				row := Row{ByteArrayValue([]byte("key")).Level(0, 1, 0)}
+				if kind == "VARIANT" {
+					row = append(row, ByteArrayValue(metadata).Level(0, 1, 1))
+				}
+				rows[i] = append(row, ByteArrayValue(data).Level(0, 1, len(row)))
+			}
+			file := writeTestFile(t, Group{"m": Map(String(), node)}, rows)
+			var want []any
+			for i := range rows {
+				if slices.Contains(badRows, i) {
+					continue
+				}
+				text := "first"
+				if i > badAt {
+					text = "last"
+				}
+				want = append(want, map[string]any{"m": map[string]any{"key": text}})
+			}
+			for _, mode := range []string{"Read1", "Read3", "Classic", "Resize", "SmallThenLarge", "Iter", "IterBreak", "IterBreakFailedSeek", "IterBreakRaw", "Raw", "RawAlternate", "FailedSeek", "Reset", "Seek", "Close", "SourceError"} {
+				t.Run(fmt.Sprintf("%s/bad=%v/%s", kind, badRows, mode), func(t *testing.T) {
+					r := NewGenericRowGroupReader[any](mapValueRowGroup{file.RowGroups()[0], mode == "SourceError"})
+					defer r.Close()
+					read := r.Read
+					if mode == "Classic" {
+						classic := NewReader(file)
+						defer classic.Close()
+						read = func(rows []any) (int, error) {
+							if err := classic.Read(&rows[0]); err != nil {
+								return 0, err
+							}
+							return 1, nil
+						}
+					}
+					var got []any
+					decodeErrors, sourceErrors := 0, 0
+					observe := func(err error) {
+						if err != nil && err != io.EOF {
+							if errors.Is(err, io.ErrUnexpectedEOF) {
+								sourceErrors++
+							} else {
+								decodeErrors++
+							}
+						}
+					}
+					if strings.HasPrefix(mode, "Iter") {
+						for call := range 3 {
+							for row, err := range r.Iter() {
+								if err != nil {
+									observe(err)
+									continue
+								}
+								got = append(got, row)
+								if mode != "Iter" && call == 0 {
+									break
+								}
+							}
+							if call == 0 && mode == "IterBreakFailedSeek" {
+								if err := r.SeekToRow(0); err == nil {
+									t.Fatal("backward seek succeeded")
+								}
+							}
+							if call == 0 && mode == "IterBreakRaw" && badAt == 1 {
+								if n, err := r.ReadRows(make([]Row, 1)); n != 0 || !errors.Is(err, errIterRowsBuffered) {
+									t.Fatalf("decoded iteration hold: n=%d err=%v", n, err)
+								}
+							}
+						}
+					} else {
+						batch := make([]any, 3)
+						if mode == "Read1" || mode == "SmallThenLarge" || mode == "Classic" {
+							batch = batch[:1]
+						}
+						for call := range 7 {
+							if call == 1 && mode == "Resize" {
+								batch = batch[:1]
+							} else if (call == 1 && mode == "SmallThenLarge") || (call == 2 && mode == "Resize") {
+								batch = make([]any, 8)
+							}
+							n, err := read(batch)
+							got = append(got, batch[:n]...)
+							observe(err)
+							if call == 0 && (mode == "Raw" || mode == "RawAlternate") {
+								var raw [3]Row
+								rawBatch := raw[:]
+								if mode == "RawAlternate" {
+									rawBatch = raw[:1]
+								}
+								n, err := r.ReadRows(rawBatch)
+								observe(err)
+								if n != min(len(rawBatch), 2-badAt) {
+									t.Errorf("raw suffix: got %d rows, want %d", n, min(len(rawBatch), 2-badAt))
+								}
+								for _, row := range raw[:n] {
+									var value any
+									if err := file.Schema().Reconstruct(&value, row); err != nil {
+										observe(err)
+										continue
+									}
+									got = append(got, value)
+								}
+							}
+							if call == 0 && mode == "FailedSeek" {
+								if err := r.SeekToRow(0); err == nil {
+									t.Fatal("backward seek succeeded")
+								}
+							}
+							if call == 0 && mode == "Reset" {
+								r.Reset()
+								got = nil
+								decodeErrors = 0
+							}
+							if call == 0 && mode == "Close" {
+								if err := r.Close(); err != nil {
+									t.Fatal(err)
+								}
+								if n, err := read(batch); n != 0 || err == nil {
+									t.Fatalf("closed reader: n=%d err=%v", n, err)
+								}
+								break
+							}
+							if call == 0 && mode == "Seek" {
+								if err := r.SeekToRow(3); err != nil {
+									t.Fatal(err)
+								}
+							}
+							if err == io.EOF {
+								break
+							}
+						}
+					}
+					expected := want
+					wantErrors := len(badRows)
+					if mode == "Seek" || mode == "Close" {
+						expected = want[:badAt]
+						wantErrors = 1
+					}
+					if !slices.EqualFunc(got, expected, reflect.DeepEqual) || decodeErrors != wantErrors || (mode == "SourceError" && sourceErrors != 1) {
+						t.Errorf("map batch recovery: got %#v, want %#v, decoding errors=%d source errors=%d", got, expected, decodeErrors, sourceErrors)
+					}
+				})
+			}
+		}
 	}
 }
