@@ -1317,10 +1317,7 @@ func TestOptimisticFileReaderAt(t *testing.T) {
 				r := &optimisticFileReaderAt{
 					reader: readerAtFunc(func(p []byte, off int64) (int, error) {
 						calls++
-						n := tt.readN
-						if n > len(p) {
-							n = len(p)
-						}
+						n := min(tt.readN, len(p))
 						for i := range n {
 							p[i] = 'Q'
 						}
