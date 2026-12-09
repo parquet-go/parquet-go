@@ -306,6 +306,8 @@ func (f multiBloomFilter) Check(v Value) (bool, error) {
 			if ok, err := b.Check(v); ok || err != nil {
 				return ok, err
 			}
+		} else {
+			return true, nil
 		}
 	}
 	return false, nil
