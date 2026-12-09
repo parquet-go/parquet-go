@@ -1220,11 +1220,11 @@ message firstAndLastName {
 }
 
 
-Row group 0:  count: 3  109.67 B records  start: 4  total(compressed): 329 B total(uncompressed):305 B
+Row group 0:  count: 3  111.67 B records  start: 4  total(compressed): 335 B total(uncompressed):311 B
 --------------------------------------------------------------------------------
             type      encodings count     avg size   nulls   min / max
-first_name  BINARY    Z _ R     3         38.67 B    0       "Han" / "Luke"
-last_name   BINARY    Z   D     3         71.00 B    0       "Skywalker" / "Solo"
+first_name  BINARY    Z _ R     3         39.33 B    0       "Han" / "Luke"
+last_name   BINARY    Z   D     3         72.33 B    0       "Skywalker" / "Solo"
 
 
 Column: first_name
@@ -1262,11 +1262,11 @@ message firstAndLastName {
 }
 
 
-Row group 0:  count: 3  114.67 B records  start: 4  total(compressed): 344 B total(uncompressed):320 B
+Row group 0:  count: 3  116.67 B records  start: 4  total(compressed): 350 B total(uncompressed):326 B
 --------------------------------------------------------------------------------
             type      encodings count     avg size   nulls   min / max
-first_name  BINARY    Z _ R     3         40.33 B    0       "Han" / "Luke"
-last_name   BINARY    Z   D     3         74.33 B    0       "Skywalker" / "Solo"
+first_name  BINARY    Z _ R     3         41.00 B    0       "Han" / "Luke"
+last_name   BINARY    Z   D     3         75.67 B    0       "Skywalker" / "Solo"
 
 
 Column: first_name
@@ -1313,12 +1313,12 @@ message timeseries {
 }
 
 
-Row group 0:  count: 10  128.70 B records  start: 4  total(compressed): 1.257 kB total(uncompressed):1.331 kB
+Row group 0:  count: 10  130.70 B records  start: 4  total(compressed): 1.276 kB total(uncompressed):1.351 kB
 --------------------------------------------------------------------------------
            type      encodings count     avg size   nulls   min / max
-name       BINARY    G _ R     10        34.40 B    0       "http_request_total" / "http_request_total"
-timestamp  INT64     G   D     10        47.50 B    0       "1639444033" / "1639444144"
-value      DOUBLE    G   _     10        46.80 B    0       "-0.0" / "100.0"
+name       BINARY    G _ R     10        34.80 B    0       "http_request_total" / "http_request_total"
+timestamp  INT64     G   D     10        48.30 B    0       "1639444033" / "1639444144"
+value      DOUBLE    G   _     10        47.60 B    0       "-0.0" / "100.0"
 
 
 Column: name
@@ -1389,13 +1389,13 @@ message AddressBook {
 }
 
 
-Row group 0:  count: 2  387.00 B records  start: 4  total(compressed): 774 B total(uncompressed):697 B
+Row group 0:  count: 2  391.00 B records  start: 4  total(compressed): 782 B total(uncompressed):705 B
 --------------------------------------------------------------------------------
                       type      encodings count     avg size   nulls   min / max
-owner                 BINARY    Z         2         71.00 B    0       "A. Nonymous" / "Julien Le Dem"
-ownerPhoneNumbers     BINARY    G         3         81.00 B    1       "555 123 4567" / "555 666 1337"
-contacts.name         BINARY    _         3         70.67 B    1       "Chris Aniszczyk" / "Dmitriy Ryaboy"
-contacts.phoneNumber  BINARY    Z         3         59.00 B    2       "555 987 6543" / "555 987 6543"
+owner                 BINARY    Z         2         72.00 B    0       "A. Nonymous" / "Julien Le Dem"
+ownerPhoneNumbers     BINARY    G         3         81.67 B    1       "555 123 4567" / "555 666 1337"
+contacts.name         BINARY    _         3         71.33 B    1       "Chris Aniszczyk" / "Dmitriy Ryaboy"
+contacts.phoneNumber  BINARY    Z         3         59.67 B    2       "555 987 6543" / "555 987 6543"
 
 
 Column: owner
@@ -1468,13 +1468,13 @@ message AddressBook {
 }
 
 
-Row group 0:  count: 2  380.50 B records  start: 4  total(compressed): 761 B total(uncompressed):684 B
+Row group 0:  count: 2  384.50 B records  start: 4  total(compressed): 769 B total(uncompressed):692 B
 --------------------------------------------------------------------------------
                       type      encodings count     avg size   nulls   min / max
-owner                 BINARY    Z         2         73.50 B    0       "A. Nonymous" / "Julien Le Dem"
-ownerPhoneNumbers     BINARY    G         3         78.67 B    1       "555 123 4567" / "555 666 1337"
-contacts.name         BINARY    _         3         68.67 B    1       "Chris Aniszczyk" / "Dmitriy Ryaboy"
-contacts.phoneNumber  BINARY    Z         3         57.33 B    2       "555 987 6543" / "555 987 6543"
+owner                 BINARY    Z         2         74.50 B    0       "A. Nonymous" / "Julien Le Dem"
+ownerPhoneNumbers     BINARY    G         3         79.33 B    1       "555 123 4567" / "555 666 1337"
+contacts.name         BINARY    _         3         69.33 B    1       "Chris Aniszczyk" / "Dmitriy Ryaboy"
+contacts.phoneNumber  BINARY    Z         3         58.00 B    2       "555 987 6543" / "555 987 6543"
 
 
 Column: owner
@@ -1523,11 +1523,11 @@ message event {
 }
 
 
-Row group 0:  count: 2  102.00 B records  start: 4  total(compressed): 204 B total(uncompressed):204 B
+Row group 0:  count: 2  104.00 B records  start: 4  total(compressed): 208 B total(uncompressed):208 B
 --------------------------------------------------------------------------------
        type      encodings count     avg size   nulls   min / max
-name   BINARY    _ _ R     2         60.50 B    0       "customer1" / "customer2"
-value  DOUBLE    _   _     2         41.50 B    0       "1.0" / "42.0"
+name   BINARY    _ _ R     2         61.50 B    0       "customer1" / "customer2"
+value  DOUBLE    _   _     2         42.50 B    0       "1.0" / "42.0"
 
 
 Column: name
@@ -1563,12 +1563,12 @@ message timeseriesNoEncoding {
 }
 
 
-Row group 0:  count: 1  295.00 B records  start: 4  total(compressed): 295 B total(uncompressed):295 B
+Row group 0:  count: 1  301.00 B records  start: 4  total(compressed): 301 B total(uncompressed):301 B
 --------------------------------------------------------------------------------
            type      encodings count     avg size   nulls   min / max
-name       BINARY    _         1         135.00 B   0       "http_request_total" / "http_request_total"
-timestamp  INT64     _   _     1         80.00 B    0       "1639444033" / "1639444033"
-value      DOUBLE    _   _     1         80.00 B    0       "100.0" / "100.0"
+name       BINARY    _         1         137.00 B   0       "http_request_total" / "http_request_total"
+timestamp  INT64     _   _     1         82.00 B    0       "1639444033" / "1639444033"
+value      DOUBLE    _   _     1         82.00 B    0       "100.0" / "100.0"
 
 
 Column: name
@@ -1610,12 +1610,12 @@ message timeseriesNoEncoding {
 }
 
 
-Row group 0:  count: 1  294.00 B records  start: 4  total(compressed): 294 B total(uncompressed):294 B
+Row group 0:  count: 1  300.00 B records  start: 4  total(compressed): 300 B total(uncompressed):300 B
 --------------------------------------------------------------------------------
            type      encodings count     avg size   nulls   min / max
-name       BINARY    _   _     1         134.00 B   0       "http_request_total" / "http_request_total"
-timestamp  INT64     _   _     1         80.00 B    0       "1639444033" / "1639444033"
-value      DOUBLE    _   _     1         80.00 B    0       "100.0" / "100.0"
+name       BINARY    _   _     1         136.00 B   0       "http_request_total" / "http_request_total"
+timestamp  INT64     _   _     1         82.00 B    0       "1639444033" / "1639444033"
+value      DOUBLE    _   _     1         82.00 B    0       "100.0" / "100.0"
 
 
 Column: name
@@ -1661,12 +1661,12 @@ message timeseriesNoEncoding {
 }
 
 
-Row group 0:  count: 1  322.00 B records  start: 4  total(compressed): 322 B total(uncompressed):322 B
+Row group 0:  count: 1  328.00 B records  start: 4  total(compressed): 328 B total(uncompressed):328 B
 --------------------------------------------------------------------------------
            type      encodings count     avg size   nulls   min / max
-name       BINARY    _   D     1         140.00 B   0       "http_request_total" / "http_request_total"
-timestamp  INT64     _   D     1         81.00 B    0       "1639444033" / "1639444033"
-value      DOUBLE    _ _ R     1         101.00 B   0       "100.0" / "100.0"
+name       BINARY    _   D     1         142.00 B   0       "http_request_total" / "http_request_total"
+timestamp  INT64     _   D     1         83.00 B    0       "1639444033" / "1639444033"
+value      DOUBLE    _ _ R     1         103.00 B   0       "100.0" / "100.0"
 
 
 Column: name

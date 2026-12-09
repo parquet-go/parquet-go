@@ -163,6 +163,19 @@ type Statistics struct {
 	// arrays do not include a length prefix.
 	MaxValue []byte `thrift:"5"`
 	MinValue []byte `thrift:"6"`
+
+	// IsMaxValueExact is true when MaxValue is an actual value in the column,
+	// and false when MaxValue is a truncated bound. Unset (Valid == false) is
+	// a different state from false: older files and writers that omit the
+	// field must not be read as either exact or inexact.
+	//
+	// https://github.com/apache/parquet-format/blob/68cd231f6049546839e2a61093968e1d8d652a82/src/main/thrift/parquet.thrift#L306-L311
+	IsMaxValueExact thrift.Null[bool] `thrift:"7,optional"`
+
+	// IsMinValueExact is true when MinValue is an actual value in the column,
+	// and false when MinValue is a truncated bound. Unset is distinct from
+	// false, same as IsMaxValueExact.
+	IsMinValueExact thrift.Null[bool] `thrift:"8,optional"`
 }
 
 // Empty structs to use as logical type annotations.
