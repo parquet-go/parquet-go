@@ -3214,13 +3214,41 @@ func (c *ColumnWriter) makePageStatistics(page Page, minValue, maxValue Value) f
 	numNulls := page.NumNulls()
 	minValueBytes := minValue.Bytes()
 	maxValueBytes := maxValue.Bytes()
-	return format.Statistics{
+	stats := format.Statistics{
 		Min:       minValueBytes, // deprecated
 		Max:       maxValueBytes, // deprecated
 		NullCount: numNulls,
 		MinValue:  minValueBytes,
 		MaxValue:  maxValueBytes,
 	}
+	// Page.Bounds returns an actual value. The column index may later store a
+	// shorter prefix; these bytes are not that prefix. A missing value stays
+	// unset, and a NaN is not an ordered extreme (readers ignore a NaN min or
+	// max), so neither is marked exact.
+	if minValueBytes != nil {
+		setBoundExact(&stats.IsMinValueExact, c.columnType, minValue)
+	}
+	if maxValueBytes != nil {
+		setBoundExact(&stats.IsMaxValueExact, c.columnType, maxValue)
+	}
+	return stats
+}
+
+// setBoundExact marks flag true when v is an ordered extreme, and clears it
+// when v is NaN. False is reserved for a truncated bound, which this writer
+// does not produce.
+func setBoundExact(flag *thrift.Null[bool], typ Type, v Value) {
+	if statisticsBoundIsNaN(typ, v) {
+		flag.Reset()
+		return
+	}
+	*flag = thrift.New(true)
+}
+
+// statisticsBoundIsNaN reports a FLOAT, DOUBLE, or FLOAT16 NaN. Other types
+// share the fixed-length physical kind with FLOAT16, so the type is checked.
+func statisticsBoundIsNaN(typ Type, v Value) bool {
+	return isNaN(v) || float16ChunkBoundIsNaN(typ, v)
 }
 
 func (c *ColumnWriter) recordPageStats(headerSize int32, header *format.PageHeader, page Page, minValue, maxValue Value, pageHasBounds bool) {
@@ -3261,6 +3289,14 @@ func (c *ColumnWriter) recordPageStats(headerSize int32, header *format.PageHead
 				if c.writeDeprecatedStatistics {
 					c.columnChunk.MetaData.Statistics.Max = c.columnChunk.MetaData.Statistics.MaxValue
 				}
+				// Chunk bounds are the merged page bounds, not the truncated
+				// column index. Absent bytes stay unset; false would claim
+				// the bound was truncated.
+				if c.columnChunk.MetaData.Statistics.MaxValue == nil {
+					c.columnChunk.MetaData.Statistics.IsMaxValueExact.Reset()
+				} else {
+					setBoundExact(&c.columnChunk.MetaData.Statistics.IsMaxValueExact, c.columnType, maxValue)
+				}
 			}
 
 			if existingMinValue.isNull() || isNaN(existingMinValue) || float16ChunkBoundIsNaN(c.columnType, existingMinValue) || c.columnType.Compare(minValue, existingMinValue) < 0 {
@@ -3272,6 +3308,11 @@ func (c *ColumnWriter) recordPageStats(headerSize int32, header *format.PageHead
 				c.columnChunk.MetaData.Statistics.MinValue = minValue.AppendBytes(buf)
 				if c.writeDeprecatedStatistics {
 					c.columnChunk.MetaData.Statistics.Min = c.columnChunk.MetaData.Statistics.MinValue
+				}
+				if c.columnChunk.MetaData.Statistics.MinValue == nil {
+					c.columnChunk.MetaData.Statistics.IsMinValueExact.Reset()
+				} else {
+					setBoundExact(&c.columnChunk.MetaData.Statistics.IsMinValueExact, c.columnType, minValue)
 				}
 			}
 		}
