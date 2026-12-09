@@ -8,6 +8,8 @@ import (
 	"io"
 	"math"
 	"math/bits"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/parquet-go/parquet-go/encoding"
@@ -1130,6 +1132,12 @@ func (r *recordingReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	return r.reader.ReadAt(p, off)
 }
 
+// readerAtFunc is an io.ReaderAt backed by a function, used to simulate
+// readers that violate the io.ReaderAt contract.
+type readerAtFunc func(p []byte, off int64) (int, error)
+
+func (f readerAtFunc) ReadAt(p []byte, off int64) (int, error) { return f(p, off) }
+
 func TestOptimisticFileReaderAt(t *testing.T) {
 	data := []byte("0123456789abcdefghij") // 20 bytes
 	const offset = 12
@@ -1242,6 +1250,100 @@ func TestOptimisticFileReaderAt(t *testing.T) {
 		}
 	})
 
+	// A straddling prefix ends at the optimistic buffer, so it is not EOF.
+	// Readers that return the full prefix together with an error must not
+	// fail the read; the suffix comes from the buffer.
+	t.Run("straddling full prefix with error", func(t *testing.T) {
+		sentinel := errors.New("spurious")
+		tests := []struct {
+			name    string
+			bufLen  int
+			retErr  error
+			wantN   int
+			wantErr error
+			want    string
+		}{
+			{name: "within eof io.EOF", bufLen: 10, retErr: io.EOF, wantN: 10, want: "89abcdefgh"},
+			{name: "within eof other", bufLen: 10, retErr: sentinel, wantN: 10, want: "89abcdefgh"},
+			{name: "past eof io.EOF", bufLen: 16, retErr: io.EOF, wantN: 12, wantErr: io.EOF, want: "89abcdefghij"},
+			{name: "past eof other", bufLen: 16, retErr: sentinel, wantN: 12, wantErr: io.EOF, want: "89abcdefghij"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				calls := 0
+				r := &optimisticFileReaderAt{
+					reader: readerAtFunc(func(p []byte, off int64) (int, error) {
+						calls++
+						if off < 0 || off > int64(len(data)) {
+							t.Fatalf("ReadAt off=%d len=%d", off, len(p))
+						}
+						n := copy(p, data[off:])
+						return n, tt.retErr
+					}),
+					offset: offset,
+					footer: data[offset:],
+				}
+				buf := make([]byte, tt.bufLen)
+				n, err := r.ReadAt(buf, 8)
+				if n != tt.wantN || !errors.Is(err, tt.wantErr) || string(buf[:n]) != tt.want {
+					t.Fatalf("ReadAt = (%d, %q, %v), want (%d, %q, %v)", n, buf[:n], err, tt.wantN, tt.want, tt.wantErr)
+				}
+				if calls != 1 {
+					t.Fatalf("underlying reads = %d, want 1", calls)
+				}
+			})
+		}
+	})
+
+	// io.ReaderAt requires a non-nil error when n < len(p). A prefix read
+	// that stops early with a nil error must surface io.ErrUnexpectedEOF
+	// and must not fill the rest of the call from the optimistic buffer.
+	t.Run("straddling short prefix", func(t *testing.T) {
+		sentinel := errors.New("disk read failed")
+		tests := []struct {
+			name    string
+			readN   int
+			readErr error
+			wantErr error
+		}{
+			{name: "nil error", readN: 2, readErr: nil, wantErr: io.ErrUnexpectedEOF},
+			{name: "zero nil error", readN: 0, readErr: nil, wantErr: io.ErrUnexpectedEOF},
+			{name: "short io.EOF", readN: 2, readErr: io.EOF, wantErr: io.EOF},
+			{name: "short other", readN: 2, readErr: sentinel, wantErr: sentinel},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				calls := 0
+				r := &optimisticFileReaderAt{
+					reader: readerAtFunc(func(p []byte, off int64) (int, error) {
+						calls++
+						n := min(tt.readN, len(p))
+						for i := range n {
+							p[i] = 'Q'
+						}
+						return n, tt.readErr
+					}),
+					offset: offset,
+					footer: data[offset:],
+				}
+				buf := bytes.Repeat([]byte{'X'}, 10)
+				n, err := r.ReadAt(buf, 8)
+				if n != tt.readN || !errors.Is(err, tt.wantErr) {
+					t.Fatalf("ReadAt = (%d, %v), want (%d, %v)", n, err, tt.readN, tt.wantErr)
+				}
+				if tt.readN > 0 && buf[0] != 'Q' {
+					t.Fatalf("prefix byte = %q, want Q", buf[0])
+				}
+				if string(buf[tt.readN:]) != strings.Repeat("X", len(buf)-tt.readN) {
+					t.Fatalf("bytes past the short read were modified: %q", buf[tt.readN:])
+				}
+				if calls != 1 {
+					t.Fatalf("underlying reads = %d, want 1", calls)
+				}
+			})
+		}
+	})
+
 	t.Run("negative offset", func(t *testing.T) {
 		r, rec := newReader()
 		buf := make([]byte, 4)
@@ -1306,7 +1408,10 @@ func TestOpenFileOptimisticReadSectionHooksAndSuffixReuse(t *testing.T) {
 	var buf bytes.Buffer
 	w := NewGenericWriter[row](&buf,
 		PageBufferSize(64),
-		BloomFilters(SplitBlockFilter(10, "name")),
+		BloomFilters(
+			SplitBlockFilter(10, "id"),
+			SplitBlockFilter(10, "name"),
+		),
 	)
 	for i := range 200 {
 		if _, err := w.Write([]row{{ID: int64(i), Name: "value"}}); err != nil {
@@ -1323,7 +1428,7 @@ func TestOpenFileOptimisticReadSectionHooksAndSuffixReuse(t *testing.T) {
 	if _, err := OpenFile(baseline, size, SkipMagicBytes(true)); err != nil {
 		t.Fatalf("baseline OpenFile: %v", err)
 	}
-	if !baseline.magicFooter.set || !baseline.footer.set || !baseline.columnIndex.set || !baseline.offsetIndex.set || len(baseline.bloomFilters) == 0 {
+	if !baseline.magicFooter.set || !baseline.footer.set || !baseline.columnIndex.set || !baseline.offsetIndex.set || len(baseline.bloomFilters) < 2 {
 		t.Fatalf("expected all sections to be recorded in baseline: magic=%+v footer=%+v colIdx=%+v offIdx=%+v bloom=%+v",
 			baseline.magicFooter, baseline.footer, baseline.columnIndex, baseline.offsetIndex, baseline.bloomFilters)
 	}
@@ -1411,7 +1516,7 @@ func TestOpenFileOptimisticReadSectionHooksAndSuffixReuse(t *testing.T) {
 			if rec.offsetIndex != baseline.offsetIndex {
 				t.Errorf("SetOffsetIndexSection = %+v, want %+v", rec.offsetIndex, baseline.offsetIndex)
 			}
-			if len(rec.bloomFilters) != len(baseline.bloomFilters) || rec.bloomFilters[0] != baseline.bloomFilters[0] {
+			if !slices.Equal(rec.bloomFilters, baseline.bloomFilters) {
 				t.Errorf("SetBloomFilterSection = %+v, want %+v", rec.bloomFilters, baseline.bloomFilters)
 			}
 
