@@ -449,6 +449,21 @@ func (i *baseColumnIndexer) columnIndex(minValues, maxValues [][]byte, minOrder,
 	copy(nullPages, i.nullPages)
 	nullCounts := make([]int64, len(i.nullCounts))
 	copy(nullCounts, i.nullCounts)
+	// Most indexers keep only non-null bounds so their typed order checks
+	// ignore null pages. Reinsert those pages as byte[0] for serialization.
+	if len(minValues) != len(nullPages) {
+		mins := make([][]byte, len(nullPages))
+		maxs := make([][]byte, len(nullPages))
+		for page, bound := 0, 0; page < len(nullPages); page++ {
+			if nullPages[page] {
+				mins[page], maxs[page] = []byte{}, []byte{}
+			} else {
+				mins[page], maxs[page] = minValues[bound], maxValues[bound]
+				bound++
+			}
+		}
+		minValues, maxValues = mins, maxs
+	}
 	// Truncation reslices a buffer that still holds the untruncated page
 	// bounds. The column index is retained until the file is closed, so
 	// each committed row group would otherwise pin every page's full min
@@ -518,8 +533,7 @@ func (i *booleanColumnIndexer) IndexPage(numValues, numNulls int64, min, max Val
 	if i.missingBounds {
 		return
 	}
-	i.observeBounds(numValues, numNulls, min, max)
-	if i.missingBounds {
+	if !i.observeBounds(numValues, numNulls, min, max) {
 		return
 	}
 	i.minValues = append(i.minValues, min.boolean())
@@ -558,8 +572,7 @@ func (i *int32ColumnIndexer) IndexPage(numValues, numNulls int64, min, max Value
 	if i.missingBounds {
 		return
 	}
-	i.observeBounds(numValues, numNulls, min, max)
-	if i.missingBounds {
+	if !i.observeBounds(numValues, numNulls, min, max) {
 		return
 	}
 	i.minValues = append(i.minValues, min.int32())
@@ -598,8 +611,7 @@ func (i *int64ColumnIndexer) IndexPage(numValues, numNulls int64, min, max Value
 	if i.missingBounds {
 		return
 	}
-	i.observeBounds(numValues, numNulls, min, max)
-	if i.missingBounds {
+	if !i.observeBounds(numValues, numNulls, min, max) {
 		return
 	}
 	i.minValues = append(i.minValues, min.int64())
@@ -638,8 +650,7 @@ func (i *int96ColumnIndexer) IndexPage(numValues, numNulls int64, min, max Value
 	if i.missingBounds {
 		return
 	}
-	i.observeBounds(numValues, numNulls, min, max)
-	if i.missingBounds {
+	if !i.observeBounds(numValues, numNulls, min, max) {
 		return
 	}
 	i.minValues = append(i.minValues, min.Int96())
@@ -678,8 +689,7 @@ func (i *floatColumnIndexer) IndexPage(numValues, numNulls int64, min, max Value
 	if i.missingBounds {
 		return
 	}
-	i.observeBounds(numValues, numNulls, min, max)
-	if i.missingBounds {
+	if !i.observeBounds(numValues, numNulls, min, max) {
 		return
 	}
 	i.minValues = append(i.minValues, min.float())
@@ -718,8 +728,7 @@ func (i *doubleColumnIndexer) IndexPage(numValues, numNulls int64, min, max Valu
 	if i.missingBounds {
 		return
 	}
-	i.observeBounds(numValues, numNulls, min, max)
-	if i.missingBounds {
+	if !i.observeBounds(numValues, numNulls, min, max) {
 		return
 	}
 	i.minValues = append(i.minValues, min.double())
@@ -759,8 +768,7 @@ func (i *byteArrayColumnIndexer) IndexPage(numValues, numNulls int64, min, max V
 	if i.missingBounds {
 		return
 	}
-	i.observeBounds(numValues, numNulls, min, max)
-	if i.missingBounds {
+	if !i.observeBounds(numValues, numNulls, min, max) {
 		return
 	}
 	i.minValues = plain.AppendByteArray(i.minValues, min.byteArray())
@@ -860,8 +868,7 @@ func (i *uint32ColumnIndexer) IndexPage(numValues, numNulls int64, min, max Valu
 	if i.missingBounds {
 		return
 	}
-	i.observeBounds(numValues, numNulls, min, max)
-	if i.missingBounds {
+	if !i.observeBounds(numValues, numNulls, min, max) {
 		return
 	}
 	i.minValues = append(i.minValues, min.uint32())
@@ -900,8 +907,7 @@ func (i *uint64ColumnIndexer) IndexPage(numValues, numNulls int64, min, max Valu
 	if i.missingBounds {
 		return
 	}
-	i.observeBounds(numValues, numNulls, min, max)
-	if i.missingBounds {
+	if !i.observeBounds(numValues, numNulls, min, max) {
 		return
 	}
 	i.minValues = append(i.minValues, min.uint64())
