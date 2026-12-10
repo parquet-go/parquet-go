@@ -643,6 +643,14 @@ func TestReconstructUint64(t *testing.T) {
 	}
 }
 
+type mapStringBytes []byte
+
+func (b mapStringBytes) String() string { return string(b) }
+
+type mapStringNode struct{ parquet.Node }
+
+func (n mapStringNode) Type() parquet.Type { return parquet.String().Type() }
+
 func TestReconstructMapInInterface(t *testing.T) {
 	type S struct {
 		M any
@@ -681,6 +689,24 @@ func TestReconstructMapInInterface(t *testing.T) {
 	if len(reconstructedMap) != 0 {
 		t.Errorf("expected empty map, got %#v", reconstructedMap)
 	}
+
+	t.Run("typed interface", func(t *testing.T) {
+		type record struct{ M map[string]fmt.Stringer }
+		byteNode := parquet.SchemaOf(new(struct{ Value mapStringBytes })).Fields()[0]
+		schema := parquet.NewSchema("record", parquet.Group{
+			"M": parquet.Map(parquet.String(), mapStringNode{byteNode}),
+		})
+		want := []record{
+			{M: map[string]fmt.Stringer{"first": mapStringBytes("hello"), "empty": mapStringBytes{}}},
+			{M: map[string]fmt.Stringer{"last": mapStringBytes("x")}},
+			{M: map[string]fmt.Stringer{}},
+		}
+		var buf bytes.Buffer
+		if err := parquet.Write(&buf, want, schema); err != nil {
+			t.Fatal(err)
+		}
+		testReconstructMapReuse(t, schema, buf.Bytes(), want)
+	})
 
 	t.Run("nested Go value", func(t *testing.T) {
 		type mapValue struct {

@@ -1088,8 +1088,8 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 	}
 	if !hasCollections || EqualNodes(Required(keyValue), keyValueSchema) {
 		nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, keyValueSchema, "")
-		// Interface assignment preserves required STRING values as strings.
-		// Keep the original entry type for concrete destinations and other values.
+		// Empty-interface assignment preserves required STRING values as strings.
+		// Keep the original entry type for typed destinations and other values.
 		untypedEntryType := keyValueElem
 		if valueNode.Required() && logicalTypeIs[*format.StringType](valueNode.Type().LogicalType()) && keyValueElem.Field(1).Type.Kind() == reflect.Slice {
 			untypedEntryType = makeKeyValueType(keyValueElem, keyValueElem.Field(0).Type, reflect.TypeFor[any]())
@@ -1262,7 +1262,9 @@ func (r *mapReconstructor) reconstruct(value reflect.Value, levels columnLevels,
 	entryType := r.entryType
 	actualVal := v
 	if v.Kind() == reflect.Interface {
-		entryType = r.untypedEntryType
+		if v.NumMethod() == 0 {
+			entryType = r.untypedEntryType
+		}
 		actualVal = entryType.Field(1).Type
 	}
 	elemType := makeKeyValueType(entryType, k, actualVal)
