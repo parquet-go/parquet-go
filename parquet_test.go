@@ -2,6 +2,7 @@ package parquet_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -1390,6 +1391,94 @@ func TestReadMapAsAny(t *testing.T) {
 	}
 	if !reflect.DeepEqual(vals, anyd) {
 		t.Errorf("value mismatch: want=%+v got=%+v", anyd, anys)
+	}
+}
+
+func TestReadFlatMapValues(t *testing.T) {
+	type mapValue struct {
+		Name string `parquet:"name"`
+	}
+	type record struct {
+		Strings        map[string]string    `parquet:"strings"`
+		Binary         map[string][]byte    `parquet:"binary"`
+		OptionalString map[string]*string   `parquet:"optional_string"`
+		OptionalInt    map[string]*int32    `parquet:"optional_int"`
+		Structs        map[string]mapValue  `parquet:"structs"`
+		UUIDs          map[string]uuid.UUID `parquet:"uuids"`
+	}
+	text, number := "hello", int32(42)
+	id := uuid.MustParse("00112233-4455-6677-8899-aabbccddeeff")
+	input := []record{{
+		Strings:        map[string]string{"a": text},
+		Binary:         map[string][]byte{"a": []byte(text)},
+		OptionalString: map[string]*string{"a": &text, "null": nil},
+		OptionalInt:    map[string]*int32{"a": &number, "null": nil},
+		Structs:        map[string]mapValue{"a": {Name: text}},
+		UUIDs:          map[string]uuid.UUID{"a": id},
+	}}
+	type obj = map[string]any
+	binary := []byte(text)
+	want := []any{obj{
+		"strings":         obj{"a": text},
+		"binary":          obj{"a": binary},
+		"optional_string": obj{"a": &binary, "null": (*[]byte)(nil)},
+		"optional_int":    obj{"a": &number, "null": (*int32)(nil)},
+		"structs": obj{"a": struct {
+			Name []byte `parquet:"name"`
+		}{binary}},
+		"uuids": obj{"a": [16]byte(id)},
+	}}
+	var buf bytes.Buffer
+	if err := parquet.Write(&buf, input); err != nil {
+		t.Fatal(err)
+	}
+	data := bytes.NewReader(buf.Bytes())
+	got, err := parquet.Read[any](data, data.Size())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := parquet.NewGenericReader[any](data)
+	defer r.Close()
+	batch := make([]any, len(input))
+	if n, err := r.Read(batch); n != len(input) || (err != nil && err != io.EOF) {
+		t.Fatalf("Read: n=%d, err=%v", n, err)
+	}
+	for _, rows := range [][]any{got, batch} {
+		if !reflect.DeepEqual(rows, want) {
+			t.Errorf("flat maps: got %#v, want %#v", rows, want)
+		}
+		encoded, err := json.Marshal(rows[0].(obj)["strings"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(encoded) != `{"a":"hello"}` {
+			t.Errorf("JSON strings: got %s, want %s", encoded, `{"a":"hello"}`)
+		}
+	}
+}
+
+func TestReadFlatMapStringsPyArrow(t *testing.T) {
+	// PyArrow 26.0.1: required STRING values, then an empty and a null map.
+	data, err := os.ReadFile("testdata/flat_map_values.parquet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := parquet.NewGenericReader[any](bytes.NewReader(data))
+	defer r.Close()
+	batch := make([]any, 1)
+	for i, want := range []any{
+		map[string]any{"a": "world", "empty": ""},
+		map[string]any{"c": "next"},
+		map[string]any{},
+		nil,
+	} {
+		if n, err := r.Read(batch); n != 1 || (err != nil && err != io.EOF) {
+			t.Fatalf("row %d: n=%d, err=%v", i, n, err)
+		}
+		got := batch[0].(map[string]any)["required_strings"]
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("row %d: STRING map: got %#v, want %#v", i, got, want)
+		}
 	}
 }
 
