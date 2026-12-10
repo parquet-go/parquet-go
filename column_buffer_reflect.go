@@ -1187,8 +1187,32 @@ func encodeBigFloat(col ColumnBuffer, levels columnLevels, f *big.Float, typ Typ
 	s.pow.Exp(&s.ten, &s.exp, nil)
 	s.scale.SetPrec(prec)
 	s.scale.SetInt(&s.pow)
-	s.scaled.SetPrec(prec)
+	s.scaled.SetPrec(prec).SetMode(big.ToNearestEven)
+	kind := typ.Kind()
+	if kind == Int32 || kind == Int64 {
+		// Scaling must not move a magnitude below a half-integer up to the tie.
+		s.scaled.SetMode(big.ToZero)
+	}
 	s.scaled.Mul(f, &s.scale)
+	switch kind {
+	case Int32, Int64:
+		if s.scaled.IsInf() {
+			panic("writeBigFloat: non-finite decimal value")
+		}
+		value := int64(0)
+		if exp := s.scaled.MantExp(nil); exp > 0 {
+			// Round to an integer without increasing the working precision.
+			s.scaled.SetMode(big.ToNearestAway).SetPrec(min(prec, uint(exp)))
+			value, _ = s.scaled.Int64()
+		} else if exp == 0 {
+			value = int64(s.scaled.Sign())
+		}
+		if !decimal64FitsPrecision(value, decimal.Precision) {
+			panic("writeBigFloat: decimal value exceeds precision")
+		}
+		col.writeInt64(levels, value)
+		return
+	}
 	// Round to nearest integer (add 0.5 and truncate for positive, subtract 0.5 for negative)
 	s.half.SetPrec(prec)
 	s.half.SetFloat64(0.5)

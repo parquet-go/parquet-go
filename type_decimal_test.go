@@ -699,6 +699,112 @@ func TestFixedLenDecimalWriteFloat(t *testing.T) {
 	}
 }
 
+func TestBigFloatDecimalWrite(t *testing.T) {
+	const floatPrecision = 256
+	belowHalf := fmt.Sprintf("0x%sp-%d", strings.Repeat("f", floatPrecision/4), floatPrecision+1)
+	belowCentHalf := new(big.Float).SetPrec(floatPrecision).SetMode(big.ToZero).SetRat(big.NewRat(1, 200)).Text('p', 0)
+	for _, physical := range []struct {
+		typ       Type
+		precision int
+		limit     int64
+	}{
+		{Int32Type, 9, 1000000000}, {Int32Type, 3, 1000},
+		{Int64Type, 18, 1000000000000000000}, {Int64Type, 3, 1000},
+	} {
+		for _, form := range []string{"map", "struct"} {
+			for _, tt := range []struct {
+				value  string
+				scale  int
+				want   int64
+				mode   string
+				reject bool
+			}{
+				// Binary 48 and 57 are ASCII '0' and '9', not decimal text.
+				{"48", 0, 48, "", false}, {"57", 0, 57, "", false},
+				{"0.48", 2, 48, "", false}, {"0", 0, 0, "", false},
+				{"-1.125", 2, -113, "", false},
+				{"0.5", 0, 1, "", false}, {"-0.5", 0, -1, "", false},
+				{belowHalf, 0, 0, "", false}, {"-" + belowHalf, 0, 0, "", false},
+				{belowCentHalf, 2, 0, "", false}, {"-" + belowCentHalf, 2, 0, "", false},
+				{fmt.Sprint(physical.limit - 1), 0, physical.limit - 1, "", false},
+				{fmt.Sprint(1 - physical.limit), 0, 1 - physical.limit, "", false},
+				{fmt.Sprint(physical.limit), 0, 0, "", true},
+				{fmt.Sprint(-physical.limit), 0, 0, "", true},
+				{"18446744073709551616", 0, 0, "", true},
+				{"-18446744073709551616", 0, 0, "", true},
+				{fmt.Sprintf("%d.5", physical.limit-1), 0, 0, "", true},
+				{fmt.Sprintf("-%d.5", physical.limit-1), 0, 0, "", true},
+				{"0.48", 2, 48, "dictionary", false},
+				{"0", 2, 0, "optional", false}, {"", 2, 0, "optional", false},
+				{belowHalf, 0, 1, "fixed", false}, // Binary decimals retain their existing rounding.
+				{"Inf", 0, 0, "nonfinite", true}, {"-Inf", 0, 0, "nonfinite", true},
+			} {
+				t.Run(fmt.Sprintf("%s/precision=%d/%s/%s/scale=%d/%s", physical.typ, physical.precision, form, tt.value, tt.scale, tt.mode), func(t *testing.T) {
+					node := Decimal(tt.scale, physical.precision, physical.typ)
+					want := Int64Value(tt.want)
+					if physical.typ.Kind() == Int32 {
+						want = Int32Value(int32(tt.want))
+					}
+					if tt.mode == "fixed" {
+						node = Decimal(tt.scale, physical.precision, FixedLenByteArrayType(8))
+						want = FixedLenByteArrayValue(fixedBytesFromInt64(8, tt.want))
+					}
+					if tt.mode == "dictionary" {
+						node = Encoded(node, &RLEDictionary)
+					}
+					if tt.mode == "optional" {
+						node, want = Optional(node), want.Level(0, 1, 0)
+					}
+					var f *big.Float
+					if tt.value != "" {
+						var err error
+						f, _, err = big.ParseFloat(tt.value, 0, floatPrecision, big.ToNearestEven)
+						if err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						want = NullValue()
+					}
+					var row any = map[string]any{"amount": f}
+					if form == "struct" {
+						row = struct {
+							Amount *big.Float `parquet:"amount"`
+						}{f}
+					}
+					var buf bytes.Buffer
+					w := NewGenericWriter[any](&buf, NewSchema("row", Group{"amount": node}))
+					var p any
+					func() {
+						defer func() { p = recover() }()
+						if _, err := w.Write([]any{row}); err != nil {
+							t.Fatal(err)
+						}
+					}()
+					if tt.reject {
+						wantPanic := "writeBigFloat: decimal value exceeds precision"
+						if tt.mode == "nonfinite" {
+							wantPanic = "writeBigFloat: non-finite decimal value"
+						}
+						if p == nil || fmt.Sprint(p) != wantPanic {
+							t.Fatalf("decimal rejection: got panic %v, want %q", p, wantPanic)
+						}
+						return
+					}
+					if p != nil {
+						t.Fatalf("decimal write panicked: %v", p)
+					}
+					if err := w.Close(); err != nil {
+						t.Fatal(err)
+					}
+					if got := readRawRows(t, &buf, 1); len(got) != 1 || !got[0].Equal(Row{want.Level(0, want.DefinitionLevel(), 0)}) {
+						t.Fatalf("stored rows: got %v, want %v", got, want)
+					}
+				})
+			}
+		}
+	}
+}
+
 func convertDecimal(t *testing.T, from, to Node, v Value) (string, error) {
 	t.Helper()
 	conv, err := Convert(
