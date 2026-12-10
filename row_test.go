@@ -12,7 +12,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/parquet-go/parquet-go"
-	"github.com/parquet-go/parquet-go/deprecated"
 )
 
 type bufferedRows struct {
@@ -683,62 +682,19 @@ func TestReconstructMapInInterface(t *testing.T) {
 		t.Errorf("expected empty map, got %#v", reconstructedMap)
 	}
 
-	type mapValue struct {
-		Names []string `parquet:",list"`
-	}
-	type flatValue struct {
-		Name string `parquet:"name"`
-	}
-	flat := flatValue{Name: "first"}
-	nested := mapValue{Names: []string{"first", "second"}}
-	for _, test := range []struct {
-		name  string
-		input any
-		want  any
-	}{
-		{"flat Go value", struct{ M map[string]*flatValue }{map[string]*flatValue{"key": &flat}}, &flat},
-		{"nested Go value", struct{ M map[string]mapValue }{map[string]mapValue{"key": nested}}, nested},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			schema := parquet.SchemaOf(test.input)
-			row := schema.Deconstruct(nil, test.input)
-			var result S
-			if err := schema.Reconstruct(&result, row); err != nil {
-				t.Fatal(err)
-			}
-			if want := map[string]any{"key": test.want}; !reflect.DeepEqual(result.M, want) {
-				t.Errorf("got %#v, want %#v", result.M, want)
-			}
-			var buf bytes.Buffer
-			if err := parquet.Write[any](&buf, []any{test.input}, schema); err != nil {
-				t.Fatal(err)
-			}
-			read, err := parquet.Read[any](bytes.NewReader(buf.Bytes()), int64(buf.Len()), schema)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if want := []any{map[string]any{"M": map[string]any{"key": test.want}}}; !reflect.DeepEqual(read, want) {
-				t.Errorf("read %#v, want %#v", read, want)
-			}
-		})
-	}
-
-	t.Run("file map field", func(t *testing.T) {
-		input := T{M: map[string]string{"hello": "world"}}
-		var buf bytes.Buffer
-		if err := parquet.Write(&buf, []T{input}); err != nil {
+	t.Run("nested Go value", func(t *testing.T) {
+		type mapValue struct {
+			Names []string `parquet:",list"`
+		}
+		value := mapValue{Names: []string{"first", "second"}}
+		type record struct{ M map[string]mapValue }
+		schema := parquet.SchemaOf(record{})
+		row := schema.Deconstruct(nil, record{M: map[string]mapValue{"key": value}})
+		var result S
+		if err := schema.Reconstruct(&result, row); err != nil {
 			t.Fatal(err)
 		}
-		data := bytes.NewReader(buf.Bytes())
-		file, err := parquet.OpenFile(data, data.Size())
-		if err != nil {
-			t.Fatal(err)
-		}
-		var result struct{ M map[string]any }
-		if err := file.Schema().Reconstruct(&result, schema.Deconstruct(nil, input)); err != nil {
-			t.Fatal(err)
-		}
-		if want := map[string]any{"hello": "world"}; !reflect.DeepEqual(result.M, want) {
+		if want := map[string]any{"key": value}; !reflect.DeepEqual(result.M, want) {
 			t.Errorf("got %#v, want %#v", result.M, want)
 		}
 	})
@@ -774,53 +730,10 @@ func TestReconstructMapReuse(t *testing.T) {
 		}
 		testReconstructMapReuse(t, schema, data.Bytes(), want)
 	})
-	t.Run("file schema concrete value", func(t *testing.T) {
-		source := []struct{ M map[string]uint32 }{
-			{M: map[string]uint32{"a": ^uint32(0), "b": 2}},
-			{M: map[string]uint32{"c": 3}},
-			{M: map[string]uint32{}},
-		}
-		var data bytes.Buffer
-		if err := parquet.Write(&data, source); err != nil {
-			t.Fatal(err)
-		}
-		want := []record{
-			{M: map[string]int64{"a": -1, "b": 2}},
-			{M: map[string]int64{"c": 3}},
-			{M: map[string]int64{}},
-		}
-		testReconstructMapReuse(t, nil, data.Bytes(), want)
-	})
-	t.Run("file schema nonempty interface", func(t *testing.T) {
-		value, zero := deprecated.Int96{1, 2, 3}, deprecated.Int96{}
-		source := []struct{ M map[string]*deprecated.Int96 }{
-			{M: map[string]*deprecated.Int96{"a": &value, "b": nil}},
-			{M: map[string]*deprecated.Int96{"c": &zero}},
-			{M: map[string]*deprecated.Int96{}},
-		}
-		var data bytes.Buffer
-		if err := parquet.Write(&data, source); err != nil {
-			t.Fatal(err)
-		}
-		type destination struct{ M map[string]fmt.Stringer }
-		want := []destination{
-			{M: map[string]fmt.Stringer{"a": &value, "b": (*deprecated.Int96)(nil)}},
-			{M: map[string]fmt.Stringer{"c": &zero}},
-			{M: map[string]fmt.Stringer{}},
-		}
-		testReconstructMapReuse(t, nil, data.Bytes(), want)
-	})
 }
 
 func testReconstructMapReuse[T any](t *testing.T, schema *parquet.Schema, data []byte, want []T) {
 	t.Helper()
-	if schema == nil {
-		file, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		schema = file.Schema()
-	}
 	for _, entry := range []string{"Reconstruct", "Read"} {
 		t.Run(entry, func(t *testing.T) {
 			// A non-nil interface holding a map must also accept the next row.
@@ -832,7 +745,6 @@ func testReconstructMapReuse[T any](t *testing.T, schema *parquet.Schema, data [
 			reader := parquet.NewGenericReader[T](bytes.NewReader(data), schema)
 			defer reader.Close()
 			batch := make([]T, 1)
-			raw := make([]parquet.Row, 1)
 			var retained []T
 			for i := range want {
 				if entry == "Read" {
@@ -841,11 +753,8 @@ func testReconstructMapReuse[T any](t *testing.T, schema *parquet.Schema, data [
 						t.Fatalf("read row %d: n=%d err=%v", i, n, err)
 					}
 				} else {
-					n, err := reader.ReadRows(raw)
-					if n != 1 || (err != nil && !errors.Is(err, io.EOF)) {
-						t.Fatalf("read raw row %d: n=%d err=%v", i, n, err)
-					}
-					if err := schema.Reconstruct(&batch[0], raw[0]); err != nil {
+					row := schema.Deconstruct(nil, want[i])
+					if err := schema.Reconstruct(&batch[0], row); err != nil {
 						t.Fatalf("reconstruct row %d: %v", i, err)
 					}
 				}

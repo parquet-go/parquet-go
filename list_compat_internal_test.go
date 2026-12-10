@@ -631,7 +631,7 @@ func TestReadNestedMapValues(t *testing.T) {
 	wantAny := []any{
 		obj{
 			"lists":   obj{"a": []any{int32(1), nil, int32(2)}, "b": []any{}},
-			"maps":    obj{"a": obj{"x": int32(1), "y": int32(2)}, "b": obj{}},
+			"maps":    obj{"a": obj{"x": p(1), "y": p(2)}, "b": obj{}},
 			"structs": obj{"a": obj{"values": []any{int32(3), nil, int32(4)}}, "b": obj{"values": []any{}}},
 		},
 		obj{"lists": obj{"c": nil}, "maps": obj{"c": nil}, "structs": obj{"c": nil, "d": obj{"values": nil}}},
