@@ -604,19 +604,62 @@ func TestReconstructMapInInterface(t *testing.T) {
 		t.Errorf("expected empty map, got %#v", reconstructedMap)
 	}
 
-	t.Run("nested Go value", func(t *testing.T) {
-		type mapValue struct {
-			Names []string `parquet:",list"`
-		}
-		value := mapValue{Names: []string{"first", "second"}}
-		type record struct{ M map[string]mapValue }
-		schema := parquet.SchemaOf(record{})
-		row := schema.Deconstruct(nil, record{M: map[string]mapValue{"key": value}})
-		var result S
-		if err := schema.Reconstruct(&result, row); err != nil {
+	type mapValue struct {
+		Names []string `parquet:",list"`
+	}
+	type flatValue struct {
+		Name string `parquet:"name"`
+	}
+	flat := flatValue{Name: "first"}
+	nested := mapValue{Names: []string{"first", "second"}}
+	for _, test := range []struct {
+		name  string
+		input any
+		want  any
+	}{
+		{"flat Go value", struct{ M map[string]*flatValue }{map[string]*flatValue{"key": &flat}}, &flat},
+		{"nested Go value", struct{ M map[string]mapValue }{map[string]mapValue{"key": nested}}, nested},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			schema := parquet.SchemaOf(test.input)
+			row := schema.Deconstruct(nil, test.input)
+			var result S
+			if err := schema.Reconstruct(&result, row); err != nil {
+				t.Fatal(err)
+			}
+			if want := map[string]any{"key": test.want}; !reflect.DeepEqual(result.M, want) {
+				t.Errorf("got %#v, want %#v", result.M, want)
+			}
+			var buf bytes.Buffer
+			if err := parquet.Write[any](&buf, []any{test.input}, schema); err != nil {
+				t.Fatal(err)
+			}
+			read, err := parquet.Read[any](bytes.NewReader(buf.Bytes()), int64(buf.Len()), schema)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := []any{map[string]any{"M": map[string]any{"key": test.want}}}; !reflect.DeepEqual(read, want) {
+				t.Errorf("read %#v, want %#v", read, want)
+			}
+		})
+	}
+
+	t.Run("file map field", func(t *testing.T) {
+		input := T{M: map[string]string{"hello": "world"}}
+		var buf bytes.Buffer
+		if err := parquet.Write(&buf, []T{input}); err != nil {
 			t.Fatal(err)
 		}
-		if want := map[string]any{"key": value}; !reflect.DeepEqual(result.M, want) {
+		data := bytes.NewReader(buf.Bytes())
+		file, err := parquet.OpenFile(data, data.Size())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result struct{ M map[string]any }
+		if err := file.Schema().Reconstruct(&result, schema.Deconstruct(nil, input)); err != nil {
+			t.Fatal(err)
+		}
+		if want := map[string]any{"hello": "world"}; !reflect.DeepEqual(result.M, want) {
 			t.Errorf("got %#v, want %#v", result.M, want)
 		}
 	})

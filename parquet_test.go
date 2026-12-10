@@ -20,6 +20,7 @@ import (
 	"github.com/parquet-go/parquet-go"
 	"github.com/parquet-go/parquet-go/deprecated"
 	"github.com/parquet-go/parquet-go/internal/quick"
+	"github.com/parquet-go/parquet-go/variant"
 )
 
 const (
@@ -1476,6 +1477,84 @@ func TestReadFlatMapValues(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Flat JSON, DECIMAL and VARIANT values keep their physical Go representation.
+func TestReadFlatMapLogicalValueTypes(t *testing.T) {
+	document := []byte(`{"n":1}`)
+	metadata, value, err := variant.Marshal(int64(7))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name   string
+		node   parquet.Node
+		values []parquet.Value
+		want   any
+	}{
+		{"JSON", parquet.JSON(), []parquet.Value{parquet.ByteArrayValue(document)}, document},
+		{"DECIMAL", parquet.Decimal(2, 9, parquet.Int32Type), []parquet.Value{parquet.Int32Value(125)}, int32(125)},
+		{"VARIANT", parquet.Variant(), []parquet.Value{parquet.ByteArrayValue(metadata), parquet.ByteArrayValue(value)}, struct {
+			Metadata []byte `parquet:"metadata"`
+			Value    []byte `parquet:"value"`
+		}{metadata, value}},
+	} {
+		for _, optional := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/optional=%t", test.name, optional), func(t *testing.T) {
+				node, definitionLevel := test.node, 1
+				want := map[string]any{"key": test.want}
+				if optional {
+					node = parquet.Optional(node)
+					definitionLevel++
+					p := reflect.New(reflect.TypeOf(test.want))
+					p.Elem().Set(reflect.ValueOf(test.want))
+					want["key"] = p.Interface()
+					want["null"] = reflect.Zero(p.Type()).Interface()
+				}
+				schema := parquet.NewSchema("record", parquet.Group{"m": parquet.Map(parquet.String(), node)})
+				columns := make([][]parquet.Value, len(test.values)+1)
+				columns[0] = []parquet.Value{parquet.ByteArrayValue([]byte("key")).Level(0, 1, 0)}
+				for i, v := range test.values {
+					columns[i+1] = []parquet.Value{v.Level(0, definitionLevel, i+1)}
+				}
+				if optional {
+					columns[0] = append(columns[0], parquet.ByteArrayValue([]byte("null")).Level(1, 1, 0))
+					for i := range test.values {
+						columns[i+1] = append(columns[i+1], parquet.NullValue().Level(1, 1, i+1))
+					}
+				}
+				row := parquet.MakeRow(columns...)
+				var buf bytes.Buffer
+				w := parquet.NewWriter(&buf, schema)
+				if _, err := w.WriteRows([]parquet.Row{row}); err != nil {
+					t.Fatal(err)
+				}
+				if err := w.Close(); err != nil {
+					t.Fatal(err)
+				}
+				data := bytes.NewReader(buf.Bytes())
+				file, err := parquet.OpenFile(data, data.Size())
+				if err != nil {
+					t.Fatal(err)
+				}
+				var reconstructed any
+				if err := file.Schema().Reconstruct(&reconstructed, row); err != nil {
+					t.Fatal(err)
+				}
+				expected := map[string]any{"m": want}
+				if !reflect.DeepEqual(reconstructed, expected) {
+					t.Errorf("reconstructed %#v, want %#v", reconstructed, expected)
+				}
+				read, err := parquet.Read[any](data, data.Size())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(read, []any{expected}) {
+					t.Errorf("read %#v, want %#v", read, []any{expected})
+				}
+			})
+		}
 	}
 }
 
