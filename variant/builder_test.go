@@ -246,6 +246,21 @@ func TestMetadataBuilderSlabGrowth(t *testing.T) {
 	}
 }
 
+func TestMetadataBuilderBuildSurvivesReset(t *testing.T) {
+	var b MetadataBuilder
+	b.Add("alpha")
+	b.Add("beta")
+	meta, _ := b.Build()
+
+	b.Reset()
+	b.Add("XXXXX")
+	b.Add("YYYY")
+
+	if meta.Strings[0] != "alpha" || meta.Strings[1] != "beta" {
+		t.Fatalf("Build strings corrupted after Reset+Add: got %q, want [\"alpha\" \"beta\"]", meta.Strings)
+	}
+}
+
 // TestBuilderFieldCopiesName verifies Field copies the name argument so a
 // caller can reuse a scratch buffer (the JSON-transcoder pattern) without
 // corrupting the metadata dictionary or the object's field-id sort.
