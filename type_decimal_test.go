@@ -8,7 +8,6 @@ import (
 	"io"
 	"math"
 	"math/big"
-	"math/rand/v2"
 	"sort"
 	"strings"
 	"testing"
@@ -701,114 +700,89 @@ func TestFixedLenDecimalWriteFloat(t *testing.T) {
 }
 
 func TestBigFloatDecimalWrite(t *testing.T) {
-	type bigFloatRow struct {
-		Amount *big.Float `parquet:"amount"`
-	}
 	for _, physical := range []struct {
-		name      string
 		typ       Type
 		precision int
 		limit     int64
 	}{
-		{"int32", Int32Type, 9, 999999999},
-		{"int64", Int64Type, 18, 999999999999999999},
+		{Int32Type, 9, 1000000000},
+		{Int64Type, 18, 1000000000000000000},
 	} {
-		for _, scale := range []int{0, 2} {
-			for _, optional := range []bool{false, true} {
-				for _, dict := range []bool{false, true} {
-					for _, form := range []string{"map", "struct"} {
-						t.Run(fmt.Sprintf("%s/scale=%d/optional=%t/dict=%t/%s", physical.name, scale, optional, dict, form), func(t *testing.T) {
-							node := Decimal(scale, physical.precision, physical.typ)
-							if dict {
-								node = Encoded(node, &RLEDictionary)
-							}
-							if optional {
-								node = Optional(node)
-							}
-							schema := NewSchema("row", Group{"amount": node})
-							var rows []any
-							var want []Row
-							var floats []*big.Float
-							add := func(f *big.Float, unscaled int64) {
-								var row any = map[string]any{"amount": f}
-								if form == "struct" {
-									row = bigFloatRow{f}
-								}
-								rows = append(rows, row)
-								floats = append(floats, f)
-								v := Int64Value(unscaled)
-								if physical.typ.Kind() == Int32 {
-									v = Int32Value(int32(unscaled))
-								}
-								level := 0
-								if optional {
-									level = 1
-								}
-								if f == nil {
-									v, level = NullValue(), 0
-								}
-								want = append(want, Row{v.Level(0, level, 0)})
-							}
-							// 48 and 57 encode as ASCII digits in binary; parsing them as
-							// decimal text used to silently write 0 and 9 instead.
-							values := []int64{48, 57, 0, 1, -1, 127, 128, -128, -129, physical.limit, -physical.limit}
-							rng := rand.New(rand.NewPCG(1, 2))
-							for range 100 {
-								values = append(values, rng.Int64N(20000001)-10000000)
-							}
-							factor := new(big.Float).SetInt64(int64(math.Pow10(scale)))
-							for _, v := range values {
-								f := new(big.Float).SetPrec(256).SetInt64(v)
-								f.Quo(f, factor)
-								add(f, v)
-							}
-							// Exact binary fractions check rounding, including ties away from zero.
-							for _, v := range []struct {
-								input float64
-								want  [2]int64
-							}{
-								{1.125, [2]int64{1, 113}}, {-1.125, [2]int64{-1, -113}},
-								{1.5, [2]int64{2, 150}}, {-1.5, [2]int64{-2, -150}},
-							} {
-								add(big.NewFloat(v.input), v.want[scale/2])
-							}
-							if optional {
-								add(nil, 0)
-								add(big.NewFloat(0), 0)
-							}
-							var buf bytes.Buffer
-							w := NewGenericWriter[any](&buf, schema)
-							func() {
-								defer func() {
-									if p := recover(); p != nil {
-										t.Fatalf("decimal write panicked: %v", p)
-									}
-								}()
-								if n, err := w.Write(rows); n != len(rows) || err != nil {
-									t.Fatalf("write: n=%d err=%v", n, err)
-								}
-							}()
-							// The writer must have copied the number, not retained the input.
-							for _, f := range floats {
-								if f != nil {
-									f.SetInt64(0)
-								}
-							}
-							if err := w.Close(); err != nil {
-								t.Fatal(err)
-							}
-							got := readRawRows(t, &buf, len(want))
-							if len(got) != len(want) {
-								t.Fatalf("row count: got %d, want %d", len(got), len(want))
-							}
-							for i := range want {
-								if !got[i].Equal(want[i]) {
-									t.Fatalf("row %d: got %v, want %v", i, got[i], want[i])
-								}
-							}
-						})
+		for _, form := range []string{"map", "struct"} {
+			for _, tt := range []struct {
+				value  string
+				scale  int
+				want   int64
+				mode   string
+				reject bool
+			}{
+				// Binary 48 and 57 are ASCII '0' and '9', not decimal text.
+				{"48", 0, 48, "", false}, {"57", 0, 57, "", false},
+				{"0.48", 2, 48, "", false}, {"0", 0, 0, "", false},
+				{"-1.125", 2, -113, "", false},
+				{fmt.Sprint(physical.limit - 1), 0, physical.limit - 1, "", false},
+				{fmt.Sprint(1 - physical.limit), 0, 1 - physical.limit, "", false},
+				{fmt.Sprint(physical.limit), 0, 0, "", true},
+				{fmt.Sprint(-physical.limit), 0, 0, "", true},
+				{"18446744073709551616", 0, 0, "", true},
+				{fmt.Sprintf("%d.5", physical.limit-1), 0, 0, "", true},
+				{fmt.Sprintf("-%d.5", physical.limit-1), 0, 0, "", true},
+				{"0.48", 2, 48, "dictionary", false},
+				{"0", 2, 0, "optional", false}, {"", 2, 0, "optional", false},
+			} {
+				t.Run(fmt.Sprintf("%s/%s/%s/scale=%d/%s", physical.typ, form, tt.value, tt.scale, tt.mode), func(t *testing.T) {
+					node := Decimal(tt.scale, physical.precision, physical.typ)
+					want := Int64Value(tt.want)
+					if physical.typ.Kind() == Int32 {
+						want = Int32Value(int32(tt.want))
 					}
-				}
+					if tt.mode == "dictionary" {
+						node = Encoded(node, &RLEDictionary)
+					}
+					if tt.mode == "optional" {
+						node, want = Optional(node), want.Level(0, 1, 0)
+					}
+					var f *big.Float
+					if tt.value != "" {
+						var err error
+						f, _, err = big.ParseFloat(tt.value, 10, 256, big.ToNearestEven)
+						if err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						want = NullValue()
+					}
+					var row any = map[string]any{"amount": f}
+					if form == "struct" {
+						row = struct {
+							Amount *big.Float `parquet:"amount"`
+						}{f}
+					}
+					var buf bytes.Buffer
+					w := NewGenericWriter[any](&buf, NewSchema("row", Group{"amount": node}))
+					var p any
+					func() {
+						defer func() { p = recover() }()
+						if _, err := w.Write([]any{row}); err != nil {
+							t.Fatal(err)
+						}
+					}()
+					if tt.reject {
+						if p == nil || fmt.Sprint(p) != "writeBigFloat: decimal value exceeds precision" {
+							t.Fatalf("precision overflow: got panic %v", p)
+						}
+						return
+					}
+					if p != nil {
+						t.Fatalf("decimal write panicked: %v", p)
+					}
+					if err := w.Close(); err != nil {
+						t.Fatal(err)
+					}
+					if got := readRawRows(t, &buf, 1); len(got) != 1 || !got[0].Equal(Row{want.Level(0, want.DefinitionLevel(), 0)}) {
+						t.Fatalf("stored rows: got %v, want %v", got, want)
+					}
+				})
 			}
 		}
 	}

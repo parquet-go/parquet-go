@@ -1211,11 +1211,15 @@ func encodeBigFloat(col ColumnBuffer, levels columnLevels, f *big.Float, typ Typ
 	}
 
 	switch typ.Kind() {
-	case Int32:
-		col.writeInt32(levels, int32(unscaled.Int64()))
-		return
-	case Int64:
-		col.writeInt64(levels, unscaled.Int64())
+	case Int32, Int64:
+		if !unscaled.IsInt64() || !decimal64FitsPrecision(unscaled.Int64(), decimal.Precision) {
+			panic("writeBigFloat: decimal value exceeds precision")
+		}
+		if typ.Kind() == Int32 {
+			col.writeInt32(levels, int32(unscaled.Int64()))
+		} else {
+			col.writeInt64(levels, unscaled.Int64())
+		}
 		return
 	}
 
