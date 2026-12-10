@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"reflect"
 	"testing"
 	"time"
@@ -574,22 +575,24 @@ func TestDeconstructDate(t *testing.T) {
 	}
 	schema := parquet.SchemaOf(row{})
 	for _, test := range []struct {
-		date string
+		date time.Time
 		day  int32
 	}{
-		{"2025-03-15T00:00:00Z", 20162},
-		{"2025-03-15T23:59:59.999999999Z", 20162},
-		{"2025-03-16T00:00:00Z", 20163},
-		{"1960-01-01T00:00:00Z", -3653},
-		{"2500-06-15T00:00:00Z", 193744},
-		{"1970-01-01T00:00:00Z", 0},
-		{"0001-01-01T00:00:00Z", -719162},
+		{time.Date(2025, 3, 15, 0, 0, 0, 0, time.UTC), 20162},
+		{time.Date(2025, 3, 15, 23, 59, 59, 999999999, time.UTC), 20162},
+		{time.Date(2025, 3, 16, 0, 0, 0, 0, time.UTC), 20163},
+		{time.Date(1960, 1, 1, 0, 0, 0, 0, time.UTC), -3653},
+		{time.Date(2500, 6, 15, 0, 0, 0, 0, time.UTC), 193744},
+		{time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC), 0},
+		{time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC), -719162},
+		{time.Unix((int64(math.MaxInt32)-1)*86400, 0).UTC(), math.MaxInt32 - 1},
+		{time.Unix(int64(math.MaxInt32)*86400, 0).UTC(), math.MaxInt32},
+		{time.Unix((int64(math.MaxInt32)+1)*86400-1, 999999999).UTC(), math.MaxInt32},
+		// Out-of-range writes keep the saturated-duration fallback.
+		{time.Unix((int64(math.MaxInt32)+1)*86400, 0).UTC(), 106751},
 	} {
-		t.Run(test.date, func(t *testing.T) {
-			when, err := time.Parse(time.RFC3339Nano, test.date)
-			if err != nil {
-				t.Fatal(err)
-			}
+		t.Run(test.date.Format(time.RFC3339Nano), func(t *testing.T) {
+			when := test.date
 			input := row{Required: when, Optional: when, Pointer: &when}
 			want := parquet.Row{
 				parquet.Int32Value(test.day).Level(0, 0, 0),

@@ -89,26 +89,62 @@ func TestWriterDate(t *testing.T) {
 	rows = append(rows, row{Required: late, Optional: late, Pointer: &late})
 	want = append(want, want[0])
 
-	file, err := os.CreateTemp(t.TempDir(), "dates-*.parquet")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer file.Close()
-	writer := parquet.NewWriter(file)
-	for _, row := range rows {
-		if err := writer.Write(row); err != nil {
-			t.Fatal(err)
+	for _, day := range []int64{math.MaxInt32 - 1, math.MaxInt32, math.MaxInt32 + 1} {
+		when := time.Unix((day+1)*86400-1, 999999999).UTC()
+		rows = append(rows, row{Required: when, Optional: when, Pointer: &when})
+		if day > math.MaxInt32 {
+			// Out-of-range writes keep the saturated-duration fallback.
+			day = 106751
 		}
+		midnight := time.Unix(day*86400, 0).UTC()
+		want = append(want, row{Required: midnight, Optional: midnight, Pointer: &midnight})
 	}
-	if err := writer.Close(); err != nil {
-		t.Fatal(err)
-	}
-	got, err := parquet.ReadFile[row](file.Name())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("date round trip: got %+v, want %+v", got, want)
+
+	for _, method := range []string{"classic", "generic", "reflection"} {
+		t.Run(method, func(t *testing.T) {
+			file, err := os.CreateTemp(t.TempDir(), "dates-*.parquet")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			switch method {
+			case "classic":
+				writer := parquet.NewWriter(file)
+				for _, row := range rows {
+					if err := writer.Write(row); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := writer.Close(); err != nil {
+					t.Fatal(err)
+				}
+			case "generic":
+				writer := parquet.NewGenericWriter[row](file)
+				if _, err := writer.Write(rows); err != nil {
+					t.Fatal(err)
+				}
+				if err := writer.Close(); err != nil {
+					t.Fatal(err)
+				}
+			case "reflection":
+				writer := parquet.NewGenericWriter[any](file, parquet.SchemaOf(row{}))
+				for _, row := range rows {
+					if _, err := writer.Write([]any{row}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := writer.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := parquet.ReadFile[row](file.Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("date round trip: got %+v, want %+v", got, want)
+			}
+		})
 	}
 }
 

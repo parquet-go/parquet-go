@@ -93,7 +93,15 @@ func TestConvertTimestampToDateExtremes(t *testing.T) {
 	for _, unit := range []parquet.TimeUnit{parquet.Millisecond, parquet.Microsecond, parquet.Nanosecond} {
 		from := parquet.Timestamp(unit).Type()
 		t.Run(from.String(), func(t *testing.T) {
-			for _, v := range []int64{math.MinInt64, math.MinInt64 + 1, -1, 0, 1, math.MaxInt64 - 1, math.MaxInt64} {
+			values := []int64{math.MinInt64, math.MinInt64 + 1, -1, 0, 1, math.MaxInt64 - 1, math.MaxInt64}
+			// Only millisecond timestamps can reach the int32 day limit.
+			if unit == parquet.Millisecond {
+				const millisPerDay = int64(24 * time.Hour / time.Millisecond)
+				for _, day := range []int64{math.MaxInt32 - 1, math.MaxInt32, math.MaxInt32 + 1} {
+					values = append(values, day*millisPerDay, (day+1)*millisPerDay-1)
+				}
+			}
+			for _, v := range values {
 				instant := timestampInstant(unit, v)
 				day, ok := wantEpochDay(instant)
 				got, err := parquet.Date().Type().ConvertValue(parquet.Int64Value(v), from)
