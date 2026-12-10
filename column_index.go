@@ -171,6 +171,13 @@ func (i *FileColumnIndex) IsDescending() bool {
 	return i.index.BoundaryOrder == format.Descending
 }
 
+// columnIndexUsesInt96TimestampOrder reports whether this index cannot be
+// used with the type-defined comparison used by row sorting.
+func columnIndexUsesInt96TimestampOrder(index ColumnIndex) bool {
+	idx, ok := index.(*FileColumnIndex)
+	return ok && idx.int96TimestampOrder
+}
+
 func (i *FileColumnIndex) hasNaNBounds() bool { return i.nanBounds }
 
 func (i *FileColumnIndex) makeValue(b []byte) Value {

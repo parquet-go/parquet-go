@@ -247,6 +247,10 @@ func rowGroupRangeOfSortedColumns(rg RowGroup, schema *Schema, sorting []Sorting
 			return nil, nil, fmt.Errorf("column index not available for sorting column %s", sortingColumnPath)
 		}
 
+		if columnIndexUsesInt96TimestampOrder(columnIndex) {
+			return nil, nil, fmt.Errorf("timestamp-ordered INT96 page bounds for sorting column %s", sortingColumnPath)
+		}
+
 		leaf, _ := schema.Lookup(sortingColumnPath...)
 		if leaf.MaxDefinitionLevel > 0 {
 			// Non-null page bounds cannot enclose nulls; absent counts are unknown.

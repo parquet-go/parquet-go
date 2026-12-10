@@ -4,7 +4,7 @@ package parquet
 // the recorded timestamp order for an INT96 file index. Search and Find
 // find pages in a single column chunk that might contain the value.
 func Search(index ColumnIndex, value Value, typ Type) int {
-	if idx, ok := index.(*FileColumnIndex); ok && idx.int96TimestampOrder && typ.Kind() == Int96 {
+	if typ.Kind() == Int96 && columnIndexUsesInt96TimestampOrder(index) {
 		return Find(index, value, CompareNullsLast(compareInt96Timestamps))
 	}
 	// NewColumnIndex only sees the physical kind. FLOAT16 shares that kind
