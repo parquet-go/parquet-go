@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"strconv"
 	"sync"
+
+	"github.com/parquet-go/parquet-go/format"
 )
 
 const (
@@ -526,6 +528,28 @@ func makeKeyValueType(keyValueElem reflect.Type, actualKey, actualVal reflect.Ty
 	})
 }
 
+// dateMapValue reports whether keyValue's value column is a DATE.
+// A DATE leaf's Go type is int32, so a key/value struct rebuilt from that
+// Go type loses the annotation.
+func dateMapValue(keyValue Node) bool {
+	value := fieldByName(keyValue, "value")
+	if value == nil || value.Type() == nil {
+		return false
+	}
+	return logicalTypeIs[*format.DateType](value.Type().LogicalType())
+}
+
+// mapEntryNode is the node used to read and write one map entry.
+// DATE values keep the schema node. Rebuilding the entry with schemaOf
+// stores a time.Time as Unix nanoseconds and panics on read, setting an
+// int32 into the time.Time.
+func mapEntryNode(keyValue Node) Node {
+	if dateMapValue(keyValue) {
+		return Required(keyValue)
+	}
+	return schemaOf(keyValue.GoType().Elem())
+}
+
 //go:noinline
 func deconstructFuncOfMap(columnIndex uint16, node Node) (uint16, deconstructFunc) {
 	keyValue, keyOnly, ok := mapKeyValue(node)
@@ -540,9 +564,11 @@ func deconstructFuncOfMap(columnIndex uint16, node Node) (uint16, deconstructFun
 	if keyOnly {
 		return deconstructFuncOfRepeated(columnIndex, fieldByName(keyValue, "key"))
 	}
-	keyValueType := keyValue.GoType()
-	keyValueElem := keyValueType.Elem()
-	nextColumnIndex, deconstruct := deconstructFuncOf(columnIndex, schemaOf(keyValueElem))
+	keyValueElem := keyValue.GoType().Elem()
+	// DATE leaves report Go type int32. schemaOf on that synthetic struct
+	// drops the DATE annotation, and time.Time is then stored as Unix
+	// nanoseconds. Keep the schema node so makeValue sees the DATE type.
+	nextColumnIndex, deconstruct := deconstructFuncOf(columnIndex, mapEntryNode(keyValue))
 	return nextColumnIndex, func(columns [][]Value, levels columnLevels, mapValue reflect.Value) {
 		// A map stored in an interface (a map[string]any field, or a value
 		// passed through map[string]any) has no Len until it is unwrapped.
@@ -990,8 +1016,14 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 		return reconstructFuncOfRepeated(columnIndex, fieldByName(keyValue, "key"), "key")
 	}
 	keyValueElem := keyValue.GoType().Elem()
-	keyValueSchema := schemaOf(keyValueElem)
 	keyInteger, keyUnsigned, keyBits := mapKeyIntegerFormat(fieldByName(keyValue, "key"))
+	// Same DATE case as deconstruct: the synthetic int32 schema makes
+	// AssignValue call reflect.Set of an int32 into a time.Time.
+	if dateMapValue(keyValue) {
+		nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, Required(keyValue), "")
+		return nextColumnIndex, (&mapReconstructor{keyValueElem, reconstruct, keyInteger, keyUnsigned, keyBits}).reconstruct
+	}
+	keyValueSchema := schemaOf(keyValueElem)
 	valueNode := fieldByName(keyValue, "value")
 	var hasCollections bool
 	var invalidList bool
