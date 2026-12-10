@@ -2,6 +2,7 @@ package parquet_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -19,6 +20,7 @@ import (
 	"github.com/parquet-go/parquet-go"
 	"github.com/parquet-go/parquet-go/deprecated"
 	"github.com/parquet-go/parquet-go/internal/quick"
+	"github.com/parquet-go/parquet-go/variant"
 )
 
 const (
@@ -1390,6 +1392,238 @@ func TestReadMapAsAny(t *testing.T) {
 	}
 	if !reflect.DeepEqual(vals, anyd) {
 		t.Errorf("value mismatch: want=%+v got=%+v", anyd, anys)
+	}
+}
+
+func TestReadFlatMapValues(t *testing.T) {
+	type mapValue struct {
+		K    int32  `parquet:"k"`
+		Name string `parquet:"name"`
+	}
+	type record struct {
+		RequiredStrings map[string]string    `parquet:"required_strings,optional"`
+		Strings         map[string]*string   `parquet:"strings,optional"`
+		Ints            map[string]*int32    `parquet:"ints,optional"`
+		Structs         map[string]mapValue  `parquet:"structs,optional"`
+		OptionalStructs map[string]*mapValue `parquet:"optional_structs,optional"`
+	}
+	p := func(s string) *string { return &s }
+	n := int32(42)
+	zero := int32(0)
+	input := []record{
+		{
+			RequiredStrings: map[string]string{"a": "world", "empty": ""},
+			Strings:         map[string]*string{"a": p("hello"), "b": nil, "empty": p("")},
+			Ints:            map[string]*int32{"x": &n, "y": nil, "zero": &zero},
+			Structs:         map[string]mapValue{"s1": {K: 1, Name: "alice"}},
+			OptionalStructs: map[string]*mapValue{"s1": {K: 1, Name: "alice"}, "s2": nil},
+		},
+		{
+			RequiredStrings: map[string]string{"c": "next"},
+			Strings:         map[string]*string{"c": nil},
+			Ints:            map[string]*int32{"c": nil},
+			Structs:         map[string]mapValue{"s2": {}},
+			OptionalStructs: map[string]*mapValue{"s3": nil},
+		},
+		{RequiredStrings: map[string]string{}, Strings: map[string]*string{}, Ints: map[string]*int32{}, Structs: map[string]mapValue{}, OptionalStructs: map[string]*mapValue{}},
+		{},
+	}
+	type obj = map[string]any
+	want := []any{
+		obj{
+			"required_strings": obj{"a": "world", "empty": ""},
+			"strings":          obj{"a": "hello", "b": nil, "empty": ""},
+			"ints":             obj{"x": int32(42), "y": nil, "zero": int32(0)},
+			"structs":          obj{"s1": obj{"k": int32(1), "name": "alice"}},
+			"optional_structs": obj{"s1": obj{"k": int32(1), "name": "alice"}, "s2": nil},
+		},
+		obj{
+			"required_strings": obj{"c": "next"}, "strings": obj{"c": nil}, "ints": obj{"c": nil},
+			"structs": obj{"s2": obj{"k": int32(0), "name": ""}}, "optional_structs": obj{"s3": nil},
+		},
+		obj{"required_strings": obj{}, "strings": obj{}, "ints": obj{}, "structs": obj{}, "optional_structs": obj{}},
+		obj{"required_strings": nil, "strings": nil, "ints": nil, "structs": nil, "optional_structs": nil},
+	}
+	var buf bytes.Buffer
+	if err := parquet.Write(&buf, input); err != nil {
+		t.Fatal(err)
+	}
+	// The fixture has the same rows, written by PyArrow 26.0.1 with nullable
+	// MAP values, including a required and an optional struct value.
+	arrow, err := os.ReadFile("testdata/flat_map_values.parquet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []struct {
+		name string
+		data []byte
+	}{
+		{"Go", buf.Bytes()}, {"PyArrow", arrow},
+	} {
+		t.Run(file.name, func(t *testing.T) {
+			data := bytes.NewReader(file.data)
+			typed, err := parquet.Read[record](data, data.Size())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(typed, input) {
+				t.Errorf("typed maps: got %#v, want %#v", typed, input)
+			}
+			got, err := parquet.Read[any](data, data.Size())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("untyped maps: got %#v, want %#v", got, want)
+			}
+			gotJSON, err := json.Marshal(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantJSON, err := json.Marshal(want)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(gotJSON, wantJSON) {
+				t.Errorf("JSON maps: got %s, want %s", gotJSON, wantJSON)
+			}
+			r := parquet.NewGenericReader[any](data)
+			defer r.Close()
+			batch := make([]any, 1)
+			var retained []any
+			for i := range want {
+				n, err := r.Read(batch)
+				if n != 1 || (err != nil && err != io.EOF) {
+					t.Fatalf("row %d: n=%d err=%v", i, n, err)
+				}
+				retained = append(retained, batch[0])
+				if !reflect.DeepEqual(retained, want[:i+1]) {
+					t.Errorf("retained maps: got %#v, want %#v", retained, want[:i+1])
+				}
+			}
+		})
+	}
+
+	type integerValue struct {
+		N int32 `parquet:"n"`
+	}
+	raw := []byte("raw")
+	for _, test := range []struct {
+		name  string
+		input any
+		want  any
+	}{
+		{"schema-matching group", struct{ M map[string]integerValue }{map[string]integerValue{"key": {17}}}, obj{"M": obj{"key": obj{"n": int32(17)}}}},
+		{"required binary", struct{ M map[string][]byte }{map[string][]byte{"key": raw}}, obj{"M": obj{"key": raw}}},
+		{"optional binary", struct{ M map[string]*[]byte }{map[string]*[]byte{"key": &raw, "null": nil}}, obj{"M": obj{"key": "raw", "null": nil}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			schema := parquet.SchemaOf(test.input)
+			var buf bytes.Buffer
+			if err := parquet.Write[any](&buf, []any{test.input}, schema); err != nil {
+				t.Fatal(err)
+			}
+			data := bytes.NewReader(buf.Bytes())
+			file, err := parquet.OpenFile(data, data.Size())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var reconstructed any
+			if err := file.Schema().Reconstruct(&reconstructed, schema.Deconstruct(nil, test.input)); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(reconstructed, test.want) {
+				t.Errorf("untyped maps: got %#v, want %#v", reconstructed, test.want)
+			}
+			read, err := parquet.Read[any](data, data.Size())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(read, []any{test.want}) {
+				t.Errorf("untyped maps: got %#v, want %#v", read, []any{test.want})
+			}
+		})
+	}
+}
+
+// Flat JSON, DECIMAL and VARIANT values keep their physical Go representation.
+func TestReadFlatMapLogicalValueTypes(t *testing.T) {
+	document := []byte(`{"n":1}`)
+	metadata, value, err := variant.Marshal(int64(7))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name   string
+		node   parquet.Node
+		values []parquet.Value
+		want   any
+	}{
+		{"JSON", parquet.JSON(), []parquet.Value{parquet.ByteArrayValue(document)}, document},
+		{"JSON group", parquet.Group{"document": parquet.JSON()}, []parquet.Value{parquet.ByteArrayValue(document)}, struct {
+			Document []byte `parquet:"document"`
+		}{document}},
+		{"DECIMAL", parquet.Decimal(2, 9, parquet.Int32Type), []parquet.Value{parquet.Int32Value(125)}, int32(125)},
+		{"VARIANT", parquet.Variant(), []parquet.Value{parquet.ByteArrayValue(metadata), parquet.ByteArrayValue(value)}, struct {
+			Metadata []byte `parquet:"metadata"`
+			Value    []byte `parquet:"value"`
+		}{metadata, value}},
+	} {
+		for _, optional := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/optional=%t", test.name, optional), func(t *testing.T) {
+				node, definitionLevel := test.node, 1
+				want := map[string]any{"key": test.want}
+				if optional {
+					node = parquet.Optional(node)
+					definitionLevel++
+					p := reflect.New(reflect.TypeOf(test.want))
+					p.Elem().Set(reflect.ValueOf(test.want))
+					want["key"] = p.Interface()
+					want["null"] = reflect.Zero(p.Type()).Interface()
+				}
+				schema := parquet.NewSchema("record", parquet.Group{"m": parquet.Map(parquet.String(), node)})
+				columns := make([][]parquet.Value, len(test.values)+1)
+				columns[0] = []parquet.Value{parquet.ByteArrayValue([]byte("key")).Level(0, 1, 0)}
+				for i, v := range test.values {
+					columns[i+1] = []parquet.Value{v.Level(0, definitionLevel, i+1)}
+				}
+				if optional {
+					columns[0] = append(columns[0], parquet.ByteArrayValue([]byte("null")).Level(1, 1, 0))
+					for i := range test.values {
+						columns[i+1] = append(columns[i+1], parquet.NullValue().Level(1, 1, i+1))
+					}
+				}
+				row := parquet.MakeRow(columns...)
+				var buf bytes.Buffer
+				w := parquet.NewWriter(&buf, schema)
+				if _, err := w.WriteRows([]parquet.Row{row}); err != nil {
+					t.Fatal(err)
+				}
+				if err := w.Close(); err != nil {
+					t.Fatal(err)
+				}
+				data := bytes.NewReader(buf.Bytes())
+				file, err := parquet.OpenFile(data, data.Size())
+				if err != nil {
+					t.Fatal(err)
+				}
+				var reconstructed any
+				if err := file.Schema().Reconstruct(&reconstructed, row); err != nil {
+					t.Fatal(err)
+				}
+				expected := map[string]any{"m": want}
+				if !reflect.DeepEqual(reconstructed, expected) {
+					t.Errorf("reconstructed %#v, want %#v", reconstructed, expected)
+				}
+				read, err := parquet.Read[any](data, data.Size())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(read, []any{expected}) {
+					t.Errorf("read %#v, want %#v", read, []any{expected})
+				}
+			})
+		}
 	}
 }
 
