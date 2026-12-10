@@ -1210,11 +1210,7 @@ func encodeBigFloat(col ColumnBuffer, levels columnLevels, f *big.Float, typ Typ
 		if !decimal64FitsPrecision(value, decimal.Precision) {
 			panic("writeBigFloat: decimal value exceeds precision")
 		}
-		if kind == Int32 {
-			col.writeInt32(levels, int32(value))
-		} else {
-			col.writeInt64(levels, value)
-		}
+		col.writeInt64(levels, value)
 		return
 	}
 	// Round to nearest integer (add 0.5 and truncate for positive, subtract 0.5 for negative)
