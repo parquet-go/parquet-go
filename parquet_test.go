@@ -1400,6 +1400,7 @@ func TestReadFlatMapValues(t *testing.T) {
 	}
 	type record struct {
 		Strings        map[string]string    `parquet:"strings"`
+		RepeatedString map[string][]string  `parquet:"repeated_string"`
 		Binary         map[string][]byte    `parquet:"binary"`
 		OptionalString map[string]*string   `parquet:"optional_string"`
 		OptionalInt    map[string]*int32    `parquet:"optional_int"`
@@ -1410,6 +1411,7 @@ func TestReadFlatMapValues(t *testing.T) {
 	id := uuid.MustParse("00112233-4455-6677-8899-aabbccddeeff")
 	input := []record{{
 		Strings:        map[string]string{"a": text},
+		RepeatedString: map[string][]string{"a": {text, "世界"}, "empty": {}},
 		Binary:         map[string][]byte{"a": []byte(text)},
 		OptionalString: map[string]*string{"a": &text, "null": nil},
 		OptionalInt:    map[string]*int32{"a": &number, "null": nil},
@@ -1420,6 +1422,7 @@ func TestReadFlatMapValues(t *testing.T) {
 	binary := []byte(text)
 	want := []any{obj{
 		"strings":         obj{"a": text},
+		"repeated_string": obj{"a": [][]byte{[]byte(text), []byte("世界")}, "empty": [][]byte{}},
 		"binary":          obj{"a": binary},
 		"optional_string": obj{"a": &binary, "null": (*[]byte)(nil)},
 		"optional_int":    obj{"a": &number, "null": (*int32)(nil)},
@@ -1465,6 +1468,17 @@ func TestReadFlatMapValues(t *testing.T) {
 	}
 	if !reflect.DeepEqual(concrete, input) {
 		t.Errorf("concrete maps: got %#v, want %#v", concrete, input)
+	}
+	type stringValue string
+	type namedRecord struct {
+		Strings map[string]stringValue `parquet:"strings"`
+	}
+	named, err := parquet.Read[any](data, data.Size(), parquet.SchemaOf(new(namedRecord)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []any{obj{"strings": obj{"a": stringValue(text)}}}; !reflect.DeepEqual(named, want) {
+		t.Errorf("Go schema strings: got %#v, want %#v", named, want)
 	}
 }
 
