@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/parquet-go/parquet-go"
@@ -560,6 +562,58 @@ func TestDeconstructionReconstruction(t *testing.T) {
 				if unexpected != nil {
 					t.Errorf("unexpected column index %d found with %d values in it", columnIndex, len(unexpected))
 				}
+			}
+		})
+	}
+}
+
+func TestDeconstructDate(t *testing.T) {
+	type row struct {
+		Required time.Time  `parquet:"required,date"`
+		Optional time.Time  `parquet:"optional,date,optional"`
+		Pointer  *time.Time `parquet:"pointer,date"`
+	}
+	schema := parquet.SchemaOf(row{})
+	for _, test := range []struct {
+		date time.Time
+		day  int32
+	}{
+		{time.Date(2025, 3, 15, 0, 0, 0, 0, time.UTC), 20162},
+		{time.Date(2025, 3, 15, 23, 59, 59, 999999999, time.UTC), 20162},
+		{time.Date(2025, 3, 16, 0, 0, 0, 0, time.UTC), 20163},
+		{time.Date(1960, 1, 1, 0, 0, 0, 0, time.UTC), -3653},
+		{time.Date(2500, 6, 15, 0, 0, 0, 0, time.UTC), 193744},
+		{time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC), 0},
+		{time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC), -719162},
+		{time.Unix((int64(math.MaxInt32)-1)*86400, 0).UTC(), math.MaxInt32 - 1},
+		{time.Unix(int64(math.MaxInt32)*86400, 0).UTC(), math.MaxInt32},
+		{time.Unix((int64(math.MaxInt32)+1)*86400-1, 999999999).UTC(), math.MaxInt32},
+		// Out-of-range writes keep the saturated-duration fallback.
+		{time.Unix((int64(math.MaxInt32)+1)*86400, 0).UTC(), 106751},
+	} {
+		t.Run(test.date.Format(time.RFC3339Nano), func(t *testing.T) {
+			when := test.date
+			input := row{Required: when, Optional: when, Pointer: &when}
+			want := parquet.Row{
+				parquet.Int32Value(test.day).Level(0, 0, 0),
+				parquet.Int32Value(test.day).Level(0, 1, 1),
+				parquet.Int32Value(test.day).Level(0, 1, 2),
+			}
+			if when.IsZero() {
+				want[1] = parquet.NullValue().Level(0, 0, 1)
+			}
+			got := schema.Deconstruct(nil, input)
+			if !got.Equal(want) {
+				t.Fatalf("date values: got %+v, want %+v", got, want)
+			}
+
+			input.Optional = time.Time{}
+			input.Pointer = nil
+			want[1] = parquet.NullValue().Level(0, 0, 1)
+			want[2] = parquet.NullValue().Level(0, 0, 2)
+			got = schema.Deconstruct(got[:0], input)
+			if !got.Equal(want) {
+				t.Fatalf("date values with nulls: got %+v, want %+v", got, want)
 			}
 		})
 	}

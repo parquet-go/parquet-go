@@ -93,7 +93,18 @@ func TestConvertTimestampToDateExtremes(t *testing.T) {
 	for _, unit := range []parquet.TimeUnit{parquet.Millisecond, parquet.Microsecond, parquet.Nanosecond} {
 		from := parquet.Timestamp(unit).Type()
 		t.Run(from.String(), func(t *testing.T) {
-			for _, v := range []int64{math.MinInt64, math.MinInt64 + 1, -1, 0, 1, math.MaxInt64 - 1, math.MaxInt64} {
+			values := []int64{math.MinInt64, math.MinInt64 + 1, -1, 0, 1, math.MaxInt64 - 1, math.MaxInt64}
+			if unit == parquet.Nanosecond {
+				values = append(values, time.Date(2025, 3, 15, 23, 59, 59, 999_999_999, time.UTC).UnixNano())
+			}
+			// Only millisecond timestamps can reach the int32 day limit.
+			if unit == parquet.Millisecond {
+				const millisPerDay = int64(24 * time.Hour / time.Millisecond)
+				for _, day := range []int64{math.MaxInt32 - 1, math.MaxInt32, math.MaxInt32 + 1} {
+					values = append(values, day*millisPerDay, (day+1)*millisPerDay-1)
+				}
+			}
+			for _, v := range values {
 				instant := timestampInstant(unit, v)
 				day, ok := wantEpochDay(instant)
 				got, err := parquet.Date().Type().ConvertValue(parquet.Int64Value(v), from)
@@ -430,6 +441,10 @@ func timestampInstant(unit parquet.TimeUnit, v int64) time.Time {
 }
 
 func wantEpochDay(t time.Time) (int32, bool) {
+	if sec := t.Unix(); sec >= 0 {
+		day := sec / 86400
+		return int32(day), day <= math.MaxInt32
+	}
 	epoch := time.Unix(0, 0)
 	d := t.Sub(epoch)
 	if epoch.Add(d).Equal(t) {
