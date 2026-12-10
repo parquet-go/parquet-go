@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/parquet-go/parquet-go"
@@ -113,9 +114,10 @@ func TestUnsupportedColumnOrderIgnoresStatisticsAndIndex(t *testing.T) {
 		for _, tc := range []struct {
 			name  string
 			order thrift.UnionMember
+			want  format.ColumnOrderValue
 		}{
-			{name: "IEEE_754_TOTAL_ORDER", order: &testIEEE754TotalOrder{}},
-			{name: "INT96_TIMESTAMP_ORDER", order: &testINT96TimestampOrder{}},
+			{name: "IEEE_754_TOTAL_ORDER", order: &testIEEE754TotalOrder{}, want: &format.IEEE754TotalOrder{}},
+			{name: "INT96_TIMESTAMP_ORDER", order: &testINT96TimestampOrder{}, want: &format.Int96TimestampOrder{}},
 			{name: "empty union", order: nil},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -135,6 +137,11 @@ func TestUnsupportedColumnOrderIgnoresStatisticsAndIndex(t *testing.T) {
 						f, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)), mode.opts...)
 						if err != nil {
 							t.Fatal(err)
+						}
+
+						gotOrder := f.Metadata().ColumnOrders[0].Value
+						if reflect.TypeOf(gotOrder) != reflect.TypeOf(tc.want) {
+							t.Errorf("metadata order = %T, want %T", gotOrder, tc.want)
 						}
 
 						rg := f.RowGroups()[0]
