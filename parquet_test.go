@@ -1478,6 +1478,47 @@ func TestReadFlatMapValues(t *testing.T) {
 			}
 		})
 	}
+
+	type integerValue struct {
+		N int32 `parquet:"n"`
+	}
+	raw := []byte("raw")
+	for _, test := range []struct {
+		name  string
+		input any
+		want  any
+	}{
+		{"schema-matching group", struct{ M map[string]integerValue }{map[string]integerValue{"key": {17}}}, obj{"M": obj{"key": obj{"n": int32(17)}}}},
+		{"required binary", struct{ M map[string][]byte }{map[string][]byte{"key": raw}}, obj{"M": obj{"key": raw}}},
+		{"optional binary", struct{ M map[string]*[]byte }{map[string]*[]byte{"key": &raw, "null": nil}}, obj{"M": obj{"key": "raw", "null": nil}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			schema := parquet.SchemaOf(test.input)
+			var buf bytes.Buffer
+			if err := parquet.Write[any](&buf, []any{test.input}, schema); err != nil {
+				t.Fatal(err)
+			}
+			data := bytes.NewReader(buf.Bytes())
+			file, err := parquet.OpenFile(data, data.Size())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var reconstructed any
+			if err := file.Schema().Reconstruct(&reconstructed, schema.Deconstruct(nil, test.input)); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(reconstructed, test.want) {
+				t.Errorf("untyped maps: got %#v, want %#v", reconstructed, test.want)
+			}
+			read, err := parquet.Read[any](data, data.Size())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(read, []any{test.want}) {
+				t.Errorf("untyped maps: got %#v, want %#v", read, []any{test.want})
+			}
+		})
+	}
 }
 
 // Flat JSON, DECIMAL and VARIANT values keep their physical Go representation.
@@ -1494,6 +1535,9 @@ func TestReadFlatMapLogicalValueTypes(t *testing.T) {
 		want   any
 	}{
 		{"JSON", parquet.JSON(), []parquet.Value{parquet.ByteArrayValue(document)}, document},
+		{"JSON group", parquet.Group{"document": parquet.JSON()}, []parquet.Value{parquet.ByteArrayValue(document)}, struct {
+			Document []byte `parquet:"document"`
+		}{document}},
 		{"DECIMAL", parquet.Decimal(2, 9, parquet.Int32Type), []parquet.Value{parquet.Int32Value(125)}, int32(125)},
 		{"VARIANT", parquet.Variant(), []parquet.Value{parquet.ByteArrayValue(metadata), parquet.ByteArrayValue(value)}, struct {
 			Metadata []byte `parquet:"metadata"`
