@@ -22,6 +22,25 @@ import (
 	"github.com/parquet-go/parquet-go/internal/quick"
 )
 
+func TestReadUint64PyArrow(t *testing.T) {
+	// Written by PyArrow 26.0.1:
+	// pq.write_table(pa.table({"u64": pa.array([0, 1, None, 18446744073709551615],
+	//     type=pa.uint64())}), "uint64.parquet")
+	rows, err := parquet.ReadFile[any]("testdata/uint64.parquet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []any{
+		map[string]any{"u64": uint64(0)},
+		map[string]any{"u64": uint64(1)},
+		map[string]any{"u64": nil},
+		map[string]any{"u64": uint64(1<<64 - 1)},
+	}
+	if !reflect.DeepEqual(rows, want) {
+		t.Errorf("value mismatch: got %#v, want %#v", rows, want)
+	}
+}
+
 func TestGenericReader(t *testing.T) {
 	testGenericReader[booleanColumn](t)
 	testGenericReader[int8Column](t)

@@ -117,3 +117,16 @@ func (t uint64Type) NewDictionary(columnIndex, numValues int, data encoding.Valu
 func (t uint64Type) NewPage(columnIndex, numValues int, data encoding.Values) Page {
 	return newUint64Page(t, makeColumnIndex(columnIndex), makeNumValues(numValues), data)
 }
+
+func (t uint64Type) AssignValue(dst reflect.Value, src Value) error {
+	v := src.uint64()
+	switch dst.Kind() {
+	case reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int, reflect.Int64:
+		dst.SetInt(int64(v))
+	case reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint, reflect.Uint64, reflect.Uintptr:
+		dst.SetUint(v)
+	default:
+		dst.Set(reflect.ValueOf(v))
+	}
+	return nil
+}

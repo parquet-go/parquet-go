@@ -1203,6 +1203,31 @@ func TestParquetAnyValueConversions(t *testing.T) {
 			},
 		},
 		{
+			name: "unsigned integers",
+			input: obj{
+				"Zero": uint64(0),
+				"Low":  uint64(1<<63 - 1),
+				"High": uint64(1 << 63),
+				"Max":  uint64(1<<64 - 1),
+				"List": arr{uint64(0), uint64(1<<63 - 1), uint64(1 << 63), uint64(1<<64 - 1)},
+				"Optional": obj{
+					"Value": uint64(1<<64 - 1),
+					"Null":  nil,
+				},
+			},
+			schema: parquet.Group{
+				"Zero": parquet.Uint(64),
+				"Low":  parquet.Uint(64),
+				"High": parquet.Uint(64),
+				"Max":  parquet.Uint(64),
+				"List": parquet.List(parquet.Uint(64)),
+				"Optional": parquet.Group{
+					"Value": parquet.Optional(parquet.Uint(64)),
+					"Null":  parquet.Optional(parquet.Uint(64)),
+				},
+			},
+		},
+		{
 			name: "repeated values",
 			input: obj{
 				"A": arr{"foo", "bar", "baz"},
