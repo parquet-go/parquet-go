@@ -7,8 +7,6 @@ import (
 	"reflect"
 	"strconv"
 	"sync"
-
-	"github.com/parquet-go/parquet-go/format"
 )
 
 const (
@@ -997,13 +995,8 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 	valueNode := fieldByName(keyValue, "value")
 	var hasCollections bool
 	var invalidList bool
-	_, fileValue := keyValue.(*Column)
 	forEachNodeOf("value", valueNode, func(name string, child Node) {
 		hasCollections = hasCollections || isList(child) || isMap(child)
-		switch logicalTypeValueOf(child.Type().LogicalType()).(type) {
-		case *format.JsonType, *format.DecimalType, *format.VariantType:
-			fileValue = false
-		}
 		if isList(child) {
 			_, _, ok := listLogicalElement(child, name)
 			invalidList = invalidList || !ok
@@ -1016,29 +1009,7 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 	}
 	if !hasCollections || EqualNodes(Required(keyValue), keyValueSchema) {
 		nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, keyValueSchema, "")
-		r := &mapReconstructor{keyValueElem, reconstruct, keyInteger, keyUnsigned, keyBits}
-		if fileValue && !hasCollections && (valueNode.Optional() || !valueNode.Leaf() || !EqualNodes(valueNode, fieldByName(keyValueSchema, "value"))) {
-			// Preserve file value nodes for any, but keep concrete Go schemas
-			// and typed destinations on their existing reconstruction path.
-			valueColumnIndex, reconstructKey := reconstructFuncOf(columnIndex, fieldByName(keyValueSchema, "key"), "key")
-			_, reconstructValue := reconstructFuncOf(valueColumnIndex, valueNode, "value")
-			untyped := (&collectionMapReconstructor{
-				keyType: keyValueElem.Field(0).Type, keyColumns: int(valueColumnIndex - columnIndex),
-				reconstructKey: reconstructKey, reconstructValue: reconstructValue,
-				keyInteger: keyInteger, keyUnsigned: keyUnsigned, keyBits: keyBits,
-			}).reconstruct
-			return nextColumnIndex, func(value reflect.Value, levels columnLevels, columns [][]Value) error {
-				t := value.Type()
-				if t.Kind() == reflect.Map {
-					t = t.Elem()
-				}
-				if t.Kind() == reflect.Interface && t.NumMethod() == 0 {
-					return untyped(value, levels, columns)
-				}
-				return r.reconstruct(value, levels, columns)
-			}
-		}
-		return nextColumnIndex, r.reconstruct
+		return nextColumnIndex, (&mapReconstructor{keyValueElem, reconstruct, keyInteger, keyUnsigned, keyBits}).reconstruct
 	}
 
 	keyNode := fieldByName(keyValue, "key")
