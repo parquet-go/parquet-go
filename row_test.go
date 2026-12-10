@@ -619,6 +619,30 @@ func TestDeconstructDate(t *testing.T) {
 	}
 }
 
+func TestReconstructUint64(t *testing.T) {
+	type record struct{ Value uint64 }
+	type untyped struct{ Value any }
+	schema := parquet.SchemaOf(record{})
+	for _, v := range []uint64{0, 1<<63 - 1, 1 << 63, 1<<64 - 1} {
+		row := schema.Deconstruct(nil, record{v})
+		for _, test := range []struct {
+			dst  any
+			want any
+		}{
+			{new(any), map[string]any{"Value": v}},
+			{&map[string]any{}, map[string]any{"Value": v}},
+			{new(untyped), untyped{v}},
+		} {
+			if err := schema.Reconstruct(test.dst, row); err != nil {
+				t.Fatal(err)
+			}
+			if got := reflect.ValueOf(test.dst).Elem().Interface(); !reflect.DeepEqual(got, test.want) {
+				t.Errorf("reconstruct %d into %T: got %#v, want %#v", v, test.dst, got, test.want)
+			}
+		}
+	}
+}
+
 func TestReconstructMapInInterface(t *testing.T) {
 	type S struct {
 		M any
