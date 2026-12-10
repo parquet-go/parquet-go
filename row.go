@@ -1068,7 +1068,15 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 	// AssignValue call reflect.Set of that integer into a time.Time.
 	if mapEntryKeepsSchema(keyValue) {
 		nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, Required(keyValue), "")
-		return nextColumnIndex, mapReconstructFunc(&mapReconstructor{keyValueElem, reconstruct, keyInteger, keyUnsigned, keyBits, valueUint64})
+		return nextColumnIndex, mapReconstructFunc(&mapReconstructor{
+			entryType:        keyValueElem,
+			untypedEntryType: keyValueElem,
+			reconstructEntry: reconstruct,
+			keyInteger:       keyInteger,
+			keyUnsigned:      keyUnsigned,
+			keyBits:          keyBits,
+			valueUint64:      valueUint64,
+		})
 	}
 	keyValueSchema := schemaOf(keyValueElem)
 	valueNode := fieldByName(keyValue, "value")
@@ -1091,7 +1099,7 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 		// Empty-interface assignment preserves required STRING values as strings.
 		// Keep the original entry type for typed destinations and other values.
 		untypedEntryType := keyValueElem
-		if valueNode.Required() && logicalTypeIs[*format.StringType](valueNode.Type().LogicalType()) && keyValueElem.Field(1).Type.Kind() == reflect.Slice {
+		if valueNode.Required() && logicalTypeIs[*format.StringType](valueNode.Type().LogicalType()) && keyValueElem.Field(1).Type == reflect.TypeFor[[]byte]() {
 			untypedEntryType = makeKeyValueType(keyValueElem, keyValueElem.Field(0).Type, reflect.TypeFor[any]())
 		}
 		return nextColumnIndex, mapReconstructFunc(&mapReconstructor{

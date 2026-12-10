@@ -706,6 +706,31 @@ func TestReconstructMapInInterface(t *testing.T) {
 			t.Fatal(err)
 		}
 		testReconstructMapReuse(t, schema, buf.Bytes(), want)
+
+		// An explicit schema also preserves named byte slices in untyped reads.
+		untyped := make([]any, len(want))
+		for i, row := range want {
+			m := make(map[string]any, len(row.M))
+			for k, v := range row.M {
+				m[k] = v
+			}
+			untyped[i] = map[string]any{"M": m}
+		}
+		got, err := parquet.Read[any](bytes.NewReader(buf.Bytes()), int64(buf.Len()), schema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader := parquet.NewGenericReader[any](bytes.NewReader(buf.Bytes()), schema)
+		defer reader.Close()
+		batch := make([]any, len(want))
+		if n, err := reader.Read(batch); n != len(want) || (err != nil && err != io.EOF) {
+			t.Fatalf("Read: n=%d, err=%v", n, err)
+		}
+		for _, rows := range [][]any{got, batch} {
+			if !reflect.DeepEqual(rows, untyped) {
+				t.Errorf("untyped named byte slices: got %#v, want %#v", rows, untyped)
+			}
+		}
 	})
 
 	t.Run("nested Go value", func(t *testing.T) {
