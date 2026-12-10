@@ -725,6 +725,7 @@ func TestBigFloatDecimalWrite(t *testing.T) {
 				{fmt.Sprint(physical.limit), 0, 0, "", true},
 				{fmt.Sprint(-physical.limit), 0, 0, "", true},
 				{"18446744073709551616", 0, 0, "", true},
+				{"-18446744073709551616", 0, 0, "", true},
 				{fmt.Sprintf("%d.5", physical.limit-1), 0, 0, "", true},
 				{fmt.Sprintf("-%d.5", physical.limit-1), 0, 0, "", true},
 				{"0.48", 2, 48, "dictionary", false},
