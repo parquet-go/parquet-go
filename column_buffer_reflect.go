@@ -1199,15 +1199,15 @@ func encodeBigFloat(col ColumnBuffer, levels columnLevels, f *big.Float, typ Typ
 		if s.scaled.IsInf() {
 			panic("writeBigFloat: non-finite decimal value")
 		}
-		value, accuracy := int64(0), big.Exact
+		value := int64(0)
 		if exp := s.scaled.MantExp(nil); exp > 0 {
 			// Round to an integer without increasing the working precision.
 			s.scaled.SetMode(big.ToNearestAway).SetPrec(min(prec, uint(exp)))
-			value, accuracy = s.scaled.Int64()
+			value, _ = s.scaled.Int64()
 		} else if exp == 0 {
 			value = int64(s.scaled.Sign())
 		}
-		if accuracy != big.Exact || !decimal64FitsPrecision(value, decimal.Precision) {
+		if !decimal64FitsPrecision(value, decimal.Precision) {
 			panic("writeBigFloat: decimal value exceeds precision")
 		}
 		if kind == Int32 {
