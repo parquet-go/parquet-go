@@ -39,13 +39,25 @@ type Column struct {
 	maxRepetitionLevel byte
 	maxDefinitionLevel byte
 	index              uint16
-	ignoreOrder        bool
+	ignoreOrder        bool // not safe for type-defined row sorting or copying to a writer
 }
 
 // Type returns the type of the column.
 //
 // The returned value is unspecified if c is not a leaf column.
 func (c *Column) Type() Type { return c.typ }
+
+func (c *Column) usesInt96TimestampOrder() bool {
+	if c.order == nil {
+		return false
+	}
+	_, ok := c.order.Value.(*format.Int96TimestampOrder)
+	return ok
+}
+
+func (c *Column) supportsBounds() bool {
+	return !c.ignoreOrder || c.usesInt96TimestampOrder()
+}
 
 // Optional returns true if the column is optional.
 func (c *Column) Optional() bool { return schemaRepetitionTypeOf(c.schema) == format.Optional }
@@ -415,12 +427,20 @@ func (cl *columnLoader) open(file *File, metadata *format.FileMetaData, columnIn
 
 		if cl.columnOrderIndex < len(metadata.ColumnOrders) {
 			order := &metadata.ColumnOrders[cl.columnOrderIndex]
-			if _, ok := order.Value.(*format.TypeDefinedOrder); !ok {
-				// The Parquet spec requires ignoring min/max statistics when
-				// a column uses a ColumnOrder the reader does not support.
+			switch order.Value.(type) {
+			case *format.TypeDefinedOrder:
+				if !c.ignoreOrder {
+					c.order = order
+				}
+			case *format.Int96TimestampOrder:
+				if !c.ignoreOrder && c.typ.Kind() == Int96 {
+					c.order = order
+				}
+				// Readers can use timestamp bounds, but writers still use
+				// TYPE_ORDER and row sorting still relies on Type.Compare.
 				c.ignoreOrder = true
-			} else if !c.ignoreOrder {
-				c.order = order
+			default:
+				c.ignoreOrder = true
 			}
 			cl.columnOrderIndex++
 		}

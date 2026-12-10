@@ -100,18 +100,34 @@ func (f *formatColumnIndex) IsDescending() bool {
 func (f *formatColumnIndex) hasNaNBounds() bool { return f.nanBounds }
 
 type FileColumnIndex struct {
-	index     *format.ColumnIndex
-	kind      Kind
-	nanBounds bool
+	index               *format.ColumnIndex
+	kind                Kind
+	nanBounds           bool
+	int96TimestampOrder bool
 }
 
-func makeFileColumnIndex(index *format.ColumnIndex, typ Type) FileColumnIndex {
+func makeFileColumnIndex(index *format.ColumnIndex, col *Column) (FileColumnIndex, bool) {
+	typ := col.Type()
 	kind := typ.Kind()
-	return FileColumnIndex{
-		index:     index,
-		kind:      kind,
-		nanBounds: floatingPageBoundsAreNaN(kind, index) || float16FormatIndexHasNaN(typ, index),
+	timestampOrder := col.usesInt96TimestampOrder()
+	if timestampOrder {
+		n := len(index.NullPages)
+		if len(index.MinValues) != n || len(index.MaxValues) != n ||
+			(len(index.NullCounts) != 0 && len(index.NullCounts) != n) {
+			return FileColumnIndex{}, false
+		}
+		for i, isNull := range index.NullPages {
+			if !isNull && !validInt96TimestampBounds(index.MinValues[i], index.MaxValues[i]) {
+				return FileColumnIndex{}, false
+			}
+		}
 	}
+	return FileColumnIndex{
+		index:               index,
+		kind:                kind,
+		nanBounds:           floatingPageBoundsAreNaN(kind, index) || float16FormatIndexHasNaN(typ, index),
+		int96TimestampOrder: timestampOrder,
+	}, true
 }
 
 func (i *FileColumnIndex) NumPages() int {

@@ -865,9 +865,11 @@ func (g *FileRowGroup) init(file *File, columns []*Column, rowGroup *format.RowG
 
 		if chunk.CryptoMetadata.Value == nil || fileColumnChunks[i].decryptionKey != nil {
 			j := (int(rowGroup.Ordinal) * len(columns)) + i
-			if !columns[i].ignoreOrder && len(file.columnIndexes) > 0 && chunk.ColumnIndexOffset > 0 {
-				fileColumnIndexes[i] = makeFileColumnIndex(&file.columnIndexes[j], columns[i].Type())
-				fileColumnChunks[i].columnIndex.Store(&fileColumnIndexes[i])
+			if columns[i].supportsBounds() && len(file.columnIndexes) > 0 && chunk.ColumnIndexOffset > 0 {
+				if index, ok := makeFileColumnIndex(&file.columnIndexes[j], columns[i]); ok {
+					fileColumnIndexes[i] = index
+					fileColumnChunks[i].columnIndex.Store(&fileColumnIndexes[i])
+				}
 			}
 			if len(file.offsetIndexes) > 0 && chunk.OffsetIndexOffset > 0 {
 				fileOffsetIndexes[i] = FileOffsetIndex{index: &file.offsetIndexes[j]}
@@ -994,15 +996,19 @@ func (c *FileColumnChunk) Column() int { return int(c.column.Index()) }
 // ok is false when either statistic is missing, when the column order is
 // undefined or unsupported, or when a FLOAT or DOUBLE statistic is NaN.
 //
-// Footer statistics use the type-defined column order. Under that order a
-// minimum of +0 also admits -0, and a maximum of -0 also admits +0. Bounds
+// Bounds honor TYPE_ORDER and, for INT96, INT96_TIMESTAMP_ORDER. Under
+// TYPE_ORDER a floating-point minimum of +0 also admits -0, and a maximum
+// of -0 also admits +0. Bounds
 // returns the stored endpoints with their signs unchanged, so callers that
 // need both zeros covered widen a +0 minimum to -0 and a -0 maximum to +0.
 func (c *FileColumnChunk) Bounds() (min, max Value, ok bool) {
-	if c.column.ignoreOrder {
+	if !c.column.supportsBounds() {
 		return min, max, false
 	}
 	stats := &c.chunk.MetaData.Statistics
+	if c.column.usesInt96TimestampOrder() && !validInt96TimestampBounds(stats.MinValue, stats.MaxValue) {
+		return min, max, false
+	}
 	columnKind := c.Type().Kind()
 	hasMinValue := stats.MinValue != nil
 	hasMaxValue := stats.MaxValue != nil
@@ -1142,7 +1148,7 @@ func (c *FileColumnChunk) readColumnIndexFrom(reader io.ReaderAt) (*FileColumnIn
 	if err := c.errIfMissingKey(); err != nil {
 		return nil, err
 	}
-	if c.column.ignoreOrder {
+	if !c.column.supportsBounds() {
 		return nil, nil
 	}
 	if index := c.columnIndex.Load(); index != nil {
@@ -1180,8 +1186,11 @@ func (c *FileColumnChunk) readColumnIndexFrom(reader io.ReaderAt) (*FileColumnIn
 	if decErr != nil {
 		return nil, fmt.Errorf("decode column index: rowGroup=%d columnChunk=%d/%d: %w", c.rowGroup.Ordinal, c.Column(), len(c.rowGroup.Columns), decErr)
 	}
-	index := new(FileColumnIndex)
-	*index = makeFileColumnIndex(&columnIndex, c.column.Type())
+	fileIndex, ok := makeFileColumnIndex(&columnIndex, c.column)
+	if !ok {
+		return nil, nil
+	}
+	index := &fileIndex
 	// We do a CAS (and Load on CAS failure) instead of a simple Store for
 	// the nice property that concurrent calling goroutines will only ever
 	// observe a single pointer value for the result.
