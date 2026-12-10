@@ -700,6 +700,9 @@ func TestFixedLenDecimalWriteFloat(t *testing.T) {
 }
 
 func TestBigFloatDecimalWrite(t *testing.T) {
+	const floatPrecision = 256
+	belowHalf := fmt.Sprintf("0x%sp-%d", strings.Repeat("f", floatPrecision/4), floatPrecision+1)
+	belowCentHalf := new(big.Float).SetPrec(floatPrecision).SetMode(big.ToZero).SetRat(big.NewRat(1, 200)).Text('p', 0)
 	for _, physical := range []struct {
 		typ       Type
 		precision int
@@ -720,6 +723,9 @@ func TestBigFloatDecimalWrite(t *testing.T) {
 				{"48", 0, 48, "", false}, {"57", 0, 57, "", false},
 				{"0.48", 2, 48, "", false}, {"0", 0, 0, "", false},
 				{"-1.125", 2, -113, "", false},
+				{"0.5", 0, 1, "", false}, {"-0.5", 0, -1, "", false},
+				{belowHalf, 0, 0, "", false}, {"-" + belowHalf, 0, 0, "", false},
+				{belowCentHalf, 2, 0, "", false}, {"-" + belowCentHalf, 2, 0, "", false},
 				{fmt.Sprint(physical.limit - 1), 0, physical.limit - 1, "", false},
 				{fmt.Sprint(1 - physical.limit), 0, 1 - physical.limit, "", false},
 				{fmt.Sprint(physical.limit), 0, 0, "", true},
@@ -730,12 +736,17 @@ func TestBigFloatDecimalWrite(t *testing.T) {
 				{fmt.Sprintf("-%d.5", physical.limit-1), 0, 0, "", true},
 				{"0.48", 2, 48, "dictionary", false},
 				{"0", 2, 0, "optional", false}, {"", 2, 0, "optional", false},
+				{belowHalf, 0, 1, "fixed", false}, // Binary decimals retain their existing rounding.
 			} {
 				t.Run(fmt.Sprintf("%s/%s/%s/scale=%d/%s", physical.typ, form, tt.value, tt.scale, tt.mode), func(t *testing.T) {
 					node := Decimal(tt.scale, physical.precision, physical.typ)
 					want := Int64Value(tt.want)
 					if physical.typ.Kind() == Int32 {
 						want = Int32Value(int32(tt.want))
+					}
+					if tt.mode == "fixed" {
+						node = Decimal(tt.scale, physical.precision, FixedLenByteArrayType(8))
+						want = FixedLenByteArrayValue(fixedBytesFromInt64(8, tt.want))
 					}
 					if tt.mode == "dictionary" {
 						node = Encoded(node, &RLEDictionary)
@@ -746,7 +757,7 @@ func TestBigFloatDecimalWrite(t *testing.T) {
 					var f *big.Float
 					if tt.value != "" {
 						var err error
-						f, _, err = big.ParseFloat(tt.value, 10, 256, big.ToNearestEven)
+						f, _, err = big.ParseFloat(tt.value, 0, floatPrecision, big.ToNearestEven)
 						if err != nil {
 							t.Fatal(err)
 						}
