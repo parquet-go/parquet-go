@@ -835,6 +835,9 @@ func writeValueFuncOfLeaf(columnIndex uint16, node Node) (uint16, writeValueFunc
 	if columnIndex > MaxColumnIndex {
 		panic("row cannot be written because it has too many columns")
 	}
+	// Fixed-length byte arrays keep the four-byte representation: widening
+	// the write itself would reject columns shorter than eight bytes.
+	isFixedLenByteArray := node.Type().Kind() == FixedLenByteArray
 	return columnIndex + 1, func(columns []ColumnBuffer, levels columnLevels, value reflect.Value) {
 		col := columns[columnIndex]
 	writeValue:
@@ -868,7 +871,11 @@ func writeValueFuncOfLeaf(columnIndex uint16, node Node) (uint16, writeValueFunc
 			case *wrapperspb.Int64Value:
 				col.writeInt64(levels, msg.GetValue())
 			case *wrapperspb.UInt32Value:
-				col.writeInt32(levels, int32(msg.GetValue()))
+				if isFixedLenByteArray {
+					col.writeInt32(levels, int32(msg.GetValue()))
+				} else {
+					col.writeInt64(levels, int64(msg.GetValue()))
+				}
 			case *wrapperspb.UInt64Value:
 				col.writeInt64(levels, int64(msg.GetValue()))
 			case *wrapperspb.FloatValue:
@@ -915,8 +922,16 @@ func writeValueFuncOfLeaf(columnIndex uint16, node Node) (uint16, writeValueFunc
 			}
 			return
 
-		case reflect.Uint8, reflect.Uint16, reflect.Uint32:
+		case reflect.Uint8, reflect.Uint16:
 			col.writeInt32(levels, int32(value.Uint()))
+			return
+
+		case reflect.Uint32:
+			if isFixedLenByteArray {
+				col.writeInt32(levels, int32(value.Uint()))
+			} else {
+				col.writeInt64(levels, int64(value.Uint()))
+			}
 			return
 
 		case reflect.Uint, reflect.Uint64:

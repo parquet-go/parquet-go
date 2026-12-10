@@ -2,13 +2,18 @@ package parquet
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"io"
+	"math/rand/v2"
 	"reflect"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/parquet-go/jsonlite"
+	"github.com/parquet-go/parquet-go/deprecated"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 // TestWriteValueFuncOfPrimitives tests writing primitive types
@@ -77,6 +82,86 @@ func TestWriteValueFuncOfPrimitives(t *testing.T) {
 
 			checkValue(t, values[0], tt.expected)
 		})
+	}
+}
+
+func TestGenericWriterUint32Conversions(t *testing.T) {
+	values := []uint32{0, 1, 1<<24 - 1, 1 << 24, 1<<24 + 1, 1<<31 - 1, 1 << 31, 1<<31 + 1, 1<<32 - 1}
+	rng := rand.New(rand.NewPCG(1, 2))
+	for range 100 {
+		values = append(values, rng.Uint32())
+	}
+	forms := []struct {
+		name string
+		row  func(uint32) any
+	}{
+		{"map", func(v uint32) any { return map[string]any{"value": v} }},
+		{"pointer", func(v uint32) any { return map[string]any{"value": new(v)} }},
+		{"wrapper", func(v uint32) any { return map[string]any{"value": wrapperspb.UInt32(v)} }},
+		{"struct", func(v uint32) any {
+			return struct {
+				Value uint32 `parquet:"value"`
+			}{v}
+		}},
+	}
+	type target struct {
+		name string
+		node Node
+		want func(uint32) Value
+	}
+	targets := []target{
+		{"int32", Int(32), func(v uint32) Value { return Int32Value(int32(v)) }},
+		{"uint32", Uint(32), func(v uint32) Value { return Int32Value(int32(v)) }},
+		{"int64", Int(64), func(v uint32) Value { return Int64Value(int64(v)) }},
+		{"uint64", Uint(64), func(v uint32) Value { return Int64Value(int64(v)) }},
+		{"float", Leaf(FloatType), func(v uint32) Value { return FloatValue(float32(v)) }},
+		{"double", Leaf(DoubleType), func(v uint32) Value { return DoubleValue(float64(v)) }},
+		{"string", String(), func(v uint32) Value { return ByteArrayValue([]byte(strconv.FormatUint(uint64(v), 10))) }},
+		{"int96", Leaf(Int96Type), func(v uint32) Value { return Int96Value(deprecated.Int96{v, 0, 0}) }},
+	}
+	// A fixed-length target keeps the four-byte unsigned representation,
+	// including when the target is too short for an eight-byte integer.
+	for _, size := range []int{4, 5, 6, 7, 8, 16} {
+		targets = append(targets, target{
+			"fixed" + strconv.Itoa(size), Leaf(FixedLenByteArrayType(size)),
+			func(v uint32) Value {
+				b := make([]byte, size)
+				binary.BigEndian.PutUint32(b[size-4:], v)
+				return FixedLenByteArrayValue(b)
+			},
+		})
+	}
+	for _, target := range targets {
+		for _, form := range forms {
+			for _, encoding := range []string{"plain", "dict"} {
+				t.Run(target.name+"/"+form.name+"/"+encoding, func(t *testing.T) {
+					node := target.node
+					if encoding == "dict" {
+						node = Encoded(node, &RLEDictionary)
+					}
+					var buf bytes.Buffer
+					writer := NewGenericWriter[any](&buf, NewSchema("row", Group{"value": node}))
+					for _, v := range values {
+						if n, err := writer.Write([]any{form.row(v)}); n != 1 || err != nil {
+							t.Fatalf("write: got (%d, %v), want (1, nil)", n, err)
+						}
+					}
+					if err := writer.Close(); err != nil {
+						t.Fatal(err)
+					}
+					rows := readRawRows(t, &buf, len(values))
+					if len(rows) != len(values) {
+						t.Fatalf("row count: got %d, want %d", len(rows), len(values))
+					}
+					for i, v := range values {
+						want := Row{target.want(v).Level(0, 0, 0)}
+						if !rows[i].Equal(want) {
+							t.Fatalf("row %d (uint32 %d): got %v, want %v", i, v, rows[i], want)
+						}
+					}
+				})
+			}
+		}
 	}
 }
 
