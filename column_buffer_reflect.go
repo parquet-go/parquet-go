@@ -1210,6 +1210,15 @@ func encodeBigFloat(col ColumnBuffer, levels columnLevels, f *big.Float, typ Typ
 		panic("writeBigFloat: non-finite decimal value")
 	}
 
+	switch typ.Kind() {
+	case Int32:
+		col.writeInt32(levels, int32(unscaled.Int64()))
+		return
+	case Int64:
+		col.writeInt64(levels, unscaled.Int64())
+		return
+	}
+
 	b := bigIntToByteArray(s.raw, unscaled)
 	s.raw = b
 	if typ.Kind() == FixedLenByteArray {
