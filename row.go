@@ -1070,7 +1070,6 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 		nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, Required(keyValue), "")
 		return nextColumnIndex, mapReconstructFunc(&mapReconstructor{
 			entryType:        keyValueElem,
-			untypedEntryType: keyValueElem,
 			reconstructEntry: reconstruct,
 			keyInteger:       keyInteger,
 			keyUnsigned:      keyUnsigned,
@@ -1098,8 +1097,8 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 		nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, keyValueSchema, "")
 		// Empty-interface assignment preserves required STRING values as strings.
 		// Keep the original entry type for typed destinations and other values.
-		untypedEntryType := keyValueElem
-		if valueNode.Required() && logicalTypeIs[*format.StringType](valueNode.Type().LogicalType()) && keyValueElem.Field(1).Type == reflect.TypeFor[[]byte]() {
+		var untypedEntryType reflect.Type
+		if logicalTypeIs[*format.StringType](valueNode.Type().LogicalType()) && keyValueElem.Field(1).Type == reflect.TypeFor[[]byte]() {
 			untypedEntryType = makeKeyValueType(keyValueElem, keyValueElem.Field(0).Type, reflect.TypeFor[any]())
 		}
 		return nextColumnIndex, mapReconstructFunc(&mapReconstructor{
@@ -1270,7 +1269,7 @@ func (r *mapReconstructor) reconstruct(value reflect.Value, levels columnLevels,
 	entryType := r.entryType
 	actualVal := v
 	if v.Kind() == reflect.Interface {
-		if v.NumMethod() == 0 {
+		if r.untypedEntryType != nil {
 			entryType = r.untypedEntryType
 		}
 		actualVal = entryType.Field(1).Type

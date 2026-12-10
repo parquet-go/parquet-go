@@ -1400,6 +1400,7 @@ func TestReadFlatMapValues(t *testing.T) {
 	}
 	type record struct {
 		Strings        map[string]string    `parquet:"strings"`
+		IntegerKeys    map[int32]string     `parquet:"integer_keys"`
 		RepeatedString map[string][]string  `parquet:"repeated_string"`
 		Binary         map[string][]byte    `parquet:"binary"`
 		OptionalString map[string]*string   `parquet:"optional_string"`
@@ -1411,6 +1412,7 @@ func TestReadFlatMapValues(t *testing.T) {
 	id := uuid.MustParse("00112233-4455-6677-8899-aabbccddeeff")
 	input := []record{{
 		Strings:        map[string]string{"a": text},
+		IntegerKeys:    map[int32]string{7: text},
 		RepeatedString: map[string][]string{"a": {text, "世界"}, "empty": {}},
 		Binary:         map[string][]byte{"a": []byte(text)},
 		OptionalString: map[string]*string{"a": &text, "null": nil},
@@ -1422,6 +1424,7 @@ func TestReadFlatMapValues(t *testing.T) {
 	binary := []byte(text)
 	want := []any{obj{
 		"strings":         obj{"a": text},
+		"integer_keys":    obj{"7": text},
 		"repeated_string": obj{"a": [][]byte{[]byte(text), []byte("世界")}, "empty": [][]byte{}},
 		"binary":          obj{"a": binary},
 		"optional_string": obj{"a": &binary, "null": (*[]byte)(nil)},
