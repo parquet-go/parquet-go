@@ -7,6 +7,7 @@ import (
 	"io"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/parquet-go/parquet-go"
@@ -560,6 +561,56 @@ func TestDeconstructionReconstruction(t *testing.T) {
 				if unexpected != nil {
 					t.Errorf("unexpected column index %d found with %d values in it", columnIndex, len(unexpected))
 				}
+			}
+		})
+	}
+}
+
+func TestDeconstructDate(t *testing.T) {
+	type row struct {
+		Required time.Time  `parquet:"required,date"`
+		Optional time.Time  `parquet:"optional,date,optional"`
+		Pointer  *time.Time `parquet:"pointer,date"`
+	}
+	schema := parquet.SchemaOf(row{})
+	for _, test := range []struct {
+		date string
+		day  int32
+	}{
+		{"2025-03-15T00:00:00Z", 20162},
+		{"2025-03-15T23:59:59.999999999Z", 20162},
+		{"2025-03-16T00:00:00Z", 20163},
+		{"1960-01-01T00:00:00Z", -3653},
+		{"2500-06-15T00:00:00Z", 193744},
+		{"1970-01-01T00:00:00Z", 0},
+		{"0001-01-01T00:00:00Z", -719162},
+	} {
+		t.Run(test.date, func(t *testing.T) {
+			when, err := time.Parse(time.RFC3339Nano, test.date)
+			if err != nil {
+				t.Fatal(err)
+			}
+			input := row{Required: when, Optional: when, Pointer: &when}
+			want := parquet.Row{
+				parquet.Int32Value(test.day).Level(0, 0, 0),
+				parquet.Int32Value(test.day).Level(0, 1, 1),
+				parquet.Int32Value(test.day).Level(0, 1, 2),
+			}
+			if when.IsZero() {
+				want[1] = parquet.NullValue().Level(0, 0, 1)
+			}
+			got := schema.Deconstruct(nil, input)
+			if !got.Equal(want) {
+				t.Fatalf("date values: got %+v, want %+v", got, want)
+			}
+
+			input.Optional = time.Time{}
+			input.Pointer = nil
+			want[1] = parquet.NullValue().Level(0, 0, 1)
+			want[2] = parquet.NullValue().Level(0, 0, 2)
+			got = schema.Deconstruct(got[:0], input)
+			if !got.Equal(want) {
+				t.Fatalf("date values with nulls: got %+v, want %+v", got, want)
 			}
 		})
 	}

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/hexops/gotextdiff"
@@ -65,6 +66,49 @@ func TestLZ4RoundTrip(t *testing.T) {
 				t.Fatal("rows differ after LZ4 round trip")
 			}
 		})
+	}
+}
+
+func TestWriterDate(t *testing.T) {
+	type row struct {
+		Required time.Time  `parquet:"required,date"`
+		Optional time.Time  `parquet:"optional,date,optional"`
+		Pointer  *time.Time `parquet:"pointer,date"`
+	}
+	var rows []row
+	for _, date := range []string{"2025-03-15", "1960-01-01", "2500-06-15"} {
+		when, err := time.Parse("2006-01-02", date)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows = append(rows, row{Required: when, Optional: when, Pointer: &when})
+	}
+	rows = append(rows, row{})
+	want := append([]row(nil), rows...)
+	late := rows[0].Required.Add(24*time.Hour - time.Nanosecond)
+	rows = append(rows, row{Required: late, Optional: late, Pointer: &late})
+	want = append(want, want[0])
+
+	file, err := os.CreateTemp(t.TempDir(), "dates-*.parquet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	writer := parquet.NewWriter(file)
+	for _, row := range rows {
+		if err := writer.Write(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := parquet.ReadFile[row](file.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("date round trip: got %+v, want %+v", got, want)
 	}
 }
 

@@ -2541,13 +2541,17 @@ const secondsPerDay = 24 * 60 * 60
 
 // epochDay reports days from the Unix epoch to t.
 //
-// Instants within a time.Duration of the epoch keep the historical count,
+// Instants before the epoch within a time.Duration keep the historical count,
 // int(duration.Hours())/24. That count truncates toward zero, so some
 // instants before the epoch do not land on their calendar day; those results
-// already ship and stay as they are. Instants past the Duration limits use
-// the calendar day when it fits in an int32. ok is false otherwise.
+// already ship and stay as they are. Other instants use the calendar day when
+// it fits in an int32. ok is false otherwise.
 func epochDay(t time.Time) (day int64, ok bool) {
 	sec := t.Unix()
+	if sec >= 0 {
+		day = sec / secondsPerDay
+		return day, day <= math.MaxInt32
+	}
 	// One second inside the largest Duration, so the subtraction below cannot
 	// saturate and the historical count is the one callers already observe.
 	const limit = int64(math.MaxInt64/int64(time.Second)) - 1
