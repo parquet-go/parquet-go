@@ -1088,7 +1088,21 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 	}
 	if !hasCollections || EqualNodes(Required(keyValue), keyValueSchema) {
 		nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, keyValueSchema, "")
-		return nextColumnIndex, mapReconstructFunc(&mapReconstructor{keyValueElem, reconstruct, keyInteger, keyUnsigned, keyBits, valueUint64})
+		// Interface assignment preserves required STRING values as strings.
+		// Keep the original entry type for concrete destinations and other values.
+		untypedEntryType := keyValueElem
+		if valueNode.Required() && logicalTypeIs[*format.StringType](valueNode.Type().LogicalType()) && keyValueElem.Field(1).Type.Kind() == reflect.Slice {
+			untypedEntryType = makeKeyValueType(keyValueElem, keyValueElem.Field(0).Type, reflect.TypeFor[any]())
+		}
+		return nextColumnIndex, mapReconstructFunc(&mapReconstructor{
+			entryType:        keyValueElem,
+			untypedEntryType: untypedEntryType,
+			reconstructEntry: reconstruct,
+			keyInteger:       keyInteger,
+			keyUnsigned:      keyUnsigned,
+			keyBits:          keyBits,
+			valueUint64:      valueUint64,
+		})
 	}
 
 	keyNode := fieldByName(keyValue, "key")
@@ -1192,6 +1206,7 @@ func (r *collectionMapReconstructor) reconstruct(value reflect.Value, levels col
 
 type mapReconstructor struct {
 	entryType        reflect.Type
+	untypedEntryType reflect.Type
 	reconstructEntry reconstructFunc
 	keyInteger       bool
 	keyUnsigned      bool
@@ -1244,11 +1259,13 @@ func (r *mapReconstructor) reconstruct(value reflect.Value, levels columnLevels,
 	value.Set(m)
 	value = m // track map instead of any for read[any]()
 
+	entryType := r.entryType
 	actualVal := v
 	if v.Kind() == reflect.Interface {
-		actualVal = r.entryType.Field(1).Type
+		entryType = r.untypedEntryType
+		actualVal = entryType.Field(1).Type
 	}
-	elemType := makeKeyValueType(r.entryType, k, actualVal)
+	elemType := makeKeyValueType(entryType, k, actualVal)
 	elem := b.mapEntry
 	if !elem.IsValid() || elem.Type() != elemType {
 		elem = reflect.New(elemType).Elem()
