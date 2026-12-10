@@ -1455,6 +1455,17 @@ func TestReadFlatMapValues(t *testing.T) {
 			t.Errorf("JSON strings: got %s, want %s", encoded, `{"a":"hello"}`)
 		}
 	}
+	file, err := parquet.OpenFile(data, data.Size())
+	if err != nil {
+		t.Fatal(err)
+	}
+	concrete, err := parquet.Read[record](data, data.Size(), file.Schema())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(concrete, input) {
+		t.Errorf("concrete maps: got %#v, want %#v", concrete, input)
+	}
 }
 
 func TestReadFlatMapStringsPyArrow(t *testing.T) {
