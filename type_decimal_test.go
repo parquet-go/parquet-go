@@ -708,8 +708,8 @@ func TestBigFloatDecimalWrite(t *testing.T) {
 		precision int
 		limit     int64
 	}{
-		{Int32Type, 9, 1000000000},
-		{Int64Type, 18, 1000000000000000000},
+		{Int32Type, 9, 1000000000}, {Int32Type, 3, 1000},
+		{Int64Type, 18, 1000000000000000000}, {Int64Type, 3, 1000},
 	} {
 		for _, form := range []string{"map", "struct"} {
 			for _, tt := range []struct {
@@ -737,8 +737,9 @@ func TestBigFloatDecimalWrite(t *testing.T) {
 				{"0.48", 2, 48, "dictionary", false},
 				{"0", 2, 0, "optional", false}, {"", 2, 0, "optional", false},
 				{belowHalf, 0, 1, "fixed", false}, // Binary decimals retain their existing rounding.
+				{"Inf", 0, 0, "nonfinite", true}, {"-Inf", 0, 0, "nonfinite", true},
 			} {
-				t.Run(fmt.Sprintf("%s/%s/%s/scale=%d/%s", physical.typ, form, tt.value, tt.scale, tt.mode), func(t *testing.T) {
+				t.Run(fmt.Sprintf("%s/precision=%d/%s/%s/scale=%d/%s", physical.typ, physical.precision, form, tt.value, tt.scale, tt.mode), func(t *testing.T) {
 					node := Decimal(tt.scale, physical.precision, physical.typ)
 					want := Int64Value(tt.want)
 					if physical.typ.Kind() == Int32 {
@@ -780,8 +781,12 @@ func TestBigFloatDecimalWrite(t *testing.T) {
 						}
 					}()
 					if tt.reject {
-						if p == nil || fmt.Sprint(p) != "writeBigFloat: decimal value exceeds precision" {
-							t.Fatalf("precision overflow: got panic %v", p)
+						wantPanic := "writeBigFloat: decimal value exceeds precision"
+						if tt.mode == "nonfinite" {
+							wantPanic = "writeBigFloat: non-finite decimal value"
+						}
+						if p == nil || fmt.Sprint(p) != wantPanic {
+							t.Fatalf("decimal rejection: got panic %v, want %q", p, wantPanic)
 						}
 						return
 					}
