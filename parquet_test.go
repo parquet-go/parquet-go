@@ -2,6 +2,7 @@ package parquet_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -1390,6 +1391,183 @@ func TestReadMapAsAny(t *testing.T) {
 	}
 	if !reflect.DeepEqual(vals, anyd) {
 		t.Errorf("value mismatch: want=%+v got=%+v", anyd, anys)
+	}
+}
+
+func TestReadFlatMapValues(t *testing.T) {
+	type mapValue struct {
+		Name string `parquet:"name"`
+	}
+	type record struct {
+		Strings        map[string]string    `parquet:"strings"`
+		IntegerKeys    map[int32]string     `parquet:"integer_keys"`
+		RepeatedString map[string][]string  `parquet:"repeated_string"`
+		Binary         map[string][]byte    `parquet:"binary"`
+		OptionalString map[string]*string   `parquet:"optional_string"`
+		OptionalInt    map[string]*int32    `parquet:"optional_int"`
+		Structs        map[string]mapValue  `parquet:"structs"`
+		UUIDs          map[string]uuid.UUID `parquet:"uuids"`
+	}
+	text, number := "hello", int32(42)
+	id := uuid.MustParse("00112233-4455-6677-8899-aabbccddeeff")
+	input := []record{{
+		Strings:        map[string]string{"a": text},
+		IntegerKeys:    map[int32]string{7: text},
+		RepeatedString: map[string][]string{"a": {text, "世界"}, "empty": {}},
+		Binary:         map[string][]byte{"a": []byte(text)},
+		OptionalString: map[string]*string{"a": &text, "null": nil},
+		OptionalInt:    map[string]*int32{"a": &number, "null": nil},
+		Structs:        map[string]mapValue{"a": {Name: text}},
+		UUIDs:          map[string]uuid.UUID{"a": id},
+	}}
+	type obj = map[string]any
+	binary := []byte(text)
+	want := []any{obj{
+		"strings":         obj{"a": text},
+		"integer_keys":    obj{"7": text},
+		"repeated_string": obj{"a": [][]byte{[]byte(text), []byte("世界")}, "empty": [][]byte{}},
+		"binary":          obj{"a": binary},
+		"optional_string": obj{"a": &binary, "null": (*[]byte)(nil)},
+		"optional_int":    obj{"a": &number, "null": (*int32)(nil)},
+		"structs": obj{"a": struct {
+			Name []byte `parquet:"name"`
+		}{binary}},
+		"uuids": obj{"a": [16]byte(id)},
+	}}
+	var buf bytes.Buffer
+	if err := parquet.Write(&buf, input); err != nil {
+		t.Fatal(err)
+	}
+	data := bytes.NewReader(buf.Bytes())
+	got, err := parquet.Read[any](data, data.Size())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := parquet.NewGenericReader[any](data)
+	defer r.Close()
+	batch := make([]any, len(input))
+	if n, err := r.Read(batch); n != len(input) || (err != nil && err != io.EOF) {
+		t.Fatalf("Read: n=%d, err=%v", n, err)
+	}
+	for _, rows := range [][]any{got, batch} {
+		if !reflect.DeepEqual(rows, want) {
+			t.Errorf("flat maps: got %#v, want %#v", rows, want)
+		}
+		encoded, err := json.Marshal(rows[0].(obj)["strings"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(encoded) != `{"a":"hello"}` {
+			t.Errorf("JSON strings: got %s, want %s", encoded, `{"a":"hello"}`)
+		}
+	}
+	file, err := parquet.OpenFile(data, data.Size())
+	if err != nil {
+		t.Fatal(err)
+	}
+	concrete, err := parquet.Read[record](data, data.Size(), file.Schema())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(concrete, input) {
+		t.Errorf("concrete maps: got %#v, want %#v", concrete, input)
+	}
+	type stringValue string
+	type namedRecord struct {
+		Strings map[string]stringValue `parquet:"strings"`
+	}
+	named, err := parquet.Read[any](data, data.Size(), parquet.SchemaOf(new(namedRecord)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []any{obj{"strings": obj{"a": stringValue(text)}}}; !reflect.DeepEqual(named, want) {
+		t.Errorf("Go schema strings: got %#v, want %#v", named, want)
+	}
+}
+
+func TestReadFlatMapStringsWithTemporalKeys(t *testing.T) {
+	type timestampRow struct {
+		M map[time.Time]string `parquet:"m"`
+	}
+	type dateRow struct {
+		M map[time.Time]string `parquet:"m" parquet-key:",date"`
+	}
+	type intRow struct {
+		M map[int32]string `parquet:"m"`
+	}
+	for _, test := range []struct {
+		name   string
+		schema *parquet.Schema
+		input  any
+	}{
+		{"timestamp", parquet.SchemaOf(timestampRow{}), timestampRow{M: map[time.Time]string{
+			time.Unix(0, 65).UTC(): "hello",
+			time.Unix(0, 66).UTC(): "",
+		}}},
+		{"date", parquet.SchemaOf(dateRow{}), dateRow{M: map[time.Time]string{
+			time.Unix(65*86400, 0).UTC(): "hello",
+			time.Unix(66*86400, 0).UTC(): "",
+		}}},
+		{"explicit date", parquet.NewSchema("row", parquet.Group{
+			"m": parquet.Map(parquet.Date(), parquet.String()),
+		}), intRow{M: map[int32]string{65: "hello", 66: ""}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := parquet.Write(&buf, []any{test.input}, test.schema); err != nil {
+				t.Fatal(err)
+			}
+			data := bytes.NewReader(buf.Bytes())
+			got, err := parquet.Read[any](data, data.Size())
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := parquet.NewGenericReader[any](data)
+			defer r.Close()
+			batch := make([]any, 1)
+			if n, err := r.Read(batch); n != 1 || (err != nil && err != io.EOF) {
+				t.Fatalf("Read: n=%d, err=%v", n, err)
+			}
+			// Keep the existing rune representation of temporal keys.
+			want := []any{map[string]any{"m": map[string]any{"A": "hello", "B": ""}}}
+			for _, rows := range [][]any{got, batch} {
+				if !reflect.DeepEqual(rows, want) {
+					t.Errorf("temporal-key STRING map: got %#v, want %#v", rows, want)
+				}
+				encoded, err := json.Marshal(rows[0].(map[string]any)["m"])
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(encoded) != `{"A":"hello","B":""}` {
+					t.Errorf("JSON strings: got %s, want %s", encoded, `{"A":"hello","B":""}`)
+				}
+			}
+		})
+	}
+}
+
+func TestReadFlatMapStringsPyArrow(t *testing.T) {
+	// PyArrow 26.0.1: required STRING values, then an empty and a null map.
+	data, err := os.ReadFile("testdata/flat_map_values.parquet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := parquet.NewGenericReader[any](bytes.NewReader(data))
+	defer r.Close()
+	batch := make([]any, 1)
+	for i, want := range []any{
+		map[string]any{"a": "world", "empty": ""},
+		map[string]any{"c": "next"},
+		map[string]any{},
+		nil,
+	} {
+		if n, err := r.Read(batch); n != 1 || (err != nil && err != io.EOF) {
+			t.Fatalf("row %d: n=%d, err=%v", i, n, err)
+		}
+		got := batch[0].(map[string]any)["required_strings"]
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("row %d: STRING map: got %#v, want %#v", i, got, want)
+		}
 	}
 }
 

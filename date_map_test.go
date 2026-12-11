@@ -127,6 +127,21 @@ func TestDateMapDeconstruct(t *testing.T) {
 }
 
 func TestDateMapRoundTrip(t *testing.T) {
+	t.Run("untyped", func(t *testing.T) {
+		var buf bytes.Buffer
+		if err := parquet.Write(&buf, []dateMapRow{{M: map[string]time.Time{"a": time.Date(1970, 1, 2, 0, 0, 0, 0, time.UTC)}}}); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := parquet.Read[any](bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := rows[0].(map[string]any)["m"].(map[string]any)
+		if day, ok := m["a"].(int32); !ok || day != 1 {
+			t.Fatalf("DATE map value = %#v, want int32(1)", m["a"])
+		}
+	})
+
 	late := time.Date(2025, 3, 15, 23, 59, 59, 999999999, time.UTC)
 	pre := time.Date(1960, 1, 1, 0, 0, 0, 0, time.UTC)
 	evening := time.Date(1969, 12, 31, 23, 0, 0, 0, time.UTC)

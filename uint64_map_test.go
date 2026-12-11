@@ -446,7 +446,7 @@ func TestUint64MapOtherTypesUnchanged(t *testing.T) {
 		want := []any{
 			map[string]any{"M": map[string]any{}},
 			map[string]any{"M": map[string]any{}},
-			map[string]any{"M": map[string]any{"a": []byte("hi")}},
+			map[string]any{"M": map[string]any{"a": "hi"}},
 		}
 		assertRows(t, readAllAny(t, data), want)
 	})
