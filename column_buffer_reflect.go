@@ -548,7 +548,9 @@ func writeValueFuncOfMap(columnIndex uint16, node Node) (uint16, writeValueFunc)
 	}
 	keyValueType := keyValue.GoType()
 	keyValueElem := keyValueType.Elem()
-	nextColumnIndex, writeValue := writeValueFuncOf(columnIndex, schemaOf(keyValueElem))
+	// Same node as deconstruct. schemaOf drops DATE and TIMESTAMP, so a
+	// time.Time map value is written as Unix nanoseconds.
+	nextColumnIndex, writeValue := writeValueFuncOf(columnIndex, mapEntryNode(keyValue))
 	zeroKeyValue := reflect.Zero(keyValueElem)
 
 	return nextColumnIndex, func(columns []ColumnBuffer, levels columnLevels, mapValue reflect.Value) {
