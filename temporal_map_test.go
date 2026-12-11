@@ -2,6 +2,7 @@ package parquet_test
 
 import (
 	"bytes"
+	"io"
 	"testing"
 	"time"
 
@@ -175,6 +176,106 @@ func TestNestedOptionalTimeUnchanged(t *testing.T) {
 	gotW := temporalRoundTrip(t, "Writer", in)
 	if gotW[0].P == nil || !gotW[0].P.T.Equal(time.UnixMilli(when.UnixMilli()).UTC()) {
 		t.Fatalf("NewWriter nested optional = %+v", gotW[0].P)
+	}
+}
+
+// TestOptionalTimeColumnsMatchMain locks the column values main already
+// writes. Optional list elements stay present. A time.Time under a pointer
+// struct stays null from Write and present from NewWriter.
+func TestOptionalTimeColumnsMatchMain(t *testing.T) {
+	when := temporalLate
+	millis := when.UnixMilli()
+	type listRow struct {
+		T []time.Time `parquet:"t,list" parquet-element:",optional,timestamp(millisecond)"`
+	}
+	list := []listRow{
+		{},
+		{T: []time.Time{}},
+		{T: nil},
+		{T: []time.Time{when}},
+		{T: []time.Time{time.Time{}}},
+		{T: []time.Time{when, time.Time{}, when}},
+	}
+	listWant := [][]physCell{
+		{{def: 0, null: true}},
+		{{def: 0, null: true}},
+		{{def: 0, null: true}},
+		{{def: 2, bits: millis}},
+		{{def: 1, null: true}},
+		{{def: 2, bits: millis}, {rep: 1, def: 1, null: true}, {rep: 1, def: 2, bits: millis}},
+	}
+	for _, method := range []string{"Write", "GenericWriter", "GenericBuffer", "Writer", "Buffer"} {
+		t.Run("list/"+method, func(t *testing.T) {
+			assertPhys(t, fileOf(t, method, list), listWant)
+		})
+	}
+
+	type inner struct {
+		T time.Time `parquet:"t,optional,timestamp(millisecond)"`
+	}
+	type nest struct {
+		P *inner `parquet:"p,optional"`
+	}
+	nested := []nest{{}, {P: &inner{}}, {P: &inner{T: when}}}
+	nullWant := [][]physCell{
+		{{def: 0, null: true}},
+		{{def: 1, null: true}},
+		{{def: 1, null: true}},
+	}
+	presentWant := [][]physCell{
+		{{def: 0, null: true}},
+		{{def: 1, null: true}},
+		{{def: 2, bits: millis}},
+	}
+	for _, method := range []string{"Write", "GenericWriter", "GenericBuffer"} {
+		t.Run("nested/"+method, func(t *testing.T) {
+			assertPhys(t, fileOf(t, method, nested), nullWant)
+		})
+	}
+	for _, method := range []string{"Writer", "Buffer"} {
+		t.Run("nested/"+method, func(t *testing.T) {
+			assertPhys(t, fileOf(t, method, nested), presentWant)
+		})
+	}
+}
+
+type physCell struct {
+	rep  int
+	def  int
+	null bool
+	bits int64
+}
+
+func assertPhys(t *testing.T, data []byte, want [][]physCell) {
+	t.Helper()
+	f, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := make([]parquet.Row, f.NumRows())
+	r := f.RowGroups()[0].Rows()
+	defer r.Close()
+	n, err := r.ReadRows(rows)
+	if err != nil && err != io.EOF {
+		t.Fatal(err)
+	}
+	rows = rows[:n]
+	if len(rows) != len(want) {
+		t.Fatalf("rows %d, want %d", len(rows), len(want))
+	}
+	for i := range want {
+		if len(rows[i]) != len(want[i]) {
+			t.Fatalf("row %d len %d, want %d", i, len(rows[i]), len(want[i]))
+		}
+		for j, cell := range want[i] {
+			v := rows[i][j]
+			if v.Column() != 0 || int(v.RepetitionLevel()) != cell.rep || int(v.DefinitionLevel()) != cell.def || v.IsNull() != cell.null {
+				t.Fatalf("row %d col %d = c=%d r=%d d=%d null=%v", i, j, v.Column(), v.RepetitionLevel(), v.DefinitionLevel(), v.IsNull())
+			}
+			if !cell.null && v.Int64() != cell.bits {
+				t.Fatalf("row %d col %d = %d, want %d", i, j, v.Int64(), cell.bits)
+			}
+		}
 	}
 }
 
