@@ -1948,11 +1948,19 @@ func TestJSONRawMessageTimeLogicalType(t *testing.T) {
 	records := []WriteRecord{
 		{ID: 1, Time: json.RawMessage(`"10:30:45.000000000"`)},
 		{ID: 2, Time: json.RawMessage(`"23:59:59.999999999"`)},
+		{ID: 3, Time: json.RawMessage(`"10:30:45"`)},
+		{ID: 4, Time: json.RawMessage(`"10:30:45.5"`)},
+		{ID: 5, Time: json.RawMessage(`"10:30:45.123"`)},
+		{ID: 6, Time: json.RawMessage(`"10:30:45.123456"`)},
 	}
 
 	expectedRecords := []ReadRecord{
 		{ID: 1, Time: 10*time.Hour + 30*time.Minute + 45*time.Second},
 		{ID: 2, Time: 23*time.Hour + 59*time.Minute + 59*time.Second + 999999*time.Microsecond},
+		{ID: 3, Time: 10*time.Hour + 30*time.Minute + 45*time.Second},
+		{ID: 4, Time: 10*time.Hour + 30*time.Minute + 45*time.Second + 500*time.Millisecond},
+		{ID: 5, Time: 10*time.Hour + 30*time.Minute + 45*time.Second + 123*time.Millisecond},
+		{ID: 6, Time: 10*time.Hour + 30*time.Minute + 45*time.Second + 123456*time.Microsecond},
 	}
 
 	buf := new(bytes.Buffer)
