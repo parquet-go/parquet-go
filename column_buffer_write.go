@@ -44,7 +44,7 @@ func writeRowsFuncOf(t reflect.Type, schema *Schema, path columnPath, tagReplace
 	case reflect.TypeFor[deprecated.Int96]():
 		return writeRowsFuncOfRequired(t, schema, path)
 	case reflect.TypeFor[time.Time]():
-		return writeRowsFuncOfTime(t, schema, path, tagReplacements)
+		return writeRowsFuncOfTime(t, schema, path, tagReplacements, false)
 	case reflect.TypeFor[json.RawMessage]():
 		return writeRowsFuncFor[json.RawMessage](schema, path)
 	case reflect.TypeFor[json.Number]():
@@ -463,7 +463,16 @@ func writeRowsFuncOfByteSlice(t reflect.Type, schema *Schema, path columnPath) w
 
 func writeRowsFuncOfPointer(t reflect.Type, schema *Schema, path columnPath, tagReplacements []StructTagOption) writeRowsFunc {
 	elemType := t.Elem()
-	writeRows := writeRowsFuncOf(elemType, schema, path, tagReplacements)
+	// *time.Time already records a nil pointer as null. The time writer must
+	// not treat a present zero time as null or add the optional level again.
+	// A time.Time value written directly still owns that level, even when a
+	// parent list, map, or group has already counted one of its own.
+	var writeRows writeRowsFunc
+	if elemType == reflect.TypeFor[time.Time]() {
+		writeRows = writeRowsFuncOfTime(elemType, schema, path, tagReplacements, true)
+	} else {
+		writeRows = writeRowsFuncOf(elemType, schema, path, tagReplacements)
+	}
 	return writeRowsFuncOfPointerValue(elemType, schema, path, writeRows)
 }
 
@@ -780,7 +789,9 @@ func writeRowsFuncOfSlice(t reflect.Type, schema *Schema, path columnPath, tagRe
 	// takes care of optionality via writeRowsFuncOfPointer.
 	// JSON string and byte elements do the same in writeRowsFuncOfJSON;
 	// wrapping them again writes past the column's max definition level.
-	if elemType.Kind() != reflect.Pointer {
+	// time.Time records its own optional definition level. Wrapping it again
+	// writes one level past the column maximum.
+	if elemType.Kind() != reflect.Pointer && elemType != reflect.TypeFor[time.Time]() {
 		if node := findByPath(schema, path); node != nil && node.Optional() && !isJSONStringOrBytes(elemType, node) {
 			writeRows = writeRowsFuncOfOptional(elemType, schema, path, writeRows)
 		}
@@ -953,7 +964,8 @@ func writeRowsFuncOfMapToGroup(t reflect.Type, schema *Schema, path columnPath, 
 	for i, field := range fields {
 		fieldPath := path.append(field.Name())
 		writeRows := writeRowsFuncOf(valueType, schema, fieldPath, tagReplacements)
-		if field.Optional() {
+		// time.Time owns this level. The wrapper would count it a second time.
+		if field.Optional() && valueType != reflect.TypeFor[time.Time]() {
 			writeRows = writeRowsFuncOfOptional(valueType, schema, fieldPath, writeRows)
 		}
 
@@ -1215,7 +1227,7 @@ func writeRowsFuncOfJSON(t reflect.Type, schema *Schema, path columnPath) writeR
 	}
 }
 
-func writeRowsFuncOfTime(_ reflect.Type, schema *Schema, path columnPath, tagReplacements []StructTagOption) writeRowsFunc {
+func writeRowsFuncOfTime(_ reflect.Type, schema *Schema, path columnPath, tagReplacements []StructTagOption, levelsHandled bool) writeRowsFunc {
 	t := reflect.TypeFor[int64]()
 	writeRows := writeRowsFuncOf(t, schema, path, tagReplacements)
 
@@ -1237,13 +1249,10 @@ func writeRowsFuncOfTime(_ reflect.Type, schema *Schema, path columnPath, tagRep
 			return
 		}
 
-		// If we're optional and the current definition level is already > 0,
-		// then we're in a pointer/nested context where writeRowsFuncOfPointer
-		// already handles optionality.
-		//
-		// Don't double-handle it here. For simple optional fields,
-		// definitionLevel starts at 0.
-		alreadyHandled := isOptional && levels.definitionLevel > 0
+		// levelsHandled is set when a pointer writer already counted this
+		// optional column. A parent struct, list, or map also has a definition
+		// level, and that level belongs to the parent, not to this time value.
+		alreadyHandled := levelsHandled
 
 		buf := wideIntBufPool.Get(
 			func() *wideIntBuf { return new(wideIntBuf) },
