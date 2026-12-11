@@ -1312,9 +1312,8 @@ type FilePages struct {
 	rbufpool *memory.Pool[bufio.Reader]
 	section  io.SectionReader
 
-	protocol   thrift.CompactProtocol
-	decoder    thrift.Decoder
-	pageHeader format.PageHeader
+	protocol thrift.CompactProtocol
+	decoder  thrift.Decoder
 
 	baseOffset int64
 	dataOffset int64
@@ -1486,7 +1485,20 @@ func (f *FilePages) ReadPage() (Page, error) {
 				continue
 			}
 		} else {
-			if header, err = f.decodePlainPageHeader(); err != nil {
+			// Instantiate a new format.PageHeader for each page.
+			//
+			// A previous implementation reused page headers to save allocations.
+			// https://github.com/segmentio/parquet-go/pull/484
+			// The optimization turned out to be less effective than expected,
+			// because all the values referenced by pointers in the page header
+			// are lost when the header is reset and put back in the pool.
+			// https://github.com/parquet-go/parquet-go/pull/11
+			//
+			// Even after being reset, reusing page headers still produced instability
+			// issues.
+			// https://github.com/parquet-go/parquet-go/issues/70
+			header = new(format.PageHeader)
+			if err = f.decoder.Decode(header); err != nil {
 				return nil, err
 			}
 			if err = validatePageHeader(header); err != nil {
@@ -1638,18 +1650,6 @@ func (f *FilePages) readDictionary() error {
 	}
 	defer page.unref()
 	return f.readDictionaryPage(header, page)
-}
-
-// decodePlainPageHeader uses scratch owned by this reader, never shared with
-// another reader or retained by the returned Page. Clear omitted Thrift fields
-// before reuse, notably the checksum left by a preceding dictionary page.
-func (f *FilePages) decodePlainPageHeader() (*format.PageHeader, error) {
-	f.pageHeader = format.PageHeader{}
-	header := &f.pageHeader
-	if err := f.decoder.Decode(header); err != nil {
-		return nil, err
-	}
-	return header, nil
 }
 
 func (f *FilePages) readDictionaryPage(header *format.PageHeader, page *buffer[byte]) error {
@@ -2234,7 +2234,6 @@ func (f *FilePages) Close() error {
 	f.serveLastPage = false
 	f.skip = 0
 	f.dictionary = nil
-	f.pageHeader = format.PageHeader{}
 	return nil
 }
 
