@@ -1353,6 +1353,12 @@ func mapKeyIntegerFormat(key Node) (integer, unsigned bool, bits uint) {
 		return true, false, 0
 	case int32Type, int64Type:
 		return true, false, 0
+	case *dateType, *timestampType:
+		// Untyped reads format the physical day or timestamp count as decimal
+		// text, the same as an int32 or int64 key. The count is signed.
+		// reflect.Value.Convert of that integer to a string is one rune, so
+		// 1114112 and 1114113 both become "\uFFFD" and one map entry is lost.
+		return true, false, 0
 	default:
 		return false, false, 0
 	}
