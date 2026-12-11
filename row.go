@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/parquet-go/parquet-go/format"
 )
@@ -516,11 +517,25 @@ func deconstructFuncOfList(columnIndex uint16, node Node) (uint16, deconstructFu
 
 // makeKeyValueType returns a key-value struct type for use with actual map
 // key/value types. If the schema's synthetic value type is already convertible
-// to actualVal, keyValueElem is returned unchanged.
+// to actualVal, keyValueElem is returned unchanged, except when the key is a
+// time.Time that does not convert to the leaf's Go type.
+//
+// A DATE leaf's Go type is int32 and a TIMESTAMP leaf's is int64. A string
+// value still matches, so the key would stay that integer and reflect.Set of
+// the time.Time would panic. The time.Time is kept so the logical type can
+// convert it. Other keys stay on the schema type: an int32 key read as a
+// string is decimal text, not a time.
 func makeKeyValueType(keyValueElem reflect.Type, actualKey, actualVal reflect.Type) reflect.Type {
+	schemaKey := keyValueElem.Field(0).Type
 	schemaVal := keyValueElem.Field(1).Type
 	if actualVal == schemaVal || actualVal.ConvertibleTo(schemaVal) {
-		return keyValueElem
+		if actualKey == schemaKey || actualKey.ConvertibleTo(schemaKey) || actualKey != reflect.TypeFor[time.Time]() {
+			return keyValueElem
+		}
+		return reflect.StructOf([]reflect.StructField{
+			{Name: keyValueElem.Field(0).Name, Type: actualKey, Tag: keyValueElem.Field(0).Tag},
+			{Name: keyValueElem.Field(1).Name, Type: schemaVal, Tag: keyValueElem.Field(1).Tag},
+		})
 	}
 	return reflect.StructOf([]reflect.StructField{
 		{Name: keyValueElem.Field(0).Name, Type: actualKey, Tag: keyValueElem.Field(0).Tag},
@@ -528,23 +543,51 @@ func makeKeyValueType(keyValueElem reflect.Type, actualKey, actualVal reflect.Ty
 	})
 }
 
-// dateMapValue reports whether keyValue's value column is a DATE.
-// A DATE leaf's Go type is int32, so a key/value struct rebuilt from that
-// Go type loses the annotation.
-func dateMapValue(keyValue Node) bool {
-	value := fieldByName(keyValue, "value")
-	if value == nil || value.Type() == nil {
+// temporalMapLeaf reports whether node is a DATE or TIMESTAMP leaf.
+// Optional leaves count. Repeated groups do not: a slice of timestamps is
+// not one value, and its entry shape is handled with the Go type.
+//
+// Those leaves' Go types are int32 and int64, so schemaOf on the key/value
+// group drops the annotation.
+func temporalMapLeaf(node Node) bool {
+	if node == nil || !node.Leaf() || node.Repeated() {
 		return false
 	}
-	return logicalTypeIs[*format.DateType](value.Type().LogicalType())
+	lt := node.Type().LogicalType()
+	return logicalTypeIs[*format.DateType](lt) || logicalTypeIs[*format.TimestampType](lt)
+}
+
+// mapEntryHasCollection reports whether the key or value contains a LIST or
+// MAP. Those entries already read from the original nodes.
+func mapEntryHasCollection(keyValue Node) bool {
+	has := false
+	for _, name := range []string{"key", "value"} {
+		child := fieldByName(keyValue, name)
+		if child == nil {
+			continue
+		}
+		forEachNodeOf(name, child, func(_ string, n Node) {
+			if isList(n) || isMap(n) {
+				has = true
+			}
+		})
+	}
+	return has
+}
+
+// mapEntryKeepsSchema reports whether one flat map entry must use the schema
+// node. schemaOf stores a time.Time as Unix nanoseconds and panics on read,
+// setting the physical integer into the time.Time.
+func mapEntryKeepsSchema(keyValue Node) bool {
+	if mapEntryHasCollection(keyValue) {
+		return false
+	}
+	return temporalMapLeaf(fieldByName(keyValue, "key")) || temporalMapLeaf(fieldByName(keyValue, "value"))
 }
 
 // mapEntryNode is the node used to read and write one map entry.
-// DATE values keep the schema node. Rebuilding the entry with schemaOf
-// stores a time.Time as Unix nanoseconds and panics on read, setting an
-// int32 into the time.Time.
 func mapEntryNode(keyValue Node) Node {
-	if dateMapValue(keyValue) {
+	if mapEntryKeepsSchema(keyValue) {
 		return Required(keyValue)
 	}
 	return schemaOf(keyValue.GoType().Elem())
@@ -565,9 +608,10 @@ func deconstructFuncOfMap(columnIndex uint16, node Node) (uint16, deconstructFun
 		return deconstructFuncOfRepeated(columnIndex, fieldByName(keyValue, "key"))
 	}
 	keyValueElem := keyValue.GoType().Elem()
-	// DATE leaves report Go type int32. schemaOf on that synthetic struct
-	// drops the DATE annotation, and time.Time is then stored as Unix
-	// nanoseconds. Keep the schema node so makeValue sees the DATE type.
+	// DATE and TIMESTAMP leaves report Go types int32 and int64. schemaOf on
+	// that synthetic struct drops the annotation: a time.Time is stored as
+	// Unix nanoseconds, or the write panics when the physical type is int32.
+	// Keep the schema node so makeValue sees the declared logical type.
 	nextColumnIndex, deconstruct := deconstructFuncOf(columnIndex, mapEntryNode(keyValue))
 	return nextColumnIndex, func(columns [][]Value, levels columnLevels, mapValue reflect.Value) {
 		// A map stored in an interface (a map[string]any field, or a value
@@ -1020,9 +1064,9 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 	// GoType of a UINT_64 leaf is int64, so schemaOf below rebuilds it as
 	// INT64. Remember the annotation for untyped destinations.
 	valueUint64 := unsignedInt64Value(fieldByName(keyValue, "value"))
-	// Same DATE case as deconstruct: the synthetic int32 schema makes
-	// AssignValue call reflect.Set of an int32 into a time.Time.
-	if dateMapValue(keyValue) {
+	// Same case as deconstruct. The synthetic int32 or int64 schema makes
+	// AssignValue call reflect.Set of that integer into a time.Time.
+	if mapEntryKeepsSchema(keyValue) {
 		nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, Required(keyValue), "")
 		return nextColumnIndex, mapReconstructFunc(&mapReconstructor{keyValueElem, reconstruct, keyInteger, keyUnsigned, keyBits, valueUint64})
 	}
