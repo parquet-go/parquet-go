@@ -160,7 +160,7 @@ func TestOptionalTimestampListElement(t *testing.T) {
 	}
 }
 
-func TestNestedOptionalTimeUnchanged(t *testing.T) {
+func TestNestedOptionalTimeMatchesWriter(t *testing.T) {
 	type inner struct {
 		T time.Time `parquet:"t,optional,timestamp(millisecond)"`
 	}
@@ -168,20 +168,19 @@ func TestNestedOptionalTimeUnchanged(t *testing.T) {
 		P *inner `parquet:"p,optional"`
 	}
 	when := time.Date(2025, 3, 15, 12, 0, 0, 0, time.UTC)
+	stored := time.UnixMilli(when.UnixMilli()).UTC()
 	in := []row{{P: &inner{T: when}}}
-	got := temporalRoundTrip(t, "Write", in)
-	if got[0].P == nil || !got[0].P.T.IsZero() {
-		t.Fatalf("Write nested optional = %+v, want zero time", got[0].P)
-	}
-	gotW := temporalRoundTrip(t, "Writer", in)
-	if gotW[0].P == nil || !gotW[0].P.T.Equal(time.UnixMilli(when.UnixMilli()).UTC()) {
-		t.Fatalf("NewWriter nested optional = %+v", gotW[0].P)
+	for _, method := range []string{"Write", "Writer"} {
+		got := temporalRoundTrip(t, method, in)
+		if got[0].P == nil || !got[0].P.T.Equal(stored) {
+			t.Fatalf("%s nested optional = %+v", method, got[0].P)
+		}
 	}
 }
 
-// TestOptionalTimeColumnsMatchMain locks the column values main already
-// writes. Optional list elements stay present. A time.Time under a pointer
-// struct stays null from Write and present from NewWriter.
+// TestOptionalTimeColumnsMatchMain locks optional list elements to the column
+// values main already writes. A time.Time under a pointer struct is present
+// from every writer, at the same definition level as NewWriter.
 func TestOptionalTimeColumnsMatchMain(t *testing.T) {
 	when := temporalLate
 	millis := when.UnixMilli()
@@ -217,22 +216,12 @@ func TestOptionalTimeColumnsMatchMain(t *testing.T) {
 		P *inner `parquet:"p,optional"`
 	}
 	nested := []nest{{}, {P: &inner{}}, {P: &inner{T: when}}}
-	nullWant := [][]physCell{
-		{{def: 0, null: true}},
-		{{def: 1, null: true}},
-		{{def: 1, null: true}},
-	}
 	presentWant := [][]physCell{
 		{{def: 0, null: true}},
 		{{def: 1, null: true}},
 		{{def: 2, bits: millis}},
 	}
-	for _, method := range []string{"Write", "GenericWriter", "GenericBuffer"} {
-		t.Run("nested/"+method, func(t *testing.T) {
-			assertPhys(t, fileOf(t, method, nested), nullWant)
-		})
-	}
-	for _, method := range []string{"Writer", "Buffer"} {
+	for _, method := range []string{"Write", "GenericWriter", "GenericBuffer", "Writer", "Buffer"} {
 		t.Run("nested/"+method, func(t *testing.T) {
 			assertPhys(t, fileOf(t, method, nested), presentWant)
 		})
