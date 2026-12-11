@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/google/uuid"
 	"github.com/parquet-go/parquet-go/compress"
@@ -500,7 +501,7 @@ func structNodeOf(path []string, t reflect.Type, tagReplacements []StructTagOpti
 	}
 
 	for i := range fields {
-		field := structField{name: fields[i].Name, index: fields[i].Index}
+		field := structField{name: fields[i].Name, index: fields[i].Index, gotype: fields[i].Type}
 		tags := fromStructTag(fields[i].Tag)
 		field.Node = makeNodeOf(append(path, fields[i].Name), fields[i].Type, fields[i].Name, tags, tagReplacements)
 
@@ -512,11 +513,37 @@ func structNodeOf(path []string, t reflect.Type, tagReplacements []StructTagOpti
 
 // structFieldsOf returns the list of fields for the given path and type. Struct tags are replaced
 // and fields potentially renamed using the provided options.
+//
+// Promoted fields are kept when their parquet column names differ. When two
+// fields share a column name, the winner is chosen the way encoding/json
+// chooses a dominant field: shallower depth wins, a tagged field wins at the
+// same depth, and fields that are still tied are omitted.
 func structFieldsOf(path []string, t reflect.Type, tagReplacements []StructTagOption) []reflect.StructField {
-	return appendStructFields(path, t, nil, nil, 0, tagReplacements)
+	infos := appendStructFields(path, t, nil, nil, 0, tagReplacements, map[reflect.Type]struct{}{})
+	infos = visibleStructFields(infos)
+	fields := make([]reflect.StructField, len(infos))
+	for i := range infos {
+		fields[i] = infos[i].field
+	}
+	return fields
 }
 
-func appendStructFields(path []string, t reflect.Type, fields []reflect.StructField, index []int, offset uintptr, tagReplacements []StructTagOption) []reflect.StructField {
+type structFieldInfo struct {
+	field  reflect.StructField
+	tagged bool
+}
+
+func appendStructFields(path []string, t reflect.Type, fields []structFieldInfo, index []int, offset uintptr, tagReplacements []StructTagOption, seen map[reflect.Type]struct{}) []structFieldInfo {
+	// A struct embedded through a pointer can name itself, or a pair of structs
+	// can name each other. encoding/json expands each type once per path and
+	// skips a type already on that stack; doing the same keeps the walk finite
+	// and yields the fields that are not part of the cycle.
+	if _, ok := seen[t]; ok {
+		return fields
+	}
+	seen[t] = struct{}{}
+	defer delete(seen, t)
+
 	for i, n := 0, t.NumField(); i < n; i++ {
 		f := t.Field(i)
 
@@ -552,6 +579,7 @@ func appendStructFields(path []string, t reflect.Type, fields []reflect.StructFi
 		if !parquetNameSet {
 			if protoName := protoFieldNameFromTag(f.Tag); protoName != "" {
 				f.Name = protoName
+				parquetNameSet = true
 			}
 		}
 
@@ -561,13 +589,76 @@ func appendStructFields(path []string, t reflect.Type, fields []reflect.StructFi
 		f.Offset += offset
 
 		if f.Anonymous {
-			fields = appendStructFields(path, f.Type, fields, fieldIndex, f.Offset, tagReplacements)
+			// Go promotes the fields of an embedded struct and of an embedded
+			// pointer to a struct. A pointer stops the walk; **T is not promoted.
+			ft := f.Type
+			if ft.Kind() == reflect.Pointer && ft.Elem().Kind() == reflect.Struct {
+				ft = ft.Elem()
+			}
+			fields = appendStructFields(path, ft, fields, fieldIndex, f.Offset, tagReplacements, seen)
 		} else if f.IsExported() {
 			f.Index = fieldIndex
-			fields = append(fields, f)
+			fields = append(fields, structFieldInfo{field: f, tagged: parquetNameSet})
 		}
 	}
 	return fields
+}
+
+// visibleStructFields drops promoted fields whose parquet column name loses
+// to another field. The comparison matches encoding/json's dominantField:
+// fields are ordered by depth, then by whether the name came from a tag.
+// The first field dominates unless the next field is tied with it.
+func visibleStructFields(fields []structFieldInfo) []structFieldInfo {
+	byName := make(map[string][]int, len(fields))
+	for i, f := range fields {
+		byName[f.field.Name] = append(byName[f.field.Name], i)
+	}
+	drop := make(map[int]struct{})
+	for _, idxs := range byName {
+		if len(idxs) == 1 {
+			continue
+		}
+		winner, ok := dominantStructField(fields, idxs)
+		for _, i := range idxs {
+			if !ok || i != winner {
+				drop[i] = struct{}{}
+			}
+		}
+	}
+	if len(drop) == 0 {
+		return fields
+	}
+	out := make([]structFieldInfo, 0, len(fields)-len(drop))
+	for i, f := range fields {
+		if _, ok := drop[i]; !ok {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func dominantStructField(fields []structFieldInfo, idxs []int) (int, bool) {
+	sorted := append([]int(nil), idxs...)
+	slices.SortFunc(sorted, func(i, j int) int {
+		a, b := fields[i], fields[j]
+		if c := len(a.field.Index) - len(b.field.Index); c != 0 {
+			return c
+		}
+		if a.tagged != b.tagged {
+			if a.tagged {
+				return -1
+			}
+			return 1
+		}
+		return slices.Compare(a.field.Index, b.field.Index)
+	})
+	if len(sorted) > 1 {
+		a, b := fields[sorted[0]], fields[sorted[1]]
+		if len(a.field.Index) == len(b.field.Index) && a.tagged == b.tagged {
+			return 0, false
+		}
+	}
+	return sorted[0], true
 }
 
 func (s *structNode) Optional() bool { return false }
@@ -599,45 +690,263 @@ func (s *structNode) Fields() []Field {
 }
 
 // fieldByIndex returns the field of v at the given index path. Pointers to
-// embedded structs along the path are followed, and allocated when nil; the
-// field itself is returned as is, so that an optional pointer field keeps the
-// distinction between nil (NULL) and a pointer to a zero value.
-func fieldByIndex(v reflect.Value, index []int) reflect.Value {
+// embedded structs along the path are followed. When alloc is set they are
+// allocated if nil, which is the read path; the field itself is returned as
+// is, so that an optional pointer field keeps the distinction between nil
+// (NULL) and a pointer to a zero value. Writes pass alloc false so a nil
+// embedded pointer stays nil and the promoted fields are missing.
+func fieldByIndex(v reflect.Value, index []int, alloc bool) reflect.Value {
 	for _, i := range index[:len(index)-1] {
-		if v = v.Field(i); v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
+		if !v.IsValid() {
+			return reflect.Value{}
+		}
+		v = v.Field(i)
+		if v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
 			if v.IsNil() {
-				v.Set(reflect.New(v.Type().Elem()))
+				// Only concrete pointers can be allocated. A nil interface has
+				// no element type to construct.
+				if v.Kind() != reflect.Pointer || !alloc || !setNewPointer(v) {
+					return reflect.Value{}
+				}
 			}
 			v = v.Elem()
 		}
 	}
+	if !v.IsValid() {
+		return reflect.Value{}
+	}
 	return v.Field(index[len(index)-1])
+}
+
+// setNewPointer stores a new element in v. reflect.Value.Set refuses
+// unexported fields, including an embedded pointer whose promoted fields are
+// exported. The field is still addressable, so the pointer word can be written
+// directly. The new value stays reachable from the struct.
+func setNewPointer(v reflect.Value) bool {
+	elem := reflect.New(v.Type().Elem())
+	if v.CanSet() {
+		v.Set(elem)
+		return true
+	}
+	if !v.CanAddr() {
+		return false
+	}
+	*(*unsafe.Pointer)(v.Addr().UnsafePointer()) = elem.UnsafePointer()
+	return true
+}
+
+// hasAnonymousStructPointer reports whether t or an embedded struct inside t
+// has an embedded pointer-to-struct field.
+func hasAnonymousStructPointer(t reflect.Type) bool {
+	if t == nil || t.Kind() != reflect.Struct {
+		return false
+	}
+	for f := range t.Fields() {
+		if !f.Anonymous {
+			continue
+		}
+		ft := f.Type
+		if ft.Kind() == reflect.Pointer && ft.Elem().Kind() == reflect.Struct {
+			return true
+		}
+		if ft.Kind() == reflect.Pointer {
+			ft = ft.Elem()
+		}
+		if ft.Kind() == reflect.Struct && hasAnonymousStructPointer(ft) {
+			return true
+		}
+	}
+	return false
+}
+
+// clearZeroEmbeddedPointers sets an embedded struct pointer back to nil when
+// every promoted field is the missing value a nil pointer writes: scalar
+// zeros, nil pointers, and empty slices. A non-nil pointer field is present
+// even when it points at a zero value. A required zero and a nil embedded
+// pointer encode the same column values, so the nil pointer is what reads back.
+func clearZeroEmbeddedPointers(v reflect.Value) {
+	var stack [8]reflect.Type
+	clearZeroEmbeddedPointersStack(v, stack[:0])
+}
+
+func clearZeroEmbeddedPointersStack(v reflect.Value, stack []reflect.Type) {
+	if v.Kind() != reflect.Struct {
+		return
+	}
+	t := v.Type()
+	if slices.Contains(stack, t) {
+		return
+	}
+	stack = append(stack, t)
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if !f.Anonymous {
+			continue
+		}
+		fv := v.Field(i)
+		switch fv.Kind() {
+		case reflect.Struct:
+			clearZeroEmbeddedPointersStack(fv, stack)
+		case reflect.Pointer:
+			if fv.IsNil() || fv.Type().Elem().Kind() != reflect.Struct {
+				continue
+			}
+			clearZeroEmbeddedPointersStack(fv.Elem(), stack)
+			if structFieldsMissing(fv.Elem()) {
+				setNilPointer(fv)
+			}
+		}
+	}
+}
+
+func setNilPointer(v reflect.Value) {
+	if v.CanSet() {
+		v.Set(reflect.Zero(v.Type()))
+		return
+	}
+	if v.CanAddr() {
+		*(*unsafe.Pointer)(v.Addr().UnsafePointer()) = nil
+	}
+}
+
+func structFieldsMissing(v reflect.Value) bool {
+	for _, field := range v.Fields() {
+		if !valueMissing(field) {
+			return false
+		}
+	}
+	return true
+}
+
+// zeroTimeUnixNano is the int64 a zero time.Time stores in a nanosecond
+// timestamp. That instant is outside the range time.Unix round-trips, so the
+// value read back is not IsZero even though it is the same column value.
+var zeroTimeUnixNano = time.Time{}.UnixNano()
+
+func valueMissing(v reflect.Value) bool {
+	if !v.IsValid() {
+		return true
+	}
+	if v.Type() == reflect.TypeFor[time.Time]() {
+		// IsZero is true for time.Time{}. The nanosecond encoding of that
+		// value does not round-trip, so a read-back can be the sentinel
+		// instant below and still be the zero column value. Set copies out
+		// of an unexported embedded field; Interface would panic there.
+		if v.IsZero() {
+			return true
+		}
+		var t time.Time
+		reflect.ValueOf(&t).Elem().Set(v)
+		return t.UnixNano() == zeroTimeUnixNano
+	}
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Func, reflect.Chan:
+		return v.IsNil()
+	case reflect.Slice, reflect.Map:
+		return v.IsNil() || v.Len() == 0
+	case reflect.Struct:
+		// IsZero is enough when every field is the zero bit pattern. A nested
+		// time.Time can be the non-round-tripping nanosecond zero, whose bits
+		// are not zero, so the struct has to be judged field by field. The
+		// same rule already decides a direct field of the embedded struct.
+		if v.IsZero() {
+			return true
+		}
+		return structFieldsMissing(v)
+	default:
+		return v.IsZero()
+	}
+}
+
+// nilEmbeddedStructPointers drops embedded struct pointers before a row is
+// filled in. The read otherwise follows a pointer left in the destination and
+// overwrites a value the caller still holds. A fresh pointer is allocated
+// when a promoted field is stored. Value embeds cannot form a cycle, and a
+// pointer embed is cleared without being followed.
+func nilEmbeddedStructPointers(v reflect.Value) {
+	if !v.IsValid() || v.Kind() != reflect.Struct {
+		return
+	}
+	t := v.Type()
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if !f.Anonymous {
+			continue
+		}
+		fv := v.Field(i)
+		switch fv.Kind() {
+		case reflect.Struct:
+			nilEmbeddedStructPointers(fv)
+		case reflect.Pointer:
+			if fv.Type().Elem().Kind() != reflect.Struct {
+				continue
+			}
+			setNilPointer(fv)
+		}
+	}
 }
 
 type structField struct {
 	Node
-	name  string
-	index []int
+	name   string
+	index  []int
+	gotype reflect.Type
 }
 
 func (f *structField) Name() string { return f.name }
 
 func (f *structField) Value(base reflect.Value) reflect.Value {
+	return f.value(base, true)
+}
+
+// value reads the Go field. alloc is set on the read path, which materializes
+// a nil embedded struct pointer so a promoted field can be stored. Writes pass
+// false and get an invalid value when that pointer is nil.
+func (f *structField) value(base reflect.Value, alloc bool) reflect.Value {
 	switch base.Kind() {
 	case reflect.Map:
 		return base.MapIndex(reflect.ValueOf(&f.name).Elem())
 	case reflect.Pointer:
 		if base.IsNil() {
+			if !alloc || !base.CanSet() {
+				return reflect.Value{}
+			}
 			base.Set(reflect.New(base.Type().Elem()))
 		}
-		return fieldByIndex(base.Elem(), f.index)
+		return fieldByIndex(base.Elem(), f.index, alloc)
 	default:
 		if len(f.index) == 1 {
 			return base.Field(f.index[0])
-		} else {
-			return fieldByIndex(base, f.index)
 		}
+		return fieldByIndex(base, f.index, alloc)
 	}
+}
+
+// writeColumnValue is the write-side field lookup. It does not allocate a nil
+// embedded struct pointer. A required field behind that nil pointer is the
+// zero value of its Go type, the same value a pointer to the zero struct
+// would write. Optional fields stay invalid so they are written as null.
+func writeColumnValue(field Field, base reflect.Value) reflect.Value {
+	if sf, ok := field.(*structField); ok {
+		v := sf.value(base, false)
+		if !v.IsValid() {
+			if z, ok := zeroPromotedField(sf, base); ok {
+				return z
+			}
+		}
+		return v
+	}
+	return field.Value(base)
+}
+
+func zeroPromotedField(sf *structField, base reflect.Value) (reflect.Value, bool) {
+	if sf.gotype == nil || sf.Optional() || base.Kind() != reflect.Struct {
+		return reflect.Value{}, false
+	}
+	if !indexReachesPointer(base.Type(), sf.index) {
+		return reflect.Value{}, false
+	}
+	return reflect.Zero(sf.gotype), true
 }
 
 func nodeString(t reflect.Type, name string, tag ...string) string {

@@ -780,7 +780,14 @@ func writeRowsFuncOfSlice(t reflect.Type, schema *Schema, path columnPath, tagRe
 	// takes care of optionality via writeRowsFuncOfPointer.
 	// JSON string and byte elements do the same in writeRowsFuncOfJSON;
 	// wrapping them again writes past the column's max definition level.
-	if elemType.Kind() != reflect.Pointer {
+	//
+	// A nested non-byte slice is its own list. After drilling, path may
+	// already be the inner element (the optional int32 of [][]*int32).
+	// Wrapping the nested slice here adds that definition level, and the
+	// inner writer adds it again. The column's max definition level is the
+	// smaller number, so the extra level panics while recording page stats.
+	nestedList := elemType.Kind() == reflect.Slice && elemType.Elem().Kind() != reflect.Uint8
+	if elemType.Kind() != reflect.Pointer && !nestedList {
 		if node := findByPath(schema, path); node != nil && node.Optional() && !isJSONStringOrBytes(elemType, node) {
 			writeRows = writeRowsFuncOfOptional(elemType, schema, path, writeRows)
 		}
@@ -825,18 +832,50 @@ func writeRowsFuncOfSlice(t reflect.Type, schema *Schema, path columnPath, tagRe
 
 func writeRowsFuncOfStruct(t reflect.Type, schema *Schema, path columnPath, tagReplacements []StructTagOption) writeRowsFunc {
 	type column struct {
-		offset    uintptr
-		writeRows writeRowsFunc
+		offset     uintptr
+		index      []int
+		writeRows  writeRowsFunc
+		writeValue writeValueFunc
+		indirect   bool
+		// zero is written for a required field when the embedded pointer it
+		// is promoted through is nil. The invalid value keeps an optional
+		// field null. It is built once; writers only read it.
+		zero reflect.Value
 	}
 
 	fields := structFieldsOf(path, t, tagReplacements)
 	columns := make([]column, len(fields))
+	indirect := false
 
 	for i, f := range fields {
 		columnPath := path.append(f.Name)
 		// Check if the schema node at the field path is optional and/or a list
 		// Use the schema structure, not the Go struct tags
 		node := findByPath(schema, columnPath)
+		// A promoted field of an embedded *struct is not at a fixed offset in
+		// the outer value. Follow the pointer, and treat nil the way a missing
+		// group is treated: optional fields are null, required fields are zero.
+		// The offset path stays in place for every field that is not behind a
+		// pointer, including fields promoted from an embedded struct value.
+		if indexReachesPointer(t, f.Index) {
+			if node == nil {
+				panic("column not found: " + columnPath.String())
+			}
+			columnIndex := findColumnIndex(schema, node, columnPath)
+			_, writeValue := writeValueFuncOf(columnIndex, node)
+			var zero reflect.Value
+			if !node.Optional() {
+				zero = reflect.Zero(f.Type)
+			}
+			columns[i] = column{
+				index:      append([]int(nil), f.Index...),
+				writeValue: writeValue,
+				indirect:   true,
+				zero:       zero,
+			}
+			indirect = true
+			continue
+		}
 		list := false
 		forEachStructTagOption(f, func(_ reflect.Type, option, _ string) {
 			switch option {
@@ -886,17 +925,89 @@ func writeRowsFuncOfStruct(t reflect.Type, schema *Schema, path columnPath, tagR
 		}
 	}
 
-	return func(buffers []ColumnBuffer, levels columnLevels, rows sparse.Array) {
-		if rows.Len() == 0 {
-			for _, column := range columns {
-				column.writeRows(buffers, levels, rows)
-			}
-		} else {
-			for _, column := range columns {
-				column.writeRows(buffers, levels, rows.Offset(column.offset))
+	if !indirect {
+		return func(buffers []ColumnBuffer, levels columnLevels, rows sparse.Array) {
+			if rows.Len() == 0 {
+				for _, column := range columns {
+					column.writeRows(buffers, levels, rows)
+				}
+			} else {
+				for _, column := range columns {
+					column.writeRows(buffers, levels, rows.Offset(column.offset))
+				}
 			}
 		}
 	}
+
+	return func(buffers []ColumnBuffer, levels columnLevels, rows sparse.Array) {
+		if rows.Len() == 0 {
+			// An empty batch is one missing struct, not zero rows. Every column
+			// records that null. Skipping a promoted field leaves it short of
+			// the columns written by offset.
+			for _, column := range columns {
+				if column.indirect {
+					column.writeValue(buffers, levels, reflect.Value{})
+					continue
+				}
+				column.writeRows(buffers, levels, rows)
+			}
+			return
+		}
+		for _, column := range columns {
+			if !column.indirect {
+				column.writeRows(buffers, levels, rows.Offset(column.offset))
+				continue
+			}
+			for i := range rows.Len() {
+				base := reflect.NewAt(t, rows.Index(i)).Elem()
+				field, ok := fieldAtIndex(base, column.index)
+				if !ok {
+					column.writeValue(buffers, levels, column.zero)
+					continue
+				}
+				column.writeValue(buffers, levels, field)
+			}
+		}
+	}
+}
+
+// indexReachesPointer reports whether any field before the last index is a
+// pointer. The last field may itself be a pointer; that is a normal optional
+// value and is written by offset.
+func indexReachesPointer(t reflect.Type, index []int) bool {
+	if t == nil || t.Kind() != reflect.Struct || len(index) < 2 {
+		return false
+	}
+	for _, i := range index[:len(index)-1] {
+		if t.Kind() != reflect.Struct || i < 0 || i >= t.NumField() {
+			return false
+		}
+		ft := t.Field(i).Type
+		if ft.Kind() == reflect.Pointer {
+			return true
+		}
+		t = ft
+	}
+	return false
+}
+
+// fieldAtIndex walks index without allocating nil pointers. A nil pointer
+// before the last index means the promoted fields are missing. A nil pointer
+// that is the field itself is returned so the column writer can record NULL.
+func fieldAtIndex(v reflect.Value, index []int) (reflect.Value, bool) {
+	for _, i := range index {
+		if v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
+			if !v.IsValid() || v.IsNil() {
+				return reflect.Value{}, false
+			}
+			v = v.Elem()
+		}
+		if !v.IsValid() || v.Kind() != reflect.Struct {
+			return reflect.Value{}, false
+		}
+		v = v.Field(i)
+	}
+	return v, v.IsValid()
 }
 
 func writeRowsFuncOfInterface(t reflect.Type, schema *Schema, path columnPath) writeRowsFunc {

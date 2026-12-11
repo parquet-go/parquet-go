@@ -80,7 +80,10 @@ func (float16Type) EstimateDecodeSize(numValues int, src []byte, enc encoding.En
 	return fixedLenByteArrayType{length: 2}.EstimateDecodeSize(numValues, src, enc)
 }
 
-func (float16Type) AssignValue(dst reflect.Value, src Value) error {
+func (t float16Type) AssignValue(dst reflect.Value, src Value) error {
+	if dst.Kind() == reflect.Pointer {
+		return assignValueToPointer(dst, src, t.AssignValue)
+	}
 	return fixedLenByteArrayType{length: 2}.AssignValue(dst, src)
 }
 

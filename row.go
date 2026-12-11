@@ -659,7 +659,7 @@ func deconstructFuncOfGroup(columnIndex uint16, node Node) (uint16, deconstructF
 		switch value.Kind() {
 		case reflect.Struct, reflect.Map:
 			for i, f := range funcs {
-				f(columns, levels, fields[i].Value(value))
+				f(columns, levels, writeColumnValue(fields[i], value))
 			}
 			return
 		case reflect.Pointer, reflect.Interface:
@@ -668,7 +668,7 @@ func deconstructFuncOfGroup(columnIndex uint16, node Node) (uint16, deconstructF
 			value = unwrapGroupValue(value)
 			if value.Kind() == reflect.Struct || value.Kind() == reflect.Map {
 				for i, f := range funcs {
-					f(columns, levels, fields[i].Value(value))
+					f(columns, levels, writeColumnValue(fields[i], value))
 				}
 				return
 			}
@@ -684,12 +684,12 @@ func deconstructFuncOfGroup(columnIndex uint16, node Node) (uint16, deconstructF
 		// scalar element) into the field instead of failing in MapIndex.
 		if wrapped := wrap.wrap(value); wrapped.IsValid() {
 			for i, f := range funcs {
-				f(columns, levels, fields[i].Value(wrapped))
+				f(columns, levels, writeColumnValue(fields[i], wrapped))
 			}
 			return
 		}
 		for i, f := range funcs {
-			f(columns, levels, fields[i].Value(value))
+			f(columns, levels, writeColumnValue(fields[i], value))
 		}
 	}
 }
@@ -873,9 +873,14 @@ func reconstructFuncOfOptional(columnIndex uint16, node Node, name string) (uint
 		// Treat them as always present (non-null).
 		if len(columns) > 0 && len(columns[0]) > 0 {
 			if columns[0][0].definitionLevel < levels.definitionLevel {
-				value.SetZero()
+				if value.IsValid() && value.CanSet() {
+					value.SetZero()
+				}
 				return nil
 			}
+		}
+		if !value.IsValid() {
+			return fmt.Errorf("cannot assign column %s", name)
 		}
 
 		if value.Kind() == reflect.Pointer {
@@ -1415,6 +1420,9 @@ func reconstructFuncOfGroup(columnIndex uint16, node Node) (uint16, reconstructF
 		columnOffsets[i] = columnIndex - firstColumnIndex
 	}
 
+	gotype := embeddedStructType(node)
+	clearEmbedded := gotype != nil && hasAnonymousStructPointer(gotype)
+
 	return columnIndex, func(value reflect.Value, levels columnLevels, columns [][]Value) error {
 		if value.Kind() == reflect.Interface {
 			value.Set(reflect.MakeMap(reflect.TypeFor[map[string]any]()))
@@ -1444,6 +1452,15 @@ func reconstructFuncOfGroup(columnIndex uint16, node Node) (uint16, reconstructF
 				elem.SetZero()
 			}
 		} else {
+			// Drop embedded pointers the caller left in this slot before any
+			// promoted field is stored. Otherwise the existing pointer is
+			// reused and a row kept from an earlier read changes.
+			if clearEmbedded {
+				if target := reconstructStructTarget(value); target.IsValid() {
+					nilEmbeddedStructPointers(target)
+				}
+			}
+
 			off := uint16(0)
 
 			for i, f := range funcs {
@@ -1456,8 +1473,62 @@ func reconstructFuncOfGroup(columnIndex uint16, node Node) (uint16, reconstructF
 			}
 		}
 
+		if clearEmbedded {
+			if target := reconstructStructTarget(value); target.IsValid() {
+				clearZeroEmbeddedPointers(target)
+			}
+		}
 		return nil
 	}
+}
+
+// reconstructStructTarget is the struct a group is being written into.
+// A nil pointer has nowhere to clear embedded fields.
+func reconstructStructTarget(value reflect.Value) reflect.Value {
+	if !value.IsValid() {
+		return reflect.Value{}
+	}
+	if value.Kind() == reflect.Pointer {
+		if value.IsNil() {
+			return reflect.Value{}
+		}
+		value = value.Elem()
+	}
+	if value.Kind() != reflect.Struct {
+		return reflect.Value{}
+	}
+	return value
+}
+
+// embeddedStructType returns the Go struct a group node was built from.
+// Manual groups and leaves have none. GoType is not used: a null leaf panics
+// there, and building a reconstructor must not.
+func embeddedStructType(node Node) reflect.Type {
+	for node != nil {
+		switch n := node.(type) {
+		case *structNode:
+			return n.gotype
+		case *Schema:
+			node = n.root
+		case *structField:
+			node = n.Node
+		case *groupField:
+			node = n.Node
+		case *requiredNode:
+			node = n.Node
+		case *optionalNode:
+			node = n.Node
+		case *repeatedNode:
+			node = n.Node
+		case *fieldIDNode:
+			node = n.Node
+		case *goNode:
+			node = n.Node
+		default:
+			return nil
+		}
+	}
+	return nil
 }
 
 //go:noinline

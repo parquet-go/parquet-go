@@ -58,6 +58,8 @@ func (t booleanType) AssignValue(dst reflect.Value, src Value) error {
 	switch dst.Kind() {
 	case reflect.Bool:
 		dst.SetBool(v)
+	case reflect.Pointer:
+		return assignValueToPointer(dst, src, t.AssignValue)
 	default:
 		dst.Set(reflect.ValueOf(v))
 	}

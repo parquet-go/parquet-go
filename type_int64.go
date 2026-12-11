@@ -65,6 +65,8 @@ func (t int64Type) AssignValue(dst reflect.Value, src Value) error {
 		dst.SetInt(v)
 	case reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uint, reflect.Uintptr:
 		dst.SetUint(uint64(v))
+	case reflect.Pointer:
+		return assignValueToPointer(dst, src, t.AssignValue)
 	default:
 		dst.Set(reflect.ValueOf(v))
 	}

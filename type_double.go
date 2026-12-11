@@ -58,6 +58,8 @@ func (t doubleType) AssignValue(dst reflect.Value, src Value) error {
 	switch dst.Kind() {
 	case reflect.Float32, reflect.Float64:
 		dst.SetFloat(v)
+	case reflect.Pointer:
+		return assignValueToPointer(dst, src, t.AssignValue)
 	default:
 		dst.Set(reflect.ValueOf(v))
 	}

@@ -96,6 +96,11 @@ func (t *intervalType) EstimateDecodeSize(numValues int, src []byte, enc encodin
 }
 
 func (t *intervalType) AssignValue(dst reflect.Value, src Value) error {
+	// Decode *Interval through Interval. The physical pointer case would copy
+	// the fixed-length bytes into the struct and panic.
+	if dst.Kind() == reflect.Pointer {
+		return assignValueToPointer(dst, src, t.AssignValue)
+	}
 	if dst.Type() == reflect.TypeFor[Interval]() {
 		v := src.byteArray()
 		if len(v) == 12 {
