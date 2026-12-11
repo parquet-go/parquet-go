@@ -147,8 +147,9 @@ func testColumnChunkScan[Row generator[Row]](t *testing.T) {
 		// but this eliminates heap allocations during thrift decoding.
 		avgAllocPerPage := (allocPerRun - uint64(dictSize*runs)) / uint64(numPages)
 
-		if int(avgAllocPerPage) > 1100 {
-			t.Errorf("avg alloc per page should be under 1.1KB, got %d", avgAllocPerPage)
+		// NaNCount adds 32 bytes to PageHeader through the two embedded statistics structs.
+		if int(avgAllocPerPage) > 1200 {
+			t.Errorf("avg alloc per page should be at most 1200 bytes, got %d", avgAllocPerPage)
 		}
 	})
 }
