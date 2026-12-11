@@ -1017,11 +1017,14 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 	}
 	keyValueElem := keyValue.GoType().Elem()
 	keyInteger, keyUnsigned, keyBits := mapKeyIntegerFormat(fieldByName(keyValue, "key"))
+	// GoType of a UINT_64 leaf is int64, so schemaOf below rebuilds it as
+	// INT64. Remember the annotation for untyped destinations.
+	valueUint64 := unsignedInt64Value(fieldByName(keyValue, "value"))
 	// Same DATE case as deconstruct: the synthetic int32 schema makes
 	// AssignValue call reflect.Set of an int32 into a time.Time.
 	if dateMapValue(keyValue) {
 		nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, Required(keyValue), "")
-		return nextColumnIndex, (&mapReconstructor{keyValueElem, reconstruct, keyInteger, keyUnsigned, keyBits}).reconstruct
+		return nextColumnIndex, mapReconstructFunc(&mapReconstructor{keyValueElem, reconstruct, keyInteger, keyUnsigned, keyBits, valueUint64})
 	}
 	keyValueSchema := schemaOf(keyValueElem)
 	valueNode := fieldByName(keyValue, "value")
@@ -1041,7 +1044,7 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 	}
 	if !hasCollections || EqualNodes(Required(keyValue), keyValueSchema) {
 		nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, keyValueSchema, "")
-		return nextColumnIndex, (&mapReconstructor{keyValueElem, reconstruct, keyInteger, keyUnsigned, keyBits}).reconstruct
+		return nextColumnIndex, mapReconstructFunc(&mapReconstructor{keyValueElem, reconstruct, keyInteger, keyUnsigned, keyBits, valueUint64})
 	}
 
 	keyNode := fieldByName(keyValue, "key")
@@ -1149,6 +1152,9 @@ type mapReconstructor struct {
 	keyInteger       bool
 	keyUnsigned      bool
 	keyBits          uint
+	// valueUint64 is set when the value column is UINT_64. Untyped map
+	// values otherwise use the physical int64 Go type.
+	valueUint64 bool
 }
 
 func (r *mapReconstructor) reconstruct(value reflect.Value, levels columnLevels, columns [][]Value) error {
@@ -1243,6 +1249,90 @@ func (r *mapReconstructor) reconstruct(value reflect.Value, levels columnLevels,
 
 	b.release()
 	return nil
+}
+
+// reconstructPromotingUint64 runs reconstruct, then boxes UINT_64 values as
+// uint64 when the map's value type is an empty interface. Typed destinations
+// take reconstruct directly so this pass is not on that path.
+func (r *mapReconstructor) reconstructPromotingUint64(value reflect.Value, levels columnLevels, columns [][]Value) error {
+	if err := r.reconstruct(value, levels, columns); err != nil {
+		return err
+	}
+	elem := value.Type()
+	if elem.Kind() == reflect.Interface {
+		if value.IsNil() {
+			return nil
+		}
+		value = value.Elem()
+		elem = value.Type()
+	}
+	if value.Kind() != reflect.Map || elem.Kind() != reflect.Map {
+		return nil
+	}
+	valType := elem.Elem()
+	if valType.Kind() != reflect.Interface || valType.NumMethod() != 0 {
+		return nil
+	}
+	promoteUint64Map(value, valType)
+	return nil
+}
+
+// mapReconstructFunc returns the typed map reconstructor, or the UINT_64
+// promotion wrapper when the value column is unsigned. The wrapper is a
+// different function so typed maps do not pay for it.
+func mapReconstructFunc(r *mapReconstructor) reconstructFunc {
+	if r.valueUint64 {
+		return r.reconstructPromotingUint64
+	}
+	return r.reconstruct
+}
+
+// promoteUint64Map rewrites UINT_64 entries that were boxed as int64, or as
+// a pointer to int64 when the value is optional. Scalar columns already box
+// uint64 in uint64Type.AssignValue.
+//
+//go:noinline
+func promoteUint64Map(m reflect.Value, elem reflect.Type) {
+	for _, key := range m.MapKeys() {
+		m.SetMapIndex(key, uint64ValueForInterface(m.MapIndex(key), elem))
+	}
+}
+
+// unsignedInt64Value reports whether node is a UINT_64 column. Optional
+// columns count: the logical type is on the inner node.
+func unsignedInt64Value(node Node) bool {
+	if node == nil {
+		return false
+	}
+	t, ok := node.Type().(*intType)
+	return ok && t != nil && !t.IsSigned && t.BitWidth == 64
+}
+
+// uint64ValueForInterface reinterprets a reconstructed UINT_64 map value as
+// uint64 for an empty-interface destination. A nil pointer, which is how an
+// optional value is reconstructed, becomes a nil interface. The bit pattern
+// is preserved, including values at or above 2^63.
+//
+//go:noinline
+func uint64ValueForInterface(src reflect.Value, dst reflect.Type) reflect.Value {
+	v := src
+	for v.IsValid() && (v.Kind() == reflect.Interface || v.Kind() == reflect.Pointer) {
+		if v.IsNil() {
+			return reflect.Zero(dst)
+		}
+		v = v.Elem()
+	}
+	if !v.IsValid() {
+		return reflect.Zero(dst)
+	}
+	switch v.Kind() {
+	case reflect.Int64:
+		return reflect.ValueOf(uint64(v.Int())).Convert(dst)
+	case reflect.Uint64:
+		return reflect.ValueOf(v.Uint()).Convert(dst)
+	default:
+		return src
+	}
 }
 
 // mapKeyIntegerFormat reports whether key is an integer column. Unsigned
