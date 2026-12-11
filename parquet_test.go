@@ -1485,6 +1485,67 @@ func TestReadFlatMapValues(t *testing.T) {
 	}
 }
 
+func TestReadFlatMapStringsWithTemporalKeys(t *testing.T) {
+	type timestampRow struct {
+		M map[time.Time]string `parquet:"m"`
+	}
+	type dateRow struct {
+		M map[time.Time]string `parquet:"m" parquet-key:",date"`
+	}
+	type intRow struct {
+		M map[int32]string `parquet:"m"`
+	}
+	for _, test := range []struct {
+		name   string
+		schema *parquet.Schema
+		input  any
+	}{
+		{"timestamp", parquet.SchemaOf(timestampRow{}), timestampRow{M: map[time.Time]string{
+			time.Unix(0, 65).UTC(): "hello",
+			time.Unix(0, 66).UTC(): "",
+		}}},
+		{"date", parquet.SchemaOf(dateRow{}), dateRow{M: map[time.Time]string{
+			time.Unix(65*86400, 0).UTC(): "hello",
+			time.Unix(66*86400, 0).UTC(): "",
+		}}},
+		{"explicit date", parquet.NewSchema("row", parquet.Group{
+			"m": parquet.Map(parquet.Date(), parquet.String()),
+		}), intRow{M: map[int32]string{65: "hello", 66: ""}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := parquet.Write(&buf, []any{test.input}, test.schema); err != nil {
+				t.Fatal(err)
+			}
+			data := bytes.NewReader(buf.Bytes())
+			got, err := parquet.Read[any](data, data.Size())
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := parquet.NewGenericReader[any](data)
+			defer r.Close()
+			batch := make([]any, 1)
+			if n, err := r.Read(batch); n != 1 || (err != nil && err != io.EOF) {
+				t.Fatalf("Read: n=%d, err=%v", n, err)
+			}
+			// Keep the existing rune representation of temporal keys.
+			want := []any{map[string]any{"m": map[string]any{"A": "hello", "B": ""}}}
+			for _, rows := range [][]any{got, batch} {
+				if !reflect.DeepEqual(rows, want) {
+					t.Errorf("temporal-key STRING map: got %#v, want %#v", rows, want)
+				}
+				encoded, err := json.Marshal(rows[0].(map[string]any)["m"])
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(encoded) != `{"A":"hello","B":""}` {
+					t.Errorf("JSON strings: got %s, want %s", encoded, `{"A":"hello","B":""}`)
+				}
+			}
+		})
+	}
+}
+
 func TestReadFlatMapStringsPyArrow(t *testing.T) {
 	// PyArrow 26.0.1: required STRING values, then an empty and a null map.
 	data, err := os.ReadFile("testdata/flat_map_values.parquet")

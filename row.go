@@ -1063,13 +1063,21 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 	keyInteger, keyUnsigned, keyBits := mapKeyIntegerFormat(fieldByName(keyValue, "key"))
 	// GoType of a UINT_64 leaf is int64, so schemaOf below rebuilds it as
 	// INT64. Remember the annotation for untyped destinations.
-	valueUint64 := unsignedInt64Value(fieldByName(keyValue, "value"))
+	valueNode := fieldByName(keyValue, "value")
+	valueUint64 := unsignedInt64Value(valueNode)
+	// Empty-interface assignment preserves required STRING values as strings.
+	// Keep the original entry type for typed destinations and other values.
+	var untypedEntryType reflect.Type
+	if logicalTypeIs[*format.StringType](valueNode.Type().LogicalType()) && keyValueElem.Field(1).Type == reflect.TypeFor[[]byte]() {
+		untypedEntryType = makeKeyValueType(keyValueElem, keyValueElem.Field(0).Type, reflect.TypeFor[any]())
+	}
 	// Same case as deconstruct. The synthetic int32 or int64 schema makes
 	// AssignValue call reflect.Set of that integer into a time.Time.
 	if mapEntryKeepsSchema(keyValue) {
 		nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, Required(keyValue), "")
 		return nextColumnIndex, mapReconstructFunc(&mapReconstructor{
 			entryType:        keyValueElem,
+			untypedEntryType: untypedEntryType,
 			reconstructEntry: reconstruct,
 			keyInteger:       keyInteger,
 			keyUnsigned:      keyUnsigned,
@@ -1078,7 +1086,6 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 		})
 	}
 	keyValueSchema := schemaOf(keyValueElem)
-	valueNode := fieldByName(keyValue, "value")
 	var hasCollections bool
 	var invalidList bool
 	forEachNodeOf("value", valueNode, func(name string, child Node) {
@@ -1095,12 +1102,6 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 	}
 	if !hasCollections || EqualNodes(Required(keyValue), keyValueSchema) {
 		nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, keyValueSchema, "")
-		// Empty-interface assignment preserves required STRING values as strings.
-		// Keep the original entry type for typed destinations and other values.
-		var untypedEntryType reflect.Type
-		if logicalTypeIs[*format.StringType](valueNode.Type().LogicalType()) && keyValueElem.Field(1).Type == reflect.TypeFor[[]byte]() {
-			untypedEntryType = makeKeyValueType(keyValueElem, keyValueElem.Field(0).Type, reflect.TypeFor[any]())
-		}
 		return nextColumnIndex, mapReconstructFunc(&mapReconstructor{
 			entryType:        keyValueElem,
 			untypedEntryType: untypedEntryType,
