@@ -568,3 +568,36 @@ func TestKeyValueAbsentValue(t *testing.T) {
 		}
 	})
 }
+
+func TestStatisticsNaNCountWire(t *testing.T) {
+	protocol := &thrift.CompactProtocol{}
+	for _, tc := range []struct {
+		name string
+		wire []byte
+		want thrift.Null[int64]
+	}{
+		{"absent", []byte{0x36, 0, 0}, thrift.Null[int64]{}},
+		{"zero", []byte{0x36, 0, 0x66, 0, 0}, thrift.New(int64(0))},
+		{"mixed", []byte{0x36, 0, 0x66, 8, 0}, thrift.New(int64(4))},
+		{"allNaN", []byte{0x36, 0, 0x66, 20, 0}, thrift.New(int64(10))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Field 3 (null_count) is always written; field 9 (nan_count)
+			// uses an i64 delta header followed by a zigzag varint.
+			var stats format.Statistics
+			if err := thrift.Unmarshal(protocol, tc.wire, &stats); err != nil {
+				t.Fatal(err)
+			}
+			if got := stats.NaNCount; got != tc.want {
+				t.Fatalf("NaNCount = %+v, want %+v", got, tc.want)
+			}
+			wire, err := thrift.Marshal(protocol, stats)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(wire, tc.wire) {
+				t.Fatalf("encoded %x, want %x", wire, tc.wire)
+			}
+		})
+	}
+}

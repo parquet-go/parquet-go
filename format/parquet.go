@@ -176,6 +176,10 @@ type Statistics struct {
 	// and false when MinValue is a truncated bound. Unset is distinct from
 	// false, same as IsMaxValueExact.
 	IsMinValueExact thrift.Null[bool] `thrift:"8,optional"`
+
+	// Number of NaN values in a floating-point column. An unset count is
+	// unknown, not zero.
+	NaNCount thrift.Null[int64] `thrift:"9,optional"`
 }
 
 // Empty structs to use as logical type annotations.
