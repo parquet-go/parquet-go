@@ -1120,14 +1120,17 @@ func (c *Column) decodeDictionary(header DictionaryPageHeader, page *buffer[byte
 		pageEncoding = format.Plain
 	}
 
-	// Dictionaries always have PLAIN encoding, so we need to allocate offsets for the decoded page.
 	numValues := int(header.NumValues())
 	pageEnc := LookupEncoding(pageEncoding)
 	if err := rejectDictionaryPageRuns(pageEnc, pageType.Kind(), numValues, pageData); err != nil {
 		return nil, err
 	}
 	dictBufferSize := pageType.EstimateDecodeSize(numValues, pageData, pageEnc)
-	values := pageType.NewValues(make([]byte, 0, dictBufferSize), make([]uint32, 0, numValues))
+	var dictOffsets []uint32
+	if pageType.Kind() == ByteArray && numValues >= 0 && numValues < math.MaxInt {
+		dictOffsets = make([]uint32, 0, numValues+1)
+	}
+	values := pageType.NewValues(make([]byte, 0, dictBufferSize), dictOffsets)
 	values, err := pageType.Decode(values, pageData, pageEnc)
 	if err != nil {
 		return nil, err
