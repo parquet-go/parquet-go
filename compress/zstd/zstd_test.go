@@ -12,6 +12,7 @@ import (
 )
 
 func TestCodecConcurrency(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	src := bytes.Repeat([]byte("1234567890qwertyuiopasdfghjklzxcvbnm"), 1000)
 	for _, level := range []zstd.Level{zstd.SpeedFastest, zstd.SpeedDefault} {
 		t.Run(fmt.Sprint(level), func(t *testing.T) {
@@ -60,6 +61,22 @@ func TestCodecConcurrency(t *testing.T) {
 					t.Errorf("concurrency %d: Decode allocated %d bytes, concurrency 1 allocated %d", concurrency, dec, decodeBytes)
 				}
 			}
+		})
+	}
+}
+
+func TestCodecInvalidConcurrency(t *testing.T) {
+	for name, call := range map[string]func(*zstd.Codec){
+		"Encode": func(c *zstd.Codec) { _, _ = c.Encode(nil, nil) },
+		"Decode": func(c *zstd.Codec) { _, _ = c.Decode(nil, nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("expected invalid concurrency to panic")
+				}
+			}()
+			call(&zstd.Codec{Concurrency: ^uint(0)/2 + 1})
 		})
 	}
 }

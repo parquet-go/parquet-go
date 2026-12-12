@@ -37,7 +37,8 @@ const (
 type Codec struct {
 	Level Level
 
-	// Concurrency is retained for compatibility and is ignored.
+	// Concurrency is retained for compatibility. Valid values use one internal
+	// worker per pooled encoder or decoder.
 	//
 	// Deprecated: Encode and Decode each run on one goroutine. Calls may run
 	// concurrently regardless of this value.
@@ -60,7 +61,7 @@ func (c *Codec) Encode(dst, src []byte) ([]byte, error) {
 	e := c.encoders.Get(
 		func() *zstd.Encoder {
 			e, err := zstd.NewWriter(nil,
-				zstd.WithEncoderConcurrency(1),
+				zstd.WithEncoderConcurrency(c.concurrency()),
 				zstd.WithEncoderLevel(c.level()),
 				zstd.WithZeroFrames(true),
 				zstd.WithEncoderCRC(false),
@@ -80,7 +81,7 @@ func (c *Codec) Decode(dst, src []byte) ([]byte, error) {
 	d := c.decoders.Get(
 		func() *zstd.Decoder {
 			d, err := zstd.NewReader(nil,
-				zstd.WithDecoderConcurrency(1),
+				zstd.WithDecoderConcurrency(c.concurrency()),
 			)
 			if err != nil {
 				panic(err)
@@ -98,4 +99,12 @@ func (c *Codec) level() Level {
 		return c.Level
 	}
 	return DefaultLevel
+}
+
+func (c *Codec) concurrency() int {
+	if c.Concurrency != 0 {
+		// Preserve constructor validation when the uint-to-int conversion overflows.
+		return min(int(c.Concurrency), 1)
+	}
+	return DefaultConcurrency
 }
