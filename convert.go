@@ -2092,6 +2092,42 @@ func convertInt32ToBoolean(v Value) (Value, error) {
 	return v.convertToBoolean(v.int32() != 0), nil
 }
 
+// Only values with the physical sign bit set need this check. Avoid
+// building logical annotations in the per-value loop for built-in types.
+func isUnsignedInteger(typ Type, kind Kind) bool {
+	// Dictionary and page types wrap the storage type. Unsigned storage
+	// embeds its signed counterpart and inherits its LogicalType method.
+	switch t := typ.(type) {
+	case *indexedType:
+		typ = t.Type
+	case indexedPageType:
+		typ = t.Type
+	}
+	switch t := typ.(type) {
+	case uint32Type, uint64Type:
+		return true
+	case *intType:
+		return !t.IsSigned
+	case int32Type, int64Type, *decimalType, *dateType, *timeType, *timestampType:
+		return false
+	}
+	// Follow the file reader's annotation precedence for other Types.
+	switch t := logicalTypeValueOf(typ.LogicalType()).(type) {
+	case *format.IntType:
+		return t != nil && !t.IsSigned && (t.BitWidth == 64) == (kind == Int64)
+	case nil:
+		if ct := typ.ConvertedType(); ct != nil {
+			switch *ct {
+			case deprecated.Uint8, deprecated.Uint16, deprecated.Uint32:
+				return kind == Int32
+			case deprecated.Uint64:
+				return kind == Int64
+			}
+		}
+	}
+	return false
+}
+
 func convertInt32ToInt64(v Value) (Value, error) {
 	return v.convertToInt64(int64(v.int32())), nil
 }
