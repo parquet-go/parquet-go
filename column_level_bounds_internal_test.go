@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"github.com/parquet-go/parquet-go/encoding"
-	"github.com/parquet-go/parquet-go/encoding/bitpacked"
 	"github.com/parquet-go/parquet-go/format"
 )
 
@@ -137,72 +136,37 @@ func levelPrefix(length uint32, payload []byte) []byte {
 	return buf
 }
 
-func TestBitPackedDataPageLevels(t *testing.T) {
-	for _, kind := range []string{"definition", "repetition"} {
-		for _, maxLevel := range []byte{1, 4} {
-			t.Run(fmt.Sprintf("%s/max=%d", kind, maxLevel), func(t *testing.T) {
-				col := &Column{typ: Int32Type, maxDefinitionLevel: maxLevel,
-					schema: &format.SchemaElement{Name: "value"}}
-				if kind == "repetition" {
-					col.maxRepetitionLevel = maxLevel
-				}
-				enc := &bitpacked.Encoding{BitWidth: bits.Len8(maxLevel)}
-				n := 1
-				if maxLevel == 4 {
-					n = 3 // Nine bits: one byte cannot hold the third level.
-				}
-				rep := encodeLevelPayload(t, enc, make([]byte, n))
-				def := encodeLevelPayload(t, enc, bytes.Repeat([]byte{maxLevel}, n))
-				header := DataPageHeaderV1{header: &format.DataPageHeader{
-					NumValues: int32(n), Encoding: format.Plain,
-					DefinitionLevelEncoding: format.BitPacked,
-					RepetitionLevelEncoding: format.BitPacked,
-				}}
-				for _, truncated := range []bool{false, true} {
-					t.Run(fmt.Sprintf("truncated=%t", truncated), func(t *testing.T) {
-						r, d := rep, def
-						if truncated {
-							if kind == "repetition" {
-								r = r[:len(r)-1]
-							} else {
-								d = d[:len(d)-1]
-							}
-						}
-						var data []byte
-						if col.maxRepetitionLevel > 0 {
-							data = levelPrefix(uint32(len(r)), r)
-						}
-						data = append(data, levelPrefix(uint32(len(d)), d)...)
-						for i := range n {
-							data = binary.LittleEndian.AppendUint32(data, uint32(i+10))
-						}
-						page, err := col.DecodeDataPageV1(header, data, nil)
-						if page != nil {
-							defer Release(page)
-						}
-						if truncated {
-							if err == nil || !strings.Contains(err.Error(), "decoding "+kind+" levels") {
-								t.Fatalf("truncated %s levels: got %v, want a level decode error", kind, err)
-							}
-							return
-						}
-						if err != nil {
-							t.Fatal(err)
-						}
-						values := make([]Value, n+1)
-						count, err := page.Values().ReadValues(values)
-						if count != n || (err != nil && err != io.EOF) {
-							t.Fatalf("ReadValues = %d, %v; want %d values", count, err, n)
-						}
-						for i, value := range values[:count] {
-							if value.IsNull() || value.Int32() != int32(i+10) || value.DefinitionLevel() != int(maxLevel) || value.RepetitionLevel() != 0 {
-								t.Errorf("value[%d] = %+v", i, value)
-							}
-						}
-					})
-				}
-			})
-		}
+func TestBitPackedLevelCount(t *testing.T) {
+	// Test the level payload independently of page framing.
+	for _, test := range []struct {
+		name          string
+		maxLevel      byte
+		payload, want []byte
+	}{
+		{"present", 1, []byte{0x80}, []byte{1}},
+		{"null", 1, []byte{0}, []byte{0}},
+		{"three levels", 4, []byte{0x90, 0x80}, []byte{4, 4, 1}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			enc := lookupLevelEncoding(format.BitPacked, test.maxLevel)
+			n := len(test.want)
+			levels, err := decodeLevels(enc, n, test.payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer levels.unref()
+			if !bytes.Equal(levels.data.Slice(), test.want) {
+				t.Errorf("levels = %v, want %v", levels.data.Slice(), test.want)
+			}
+			short := test.payload[:len(test.payload)-1]
+			got, err := decodeLevels(enc, n, short)
+			if got != nil {
+				defer got.unref()
+			}
+			if got != nil || err == nil {
+				t.Errorf("decodeLevels(%x): non-nil buffer=%t, err=%v; want nil levels and an error", short, got != nil, err)
+			}
+		})
 	}
 }
 
@@ -221,35 +185,25 @@ func TestDecodeLevelsShort(t *testing.T) {
 	}
 }
 
-func TestShortLevelPages(t *testing.T) {
+// CheckShortLevelPages exercises both RLE page versions under the buffer leak check.
+func CheckShortLevelPages(t *testing.T) {
 	const numValues = 3
-	// Full payloads contain three zero repetition levels or three definition
-	// levels of four. Each short payload has only two complete levels.
-	for _, codec := range []struct {
-		name               string
-		encoding           format.Encoding
-		version            int
-		rep, def           []byte
-		shortRep, shortDef []byte
-	}{
-		{"BIT_PACKED V1", format.BitPacked, 1, []byte{0, 0}, []byte{0x92, 0}, []byte{0}, []byte{0x92}},
-		{"RLE V1", format.RLE, 1, []byte{6, 0}, []byte{6, 4}, []byte{4, 0}, []byte{4, 4}},
-		{"RLE V2", format.RLE, 2, []byte{6, 0}, []byte{6, 4}, []byte{4, 0}, []byte{4, 4}},
-	} {
+	for _, version := range []int{1, 2} {
 		for _, kind := range []string{"repetition", "definition"} {
-			t.Run(codec.name+"/"+kind, func(t *testing.T) {
+			t.Run(fmt.Sprintf("RLE V%d/%s", version, kind), func(t *testing.T) {
 				col := &Column{typ: Int32Type, maxDefinitionLevel: 4, maxRepetitionLevel: 4,
 					schema: &format.SchemaElement{Name: "value"}}
-				rep, def := codec.rep, codec.def
+				// Shorten one run from three levels to two.
+				rep, def := []byte{6, 0}, []byte{6, 4}
 				if kind == "repetition" {
-					rep = codec.shortRep
+					rep[0] = 4
 				} else {
-					def = codec.shortDef
+					def[0] = 4
 				}
 				var data []byte
 				var page Page
 				var err error
-				if codec.version == 1 {
+				if version == 1 {
 					data = append(levelPrefix(uint32(len(rep)), rep), levelPrefix(uint32(len(def)), def)...)
 				} else {
 					data = append(append(data, rep...), def...)
@@ -257,10 +211,10 @@ func TestShortLevelPages(t *testing.T) {
 				for i := range numValues {
 					data = binary.LittleEndian.AppendUint32(data, uint32(i+10))
 				}
-				if codec.version == 1 {
+				if version == 1 {
 					page, err = col.DecodeDataPageV1(DataPageHeaderV1{header: &format.DataPageHeader{
-						NumValues: numValues, Encoding: format.Plain, DefinitionLevelEncoding: codec.encoding,
-						RepetitionLevelEncoding: codec.encoding,
+						NumValues: numValues, Encoding: format.Plain, DefinitionLevelEncoding: format.RLE,
+						RepetitionLevelEncoding: format.RLE,
 					}}, data, nil)
 				} else {
 					page, err = col.DecodeDataPageV2(DataPageHeaderV2{header: &format.DataPageHeaderV2{

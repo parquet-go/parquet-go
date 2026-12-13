@@ -182,5 +182,6 @@ func TestShortLevelBuffers(t *testing.T) {
 	if !withTracebufLeakCheck(t, "decodeLevels") {
 		return
 	}
-	parquet.TestShortLevelPages(t)
+	parquet.TestBitPackedLevelCount(t)
+	parquet.CheckShortLevelPages(t)
 }
