@@ -3,6 +3,7 @@ package parquet
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"reflect"
@@ -1341,6 +1342,407 @@ func TestWriteRowGroupCopyHonorsSmallerMaxRows(t *testing.T) {
 	got := readCopyTestRows(t, dst.Bytes(), len(rows))
 	if !reflect.DeepEqual(got, rows) {
 		t.Fatal("round-tripped rows differ after maxRows split")
+	}
+}
+
+func countTestGroups(t *testing.T, rows []copyTestRow, sizes ...int) []RowGroup {
+	t.Helper()
+	var groups []RowGroup
+	for _, size := range sizes {
+		file := writeCopyTestFile(t, rows[:size], SortingWriterConfig(SortingColumns(Ascending("id"))))
+		groups = append(groups, file.RowGroups()...)
+		rows = rows[size:]
+	}
+	return groups
+}
+
+func TestWriteRowGroupRowCount(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		size      int
+		segmented bool
+	}{
+		{"empty", 0, false}, {"single row", 1, false}, {"at limit", 2, false},
+		{"split", 3, false}, {"exact multiple", 4, false}, {"remainder", 5, false},
+		{"segmented", 8, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			rows := makeCopyTestRows(test.size)
+			var input RowGroup
+			if test.segmented {
+				// A packed pair, an oversized segment and a trailing segment.
+				groups := countTestGroups(t, rows, 1, 1, 5, 1)
+				var err error
+				input, err = MergeRowGroups(groups, SortingRowGroupConfig(SortingColumns(Ascending("id"))))
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				buffer := NewRowBuffer[copyTestRow]()
+				if _, err := buffer.Write(rows); err != nil {
+					t.Fatal(err)
+				}
+				input = buffer
+			}
+			var output bytes.Buffer
+			w := NewGenericWriter[copyTestRow](&output, MaxRowsPerRowGroup(2))
+			prefix := []copyTestRow{{ID: -1}}
+			if _, err := w.Write(prefix); err != nil {
+				t.Fatal(err)
+			}
+			n, err := w.WriteRowGroup(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n != int64(len(rows)) {
+				t.Errorf("WriteRowGroup returned %d rows, want %d", n, len(rows))
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			file, err := OpenFile(bytes.NewReader(output.Bytes()), int64(output.Len()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, group := range file.RowGroups() {
+				if group.NumRows() > 2 {
+					t.Errorf("row group has %d rows, limit 2", group.NumRows())
+				}
+			}
+			want := append(prefix, rows...)
+			if file.NumRows() != int64(len(want)) || !slices.Equal(readCopyTestRows(t, output.Bytes(), len(want)), want) {
+				t.Fatal("round-tripped rows differ")
+			}
+		})
+	}
+}
+
+func TestWriteRowGroupEmptyRowsCount(t *testing.T) {
+	buffer := NewRowBuffer[copyTestRow]()
+	row := buffer.Schema().Deconstruct(nil, makeCopyTestRows(1)[0])
+	if _, err := buffer.WriteRows([]Row{row, nil, row}); err != nil {
+		t.Fatal(err)
+	}
+	noColumns := NewRowBuffer[struct{}]()
+	if _, err := noColumns.Write([]struct{}{{}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		input RowGroup
+		want  int64
+		limit int64
+	}{{buffer, 2, 2}, {buffer, 2, 3}, {noColumns, 0, 2}} {
+		t.Run(fmt.Sprintf("%T/limit=%d", test.input, test.limit), func(t *testing.T) {
+			var output bytes.Buffer
+			w := NewWriter(&output, MaxRowsPerRowGroup(test.limit))
+			n, err := w.WriteRowGroup(test.input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			file, err := OpenFile(bytes.NewReader(output.Bytes()), int64(output.Len()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if file.NumRows() != test.want {
+				t.Errorf("file has %d rows, want %d", file.NumRows(), test.want)
+			}
+			if n != file.NumRows() {
+				t.Errorf("WriteRowGroup returned %d rows, file has %d", n, file.NumRows())
+			}
+		})
+	}
+}
+
+// callbackRowGroup exercises serial writer operations between input batches.
+type callbackRowGroup struct {
+	RowGroup
+	write func(RowWriter) (int64, error)
+}
+
+func (g callbackRowGroup) Rows() Rows { return callbackRows{g.RowGroup.Rows(), g.write} }
+
+type callbackRows struct {
+	Rows
+	write func(RowWriter) (int64, error)
+}
+
+func (r callbackRows) WriteRowsTo(dst RowWriter) (int64, error) { return r.write(dst) }
+
+func TestWriteRowGroupCallbacks(t *testing.T) {
+	rows := makeCopyTestRows(5)
+	input := NewRowBuffer[copyTestRow]()
+	if _, err := input.Write(rows); err != nil {
+		t.Fatal(err)
+	}
+	batch := make([]Row, len(rows))
+	for i, row := range rows {
+		batch[i] = input.Schema().Deconstruct(nil, row)
+	}
+	for _, action := range []string{"flush", "reset", "independent rows", "value tail", "segment flush", "segment prefix", "nested segment flush", "unsplit segment flush"} {
+		t.Run(action, func(t *testing.T) {
+			var out bytes.Buffer
+			w := NewGenericWriter[copyTestRow](&out, MaxRowsPerRowGroup(2))
+			want := rows
+			wantCount := len(rows)
+			g := callbackRowGroup{RowGroup: input}
+			segmented := action == "segment flush" || action == "segment prefix" || action == "nested segment flush"
+			if segmented || action == "unsplit segment flush" {
+				middle := NewRowBuffer[copyTestRow]()
+				if _, err := middle.Write(rows[2:3]); err != nil {
+					t.Fatal(err)
+				}
+				g.RowGroup = middle
+				want = makeCopyTestRows(8)
+				wantCount = len(want)
+			}
+			called := false
+			g.write = func(dst RowWriter) (int64, error) {
+				called = true
+				write := func(part []Row) {
+					if _, err := dst.WriteRows(part); err != nil {
+						t.Fatal(err)
+					}
+				}
+				switch action {
+				case "segment flush", "nested segment flush", "unsplit segment flush":
+					write(batch[2:3])
+					return 1, w.Flush()
+				case "segment prefix":
+					other := copyTestRow{ID: -1}
+					if _, err := w.Write([]copyTestRow{other}); err != nil {
+						t.Fatal(err)
+					}
+					want = slices.Insert(want, 2, other)
+					write(batch[2:3])
+					return 1, nil
+				case "flush":
+					write(batch[:3])
+					if err := w.Flush(); err != nil {
+						t.Fatal(err)
+					}
+					write(batch[3:])
+				case "reset":
+					write(batch[:1])
+					w.Reset(&out)
+					write(batch[1:])
+					want = rows[1:]
+					wantCount = len(want)
+				case "independent rows":
+					prefix := []copyTestRow{{ID: -1}, {ID: -2}}
+					if _, err := w.Write(prefix); err != nil {
+						t.Fatal(err)
+					}
+					write(batch)
+					want = append(prefix, rows...)
+				case "value tail":
+					write(batch[:4])
+					if err := w.Flush(); err != nil {
+						t.Fatal(err)
+					}
+					for _, v := range batch[4] {
+						if _, err := dst.(ValueWriter).WriteValues([]Value{v}); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				return int64(len(batch)), nil
+			}
+			var source RowGroup = g
+			if action == "unsplit segment flush" {
+				source = MultiRowGroup(NewGenericBuffer[copyTestRow](), g)
+				want = rows[2:3]
+				wantCount = 0 // The final flush writes nothing.
+			} else if segmented {
+				first := writeCopyTestFile(t, want[:2]).RowGroups()[0]
+				if action == "nested segment flush" {
+					tail := countTestGroups(t, want[3:], 3, 2)
+					source = MultiRowGroup(MultiRowGroup(first, g), tail[0], tail[1])
+				} else {
+					last := writeCopyTestFile(t, want[3:]).RowGroups()[0]
+					source = MultiRowGroup(first, g, last)
+				}
+			}
+			n, err := w.WriteRowGroup(source)
+			if !called {
+				t.Fatal("source callback was bypassed")
+			}
+			if err != nil || n != int64(wantCount) {
+				t.Errorf("WriteRowGroup = %d, %v; want %d, nil", n, err, wantCount)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			got, err := Read[copyTestRow](bytes.NewReader(out.Bytes()), int64(out.Len()))
+			if err != nil || !slices.Equal(got, want) {
+				t.Fatalf("read back %v, %v; want %v", got, err, want)
+			}
+		})
+	}
+}
+
+// Embed the concrete source to keep the column fast paths available.
+type flushingBuffer struct {
+	*GenericBuffer[copyTestRow]
+	flushOnChunks bool
+	flush         func()
+}
+
+func (b flushingBuffer) SortingColumns() []SortingColumn {
+	if !b.flushOnChunks {
+		b.flush()
+	}
+	return b.GenericBuffer.SortingColumns()
+}
+func (b flushingBuffer) ColumnChunks() []ColumnChunk {
+	if b.flushOnChunks {
+		b.flush()
+	}
+	return b.GenericBuffer.ColumnChunks()
+}
+
+type flushingFileGroup struct {
+	*FileRowGroup
+	flush func()
+}
+
+func (g flushingFileGroup) SortingColumns() []SortingColumn {
+	g.flush()
+	return g.FileRowGroup.SortingColumns()
+}
+
+func TestWriteRowGroupColumnCallbacks(t *testing.T) {
+	rows := makeCopyTestRows(8)
+	for _, path := range []string{"copy", "re-encode", "pack", "unsplit pack", "unsplit re-encode"} {
+		t.Run(path, func(t *testing.T) {
+			var out bytes.Buffer
+			limit := int64(2)
+			unsplit := path == "unsplit pack" || path == "unsplit re-encode"
+			if unsplit {
+				limit = 4
+			}
+			w := NewGenericWriter[copyTestRow](&out, MaxRowsPerRowGroup(limit))
+			want := rows
+			flush := func() {
+				if err := w.Flush(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			buffer := func(rows []copyTestRow) *GenericBuffer[copyTestRow] {
+				b := NewGenericBuffer[copyTestRow]()
+				if _, err := b.Write(rows); err != nil {
+					t.Fatal(err)
+				}
+				return b
+			}
+			first := buffer(rows[:2])
+			var input RowGroup
+			switch path {
+			case "unsplit pack", "unsplit re-encode":
+				// A callback adds a row to the same output group. Preserve
+				// the final flush count when the input wasn't split.
+				other := copyTestRow{ID: -1}
+				injected := false
+				inject := func() {
+					if !injected && w.Size() > 0 {
+						injected = true
+						if _, err := w.Write([]copyTestRow{other}); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if path == "unsplit pack" {
+					input = MultiRowGroup(buffer(rows[:1]), flushingBuffer{buffer(rows[1:2]), true, inject})
+					want = []copyTestRow{rows[0], other, rows[1]}
+				} else {
+					input = MultiRowGroup(NewRowBuffer[copyTestRow](), flushingBuffer{first, false, inject})
+					want = []copyTestRow{rows[0], rows[1], other}
+				}
+			case "copy":
+				src := writeCopyTestFile(t, rows[2:3])
+				input = MultiRowGroup(first, flushingFileGroup{src.RowGroups()[0].(*FileRowGroup), flush}, buffer(rows[3:]))
+			case "re-encode":
+				input = MultiRowGroup(first, flushingBuffer{buffer(rows[2:3]), false, flush}, buffer(rows[3:]))
+			case "pack":
+				input = MultiRowGroup(first, buffer(rows[2:3]), flushingBuffer{buffer(rows[3:4]), true, flush}, buffer(rows[4:]))
+			}
+			n, err := w.WriteRowGroup(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n != int64(len(want)) {
+				t.Errorf("WriteRowGroup returned %d rows, want %d", n, len(want))
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if unsplit && len(w.File().RowGroups()) != 1 {
+				t.Fatal("expected one output group")
+			}
+			got, err := Read[copyTestRow](bytes.NewReader(out.Bytes()), int64(out.Len()))
+			if err != nil || !slices.Equal(got, want) {
+				t.Fatalf("read back %v, %v; want %v", got, err, want)
+			}
+		})
+	}
+}
+
+type rowGroupErrorWriter func([]byte) (int, error)
+
+func (w rowGroupErrorWriter) Write(b []byte) (int, error) { return w(b) }
+
+func TestWriteRowGroupErrorCount(t *testing.T) {
+	buffer := NewRowBuffer[copyTestRow]()
+	rows := makeCopyTestRows(8)
+	if _, err := buffer.Write(rows[:5]); err != nil {
+		t.Fatal(err)
+	}
+	groups := countTestGroups(t, rows, 2, 5, 1)
+	merged, err := MergeRowGroups(groups, SortingRowGroupConfig(SortingColumns(Ascending("id"))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nested, err := MergeRowGroups(groups[:2], SortingRowGroupConfig(SortingColumns(Ascending("id"))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nested, err = MergeRowGroups([]RowGroup{nested, groups[2]}, SortingRowGroupConfig(SortingColumns(Ascending("id"))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name  string
+		input RowGroup
+		stop  int
+		want  int64
+	}{
+		{name: "split first flush", input: buffer, stop: 0, want: 2},
+		{name: "split middle flush", input: buffer, stop: 1, want: 4},
+		{name: "split final flush", input: buffer, stop: 2},
+		{name: "segmented split flush", input: merged, stop: 3, want: 2},
+		{name: "last segment", input: merged, stop: 4, want: 3},
+		{name: "nested split flush", input: nested, stop: 3, want: 2},
+		{name: "nested last segment", input: nested, stop: 4, want: 3},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var w *GenericWriter[copyTestRow]
+			sink := rowGroupErrorWriter(func(b []byte) (int, error) {
+				if len(w.base.writer.rowGroups) == test.stop {
+					return 0, io.ErrClosedPipe
+				}
+				return len(b), nil
+			})
+			w = NewGenericWriter[copyTestRow](sink, MaxRowsPerRowGroup(2), WriteBufferSize(0))
+			n, err := w.WriteRowGroup(test.input)
+			if !errors.Is(err, io.ErrClosedPipe) || n != test.want {
+				t.Errorf("WriteRowGroup = %d, %v; want %d, %v", n, err, test.want, io.ErrClosedPipe)
+			}
+			if got := len(w.base.writer.rowGroups); got != test.stop {
+				t.Fatalf("committed %d row groups before error, want %d", got, test.stop)
+			}
+		})
 	}
 }
 
