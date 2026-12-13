@@ -364,3 +364,45 @@ func TestDictionaryPoolReuseAllocs(t *testing.T) {
 		}
 	})
 }
+
+func TestWriterIndexedColumnBufferPooling(t *testing.T) {
+	check := func(name string, write func()) {
+		t.Run(name, func(t *testing.T) {
+			if got := allocBytesPerRun(10, write); got > 256<<10 {
+				t.Fatalf("allocBytesPerRun = %d bytes, want <= %d", got, 256<<10)
+			}
+		})
+	}
+	small := buildRows(256, makeIndexedPoolRow)
+	capped := buildRows(32_768, makeIndexedPoolRow)
+	boolRows := buildRows(256, func(i int) indexedBoolPoolRow {
+		return indexedBoolPoolRow{indexedPoolRow: makeIndexedPoolRow(i), Active: i%2 == 0}
+	})
+	check("SmallFile256", func() {
+		w := parquet.NewGenericWriter[indexedPoolRow](io.Discard, parquet.PageBufferSize(1<<20), parquet.WriteBufferSize(0))
+		if _, err := w.Write(small); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	check("RowGroupCapped32k", func() {
+		w := parquet.NewGenericWriter[indexedPoolRow](io.Discard, parquet.MaxRowsPerRowGroup(16384), parquet.PageBufferSize(1<<20), parquet.WriteBufferSize(0))
+		if _, err := w.Write(capped); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	check("BoolDict256", func() {
+		w := parquet.NewGenericWriter[indexedBoolPoolRow](io.Discard, parquet.PageBufferSize(1<<20), parquet.WriteBufferSize(0))
+		if _, err := w.Write(boolRows); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
