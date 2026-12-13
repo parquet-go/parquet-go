@@ -3,6 +3,8 @@ package bytestreamsplit_test
 import (
 	"bytes"
 	"fmt"
+	"math"
+	"slices"
 	"testing"
 
 	"github.com/parquet-go/parquet-go/encoding/bytestreamsplit"
@@ -40,6 +42,32 @@ func TestEncodeInt32(t *testing.T) {
 
 func TestEncodeInt64(t *testing.T) {
 	test.EncodeInt64(t, new(bytestreamsplit.Encoding), 0, 100, 64)
+}
+
+func TestNumericStreamLayout(t *testing.T) {
+	enc := new(bytestreamsplit.Encoding)
+	// Stream zero holds the least significant byte of each value.
+	streams32 := []byte{1, 5, 2, 6, 3, 7, 4, 8}
+	streams64 := []byte{1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15, 8, 16}
+
+	testNumericStreamLayout(t, enc.EncodeInt32, enc.DecodeInt32,
+		[]int32{0x04030201, 0x08070605}, streams32)
+	testNumericStreamLayout(t, enc.EncodeFloat, enc.DecodeFloat,
+		[]float32{math.Float32frombits(0x04030201), math.Float32frombits(0x08070605)}, streams32)
+	testNumericStreamLayout(t, enc.EncodeInt64, enc.DecodeInt64,
+		[]int64{0x0807060504030201, 0x100f0e0d0c0b0a09}, streams64)
+	testNumericStreamLayout(t, enc.EncodeDouble, enc.DecodeDouble,
+		[]float64{math.Float64frombits(0x0807060504030201), math.Float64frombits(0x100f0e0d0c0b0a09)}, streams64)
+}
+
+func testNumericStreamLayout[T comparable](t *testing.T, encode func([]byte, []T) ([]byte, error), decode func([]T, []byte) ([]T, error), values []T, streams []byte) {
+	t.Helper()
+	if got, err := encode(nil, values); err != nil || !bytes.Equal(got, streams) {
+		t.Errorf("encoding %T: got %x, %v; want %x", values, got, err, streams)
+	}
+	if got, err := decode(nil, streams); err != nil || !slices.Equal(got, values) {
+		t.Errorf("decoding %T: got %v, %v; want %v", values, got, err, values)
+	}
 }
 
 func TestEncodeFixedLenByteArray(t *testing.T) {
