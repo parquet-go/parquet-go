@@ -189,11 +189,14 @@ func chunkTransparentRowGroup(rowGroup RowGroup) bool {
 // ColumnWriter. The per-column work here is cheap (it reads only the page index
 // and records byte ranges); the data bytes are streamed straight to the output
 // during row group assembly, so this is done sequentially.
-func (w *Writer) loadCopiedChunks(srcs []*FileColumnChunk) error {
+func (w *Writer) loadCopiedChunks(srcs []*FileColumnChunk, count *rowGroupCount) error {
 	cols := w.writer.currentRowGroup.columns
 	for i, src := range srcs {
 		if err := cols[i].loadCopiedChunk(src); err != nil {
 			return err
+		}
+		if i == 0 {
+			count.add(cols[i].numRows)
 		}
 	}
 	return nil
