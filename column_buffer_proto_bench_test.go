@@ -92,15 +92,14 @@ func allocsPerProtoWrite(t *testing.T, schema *Schema, row proto.Message) float6
 	t.Helper()
 	rows := []proto.Message{row}
 	w := NewGenericWriter[proto.Message](io.Discard, schema)
+	defer w.Reset(io.Discard)
 	if _, err := w.Write(rows); err != nil {
 		t.Fatal(err)
 	}
-	w.Reset(io.Discard)
 	return testing.AllocsPerRun(100, func() {
 		if _, err := w.Write(rows); err != nil {
 			t.Fatal(err)
 		}
-		w.Reset(io.Discard)
 	})
 }
 
