@@ -1,6 +1,8 @@
 package bitpacked_test
 
 import (
+	"bytes"
+	"fmt"
 	"testing"
 
 	"github.com/parquet-go/parquet-go/encoding/bitpacked"
@@ -93,5 +95,93 @@ func TestEncodeLevelsKnownBytes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLevelsEmpty(t *testing.T) {
+	for bitWidth := 0; bitWidth <= 8; bitWidth++ {
+		t.Run(fmt.Sprint(bitWidth), func(t *testing.T) {
+			enc := &bitpacked.Encoding{BitWidth: bitWidth}
+			for _, dst := range [][]byte{nil, {0xff, 0xff}} {
+				encoded, err := enc.EncodeLevels(dst, nil)
+				if err != nil || len(encoded) != 0 {
+					t.Errorf("EncodeLevels(empty) = %x, %v; want no bytes", encoded, err)
+				}
+				decoded, err := enc.DecodeLevels(dst, nil)
+				if err != nil || len(decoded) != 0 {
+					t.Errorf("DecodeLevels(empty) = %v, %v; want no values", decoded, err)
+				}
+			}
+			if bitWidth == 0 {
+				for _, codec := range []func([]byte, []byte) ([]byte, error){enc.EncodeLevels, enc.DecodeLevels} {
+					got, err := codec(nil, []byte{0, 0})
+					if err != nil || !bytes.Equal(got, []byte{0}) {
+						t.Errorf("non-empty zero-width input = %v, %v; want [0]", got, err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestDecodeLevelsCompleteValues(t *testing.T) {
+	for bitWidth := 1; bitWidth <= 8; bitWidth++ {
+		t.Run(fmt.Sprint(bitWidth), func(t *testing.T) {
+			enc := &bitpacked.Encoding{BitWidth: bitWidth}
+			var dst []byte
+			for n := 1; n <= 16; n++ {
+				src := bytes.Repeat([]byte{0xff}, n)
+				var err error
+				dst, err = enc.DecodeLevels(dst, src)
+				want := bytes.Repeat([]byte{byte(1<<bitWidth - 1)}, 8*n/bitWidth)
+				if err != nil || !bytes.Equal(dst, want) {
+					t.Errorf("DecodeLevels(%x) = %v, %v; want %v", src, dst, err, want)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkEncodeLevelsSingleValue(b *testing.B) {
+	enc := &bitpacked.Encoding{BitWidth: 8}
+	src := []byte{0x55}
+	dst := make([]byte, 0, 24)
+	var err error
+	b.ReportAllocs()
+	for b.Loop() {
+		dst, err = enc.EncodeLevels(dst, src)
+	}
+	if err != nil || !bytes.Equal(dst, src) {
+		b.Fatalf("EncodeLevels = %x, %v; want %x", dst, err, src)
+	}
+}
+
+func BenchmarkEncodeLevelsZeroWidth(b *testing.B) {
+	enc := &bitpacked.Encoding{BitWidth: 0}
+	src := []byte{0}
+	dst := make([]byte, 0, 16)
+	var encoded []byte
+	var err error
+	b.ReportAllocs()
+	for b.Loop() {
+		encoded, err = enc.EncodeLevels(dst, src)
+	}
+	if err != nil || !bytes.Equal(encoded, []byte{0}) {
+		b.Fatalf("EncodeLevels = %x, %v; want [0]", encoded, err)
+	}
+}
+
+func BenchmarkDecodeLevelsZeroWidth(b *testing.B) {
+	enc := &bitpacked.Encoding{BitWidth: 0}
+	src := []byte{0}
+	dst := make([]byte, 0, 16)
+	var decoded []byte
+	var err error
+	b.ReportAllocs()
+	for b.Loop() {
+		decoded, err = enc.DecodeLevels(dst, src)
+	}
+	if err != nil || !bytes.Equal(decoded, []byte{0}) {
+		b.Fatalf("DecodeLevels = %x, %v; want [0]", decoded, err)
 	}
 }

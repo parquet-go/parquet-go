@@ -177,3 +177,10 @@ func countTrue(vals []bool) int {
 	}
 	return n
 }
+
+func TestShortLevelBuffers(t *testing.T) {
+	if !withTracebufLeakCheck(t, "decodeLevels") {
+		return
+	}
+	parquet.TestShortLevelPages(t)
+}
