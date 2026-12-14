@@ -672,3 +672,55 @@ func TestReslicingBooleanPage(t *testing.T) {
 		}
 	}
 }
+
+func TestByteArrayPageReadValues(t *testing.T) {
+	data := []byte("abcdef")
+	offsets := []uint32{0, 0, 1, 3, 3, 6, 6}
+	const columnIndex = 65534
+	page := parquet.ByteArrayType.NewPage(columnIndex, len(offsets)-1, encoding.ByteArrayValues(data, offsets))
+	for start := range offsets {
+		for end := start; end < len(offsets); end++ {
+			// Slice twice so offsets need not start at zero, even in a view.
+			view := page.Slice(0, int64(end)).Slice(int64(start), int64(end))
+			for _, batch := range []int{1, 2, 3, 4, 5, 8} {
+				reader := view.Values()
+				values := make([]parquet.Value, batch)
+				for pos := start; ; {
+					wantErr := error(nil)
+					if pos == end {
+						wantErr = io.EOF
+					}
+					if n, err := reader.ReadValues(nil); n != 0 || err != wantErr {
+						t.Fatalf("slice [%d:%d] at %d: empty read = %d, %v; want 0, %v", start, end, pos, n, err, wantErr)
+					}
+					sentinel := parquet.Int64Value(-1).Level(1, 2, 3)
+					for i := range values {
+						values[i] = sentinel
+					}
+					n, err := reader.ReadValues(values)
+					wantN := min(batch, end-pos)
+					if pos+wantN == end {
+						wantErr = io.EOF
+					}
+					if n != wantN || err != wantErr {
+						t.Fatalf("slice [%d:%d] batch %d at %d: read = %d, %v; want %d, %v", start, end, batch, pos, n, err, wantN, wantErr)
+					}
+					for i, value := range values {
+						want := sentinel
+						if i < n {
+							j := pos + i
+							want = parquet.ByteArrayValue(data[offsets[j]:offsets[j+1]]).Level(0, 0, columnIndex)
+						}
+						if !parquet.DeepEqual(value, want) || (i >= n && value != sentinel) {
+							t.Fatalf("slice [%d:%d] batch %d at %d: value %d = %#v, want %#v", start, end, batch, pos, i, value, want)
+						}
+					}
+					pos += n
+					if n == 0 {
+						break
+					}
+				}
+			}
+		}
+	}
+}

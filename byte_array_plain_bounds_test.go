@@ -6,6 +6,7 @@ import (
 	"io"
 	"testing"
 
+	"github.com/parquet-go/parquet-go/encoding"
 	"github.com/parquet-go/parquet-go/encoding/plain"
 )
 
@@ -125,4 +126,35 @@ func plainBoundsInput(b []byte, spare int) []byte {
 	}
 	copy(out, b)
 	return out[:len(b)]
+}
+
+func TestByteArrayPageReadValuesBounds(t *testing.T) {
+	for _, offsets := range [][]uint32{
+		{0, 1, 2, 1}, // reversed final value
+		{0, 1, 2, 4}, // final value exceeds the backing slice
+	} {
+		page := ByteArrayType.NewPage(7, len(offsets)-1, encoding.ByteArrayValues([]byte("ABC")[:3:3], offsets))
+		reader := page.Values()
+		values := make([]Value, len(offsets))
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("ReadValues did not reject invalid offsets")
+				}
+			}()
+			reader.ReadValues(values)
+		}()
+		if string(values[0].ByteArray()) != "A" || string(values[1].ByteArray()) != "B" {
+			t.Fatalf("ReadValues lost the valid prefix: %v", values)
+		}
+		// Completed values remain consumed when a later offset is invalid.
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("ReadValues repeated a completed value after invalid offsets")
+				}
+			}()
+			reader.ReadValues(values[:1])
+		}()
+	}
 }
