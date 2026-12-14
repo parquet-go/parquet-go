@@ -2,6 +2,8 @@ package thrift_test
 
 import (
 	"bytes"
+	"io"
+	"log"
 	"reflect"
 	"strings"
 	"testing"
@@ -200,6 +202,51 @@ func testProtocolReadWriteValues(t *testing.T, p thrift.Protocol) {
 				t.Errorf("unexpected trailing bytes: %d", b.Len())
 			}
 		})
+	}
+}
+
+func TestCompactFieldHeader(t *testing.T) {
+	p := new(thrift.CompactProtocol)
+	for _, id := range []int16{-100, -1, 0, 1, 5, 15, 16, 100, 32767} {
+		for _, delta := range []bool{false, true} {
+			for typ := thrift.TRUE; typ <= thrift.UUID; typ++ {
+				field := thrift.Field{ID: id, Type: typ, Delta: delta}
+				var buf bytes.Buffer
+				if err := p.NewWriter(&buf).WriteField(field); err != nil {
+					t.Fatal(err)
+				}
+				want := field
+				if id < 1 || id > 15 {
+					want.Delta = false
+				}
+				got, err := p.NewReaderFromBytes(buf.Bytes()).ReadField()
+				if err != nil || got != want {
+					t.Errorf("WriteField(%#v) wrote %x: got %#v, %v; want %#v", field, buf.Bytes(), got, err, want)
+				}
+			}
+		}
+	}
+}
+
+func TestCompactEncodeFuncWithoutFlags(t *testing.T) {
+	v := struct {
+		Skip   int32 `thrift:"1"`
+		Choice Union `thrift:"5"`
+		Next   int32 `thrift:"6"`
+	}{Choice: Union{Value: &UnionEmpty{}}, Next: 9}
+	var buf bytes.Buffer
+	w := new(thrift.CompactProtocol).NewWriter(&buf)
+	encode := thrift.EncodeFuncOf(reflect.TypeOf(v), make(thrift.EncodeFuncCache))
+	for _, writer := range []thrift.Writer{w, thrift.NewDebugWriter(w, log.New(io.Discard, "", 0))} {
+		buf.Reset()
+		if err := encode(writer, reflect.ValueOf(v), 0); err != nil {
+			t.Fatal(err)
+		}
+		// Both first fields use deltas from zero. The next ID is absolute.
+		want := []byte{0x5c, 0x4c, 0, 0, 0x05, 12, 18, 0}
+		if !bytes.Equal(buf.Bytes(), want) {
+			t.Errorf("%T encoded %x, want %x", writer, buf.Bytes(), want)
+		}
 	}
 }
 
