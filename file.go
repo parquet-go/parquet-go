@@ -1312,9 +1312,6 @@ type FilePages struct {
 	rbufpool *memory.Pool[bufio.Reader]
 	section  io.SectionReader
 
-	protocol thrift.CompactProtocol
-	decoder  thrift.Decoder
-
 	baseOffset int64
 	dataOffset int64
 	dictOffset int64
@@ -1361,7 +1358,6 @@ func (f *FilePages) init(c *FileColumnChunk, reader io.ReaderAt) {
 
 	f.section = *io.NewSectionReader(reader, f.baseOffset, c.chunk.MetaData.TotalCompressedSize)
 	f.rbuf, f.rbufpool = getBufioReader(&f.section, f.bufferSize)
-	f.decoder.Reset(f.protocol.NewReader(f.rbuf))
 	f.index = 0
 	Release(f.lastPage)
 	f.lastPage = nil
@@ -1472,7 +1468,7 @@ func (f *FilePages) ReadPage() (Page, error) {
 
 	for {
 		var (
-			header *format.PageHeader
+			header format.PageHeader
 			data   *buffer[byte]
 			err    error
 		)
@@ -1488,23 +1484,10 @@ func (f *FilePages) ReadPage() (Page, error) {
 				continue
 			}
 		} else {
-			// Instantiate a new format.PageHeader for each page.
-			//
-			// A previous implementation reused page headers to save allocations.
-			// https://github.com/segmentio/parquet-go/pull/484
-			// The optimization turned out to be less effective than expected,
-			// because all the values referenced by pointers in the page header
-			// are lost when the header is reset and put back in the pool.
-			// https://github.com/parquet-go/parquet-go/pull/11
-			//
-			// Even after being reset, reusing page headers still produced instability
-			// issues.
-			// https://github.com/parquet-go/parquet-go/issues/70
-			header = new(format.PageHeader)
-			if err = f.decoder.Decode(header); err != nil {
+			if err = decodePageHeader(f.rbuf, &header); err != nil {
 				return nil, err
 			}
-			if err = validatePageHeader(header); err != nil {
+			if err = validatePageHeader(&header); err != nil {
 				return nil, err
 			}
 
@@ -1519,7 +1502,7 @@ func (f *FilePages) ReadPage() (Page, error) {
 				continue
 			}
 
-			data, err = f.readPage(header, f.rbuf)
+			data, err = f.readPage(&header, f.rbuf)
 			if err != nil {
 				return nil, err
 			}
@@ -1528,14 +1511,14 @@ func (f *FilePages) ReadPage() (Page, error) {
 		var page Page
 		switch header.Type {
 		case format.DataPageV2:
-			page, err = f.readDataPageV2(header, data)
+			page, err = f.readDataPageV2(&header, data)
 		case format.DataPage:
-			page, err = f.readDataPageV1(header, data)
+			page, err = f.readDataPageV1(&header, data)
 		case format.DictionaryPage:
 			// Sometimes parquet files do not have the dictionary page offset
 			// recorded in the column metadata. We account for this by lazily
 			// reading dictionary pages when we encounter them.
-			err = f.readDictionaryPage(header, data)
+			err = f.readDictionaryPage(&header, data)
 		default:
 			err = fmt.Errorf("cannot read values of type %s from page", header.Type)
 		}
@@ -1609,7 +1592,7 @@ func (f *FilePages) readDictionary() error {
 	rbuf, pool := getBufioReader(chunk, f.bufferSize)
 	defer putBufioReader(rbuf, pool)
 
-	header := new(format.PageHeader)
+	var header format.PageHeader
 	var page *buffer[byte]
 
 	if f.dec != nil {
@@ -1623,11 +1606,13 @@ func (f *FilePages) readDictionary() error {
 		if err != nil {
 			return err
 		}
-		pr := f.protocol.NewReaderFromBytes(hdrPlain)
-		if err := thrift.NewDecoder(pr).Decode(header); err != nil {
+		var encHeader format.PageHeader
+		pr := (&thrift.CompactProtocol{}).NewReaderFromBytes(hdrPlain)
+		if err := thrift.NewDecoder(pr).Decode(&encHeader); err != nil {
 			return fmt.Errorf("parquet decryption: decoding dict page header: %w", err)
 		}
-		if err := validatePageHeader(header); err != nil {
+		header = encHeader
+		if err := validatePageHeader(&header); err != nil {
 			return err
 		}
 		limit = sectionLimit(rbuf, chunk, f.baseOffset, fileSize)
@@ -1638,11 +1623,10 @@ func (f *FilePages) readDictionary() error {
 		page = buffers.get(len(bodyPlain))
 		copy(page.data.Slice(), bodyPlain)
 	} else {
-		decoder := thrift.NewDecoder(f.protocol.NewReader(rbuf))
-		if err := decoder.Decode(header); err != nil {
+		if err := decodePageHeader(rbuf, &header); err != nil {
 			return err
 		}
-		if err := validatePageHeader(header); err != nil {
+		if err := validatePageHeader(&header); err != nil {
 			return err
 		}
 		page = buffers.get(int(header.CompressedPageSize))
@@ -1652,7 +1636,7 @@ func (f *FilePages) readDictionary() error {
 		}
 	}
 	defer page.unref()
-	return f.readDictionaryPage(header, page)
+	return f.readDictionaryPage(&header, page)
 }
 
 func (f *FilePages) readDictionaryPage(header *format.PageHeader, page *buffer[byte]) error {
@@ -2027,7 +2011,7 @@ func (f *FilePages) moduleLimit() int64 {
 // readEncryptedPage reads one page (header + body) from the encrypted stream.
 // It handles both dictionary pages and data pages; the caller must not call it
 // when the stream is exhausted.
-func (f *FilePages) readEncryptedPage() (*format.PageHeader, *buffer[byte], error) {
+func (f *FilePages) readEncryptedPage() (format.PageHeader, *buffer[byte], error) {
 	d := f.dec
 	isDictPage := d.dictPagePending
 
@@ -2054,22 +2038,22 @@ func (f *FilePages) readEncryptedPage() (*format.PageHeader, *buffer[byte], erro
 	limit := f.moduleLimit()
 	hdrPlain, err := d.readModule(f.rbuf, limit, hdrModuleType, ordinals...)
 	if err != nil {
-		return nil, nil, err
+		return format.PageHeader{}, nil, err
 	}
 
-	header := new(format.PageHeader)
-	pr := f.protocol.NewReaderFromBytes(hdrPlain)
-	if err := thrift.NewDecoder(pr).Decode(header); err != nil {
-		return nil, nil, fmt.Errorf("parquet decryption: decoding page header: %w", err)
+	var header format.PageHeader
+	pr := (&thrift.CompactProtocol{}).NewReaderFromBytes(hdrPlain)
+	if err := thrift.NewDecoder(pr).Decode(&header); err != nil {
+		return format.PageHeader{}, nil, fmt.Errorf("parquet decryption: decoding page header: %w", err)
 	}
-	if err := validatePageHeader(header); err != nil {
-		return nil, nil, err
+	if err := validatePageHeader(&header); err != nil {
+		return format.PageHeader{}, nil, err
 	}
 
 	limit = f.moduleLimit()
 	bodyPlain, err := d.readPageBody(f.rbuf, limit, bodyModuleType, header.CompressedPageSize, header.CRC, ordinals...)
 	if err != nil {
-		return nil, nil, err
+		return format.PageHeader{}, nil, err
 	}
 
 	page := buffers.get(len(bodyPlain))

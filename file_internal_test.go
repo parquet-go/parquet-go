@@ -371,7 +371,6 @@ func dictionaryFilePages(t *testing.T, data []byte) FilePages {
 	fp.chunk = &FileColumnChunk{column: &Column{path: columnPath{"", "values"}}}
 	fp.dictionary = Int32Type.NewDictionary(0, 0, encoding.Int32Values(nil))
 	fp.rbuf = bufio.NewReader(bytes.NewReader(data))
-	fp.decoder.Reset(fp.protocol.NewReader(fp.rbuf))
 	return fp
 }
 

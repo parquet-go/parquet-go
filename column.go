@@ -882,7 +882,7 @@ func (c *Column) decodeDataPageV1(header DataPageHeaderV1, page *buffer[byte], d
 		numValues -= countLevelsNotEqual(definitionLevels.data.Slice(), c.maxDefinitionLevel)
 	}
 
-	return c.decodeDataPage(header, numValues, repetitionLevels, definitionLevels, page, pageData, dict, dictType)
+	return c.decodeDataPage(header.Encoding(), numValues, repetitionLevels, definitionLevels, page, pageData, dict, dictType)
 }
 
 // DecodeDataPageV2 decodes a data page from the header, compressed data, and
@@ -949,11 +949,11 @@ func (c *Column) decodeDataPageV2(header DataPageHeaderV2, page *buffer[byte], d
 	}
 
 	numValues -= int(header.NumNulls())
-	return c.decodeDataPage(header, numValues, repetitionLevels, definitionLevels, page, pageData, dict, dictType)
+	return c.decodeDataPage(header.Encoding(), numValues, repetitionLevels, definitionLevels, page, pageData, dict, dictType)
 }
 
-func (c *Column) decodeDataPage(header DataPageHeader, numValues int, repetitionLevels, definitionLevels, page *buffer[byte], data []byte, dict Dictionary, dictType *indexedType) (Page, error) {
-	pageEncoding := LookupEncoding(header.Encoding())
+func (c *Column) decodeDataPage(enc format.Encoding, numValues int, repetitionLevels, definitionLevels, page *buffer[byte], data []byte, dict Dictionary, dictType *indexedType) (Page, error) {
+	pageEncoding := LookupEncoding(enc)
 	pageType := c.Type()
 	pageKind := pageType.Kind()
 
