@@ -837,10 +837,10 @@ func (c *Column) decompress(compressedPageData []byte, uncompressedPageSize int3
 // DecodeDataPageV1 decodes a data page from the header, compressed data, and
 // optional dictionary passed as arguments.
 func (c *Column) DecodeDataPageV1(header DataPageHeaderV1, page []byte, dict Dictionary) (Page, error) {
-	return c.decodeDataPageV1(header, newBuffer(page), dict, -1)
+	return c.decodeDataPageV1(header, newBuffer(page), dict, nil, -1)
 }
 
-func (c *Column) decodeDataPageV1(header DataPageHeaderV1, page *buffer[byte], dict Dictionary, size int32) (Page, error) {
+func (c *Column) decodeDataPageV1(header DataPageHeaderV1, page *buffer[byte], dict Dictionary, dictType *indexedType, size int32) (Page, error) {
 	var (
 		pageData = page.data.Slice()
 		err      error
@@ -882,16 +882,16 @@ func (c *Column) decodeDataPageV1(header DataPageHeaderV1, page *buffer[byte], d
 		numValues -= countLevelsNotEqual(definitionLevels.data.Slice(), c.maxDefinitionLevel)
 	}
 
-	return c.decodeDataPage(header, numValues, repetitionLevels, definitionLevels, page, pageData, dict)
+	return c.decodeDataPage(header, numValues, repetitionLevels, definitionLevels, page, pageData, dict, dictType)
 }
 
 // DecodeDataPageV2 decodes a data page from the header, compressed data, and
 // optional dictionary passed as arguments.
 func (c *Column) DecodeDataPageV2(header DataPageHeaderV2, page []byte, dict Dictionary) (Page, error) {
-	return c.decodeDataPageV2(header, newBuffer(page), dict, -1)
+	return c.decodeDataPageV2(header, newBuffer(page), dict, nil, -1)
 }
 
-func (c *Column) decodeDataPageV2(header DataPageHeaderV2, page *buffer[byte], dict Dictionary, size int32) (Page, error) {
+func (c *Column) decodeDataPageV2(header DataPageHeaderV2, page *buffer[byte], dict Dictionary, dictType *indexedType, size int32) (Page, error) {
 	numValues := int(header.NumValues())
 	pageData := page.data.Slice()
 	var err error
@@ -949,10 +949,10 @@ func (c *Column) decodeDataPageV2(header DataPageHeaderV2, page *buffer[byte], d
 	}
 
 	numValues -= int(header.NumNulls())
-	return c.decodeDataPage(header, numValues, repetitionLevels, definitionLevels, page, pageData, dict)
+	return c.decodeDataPage(header, numValues, repetitionLevels, definitionLevels, page, pageData, dict, dictType)
 }
 
-func (c *Column) decodeDataPage(header DataPageHeader, numValues int, repetitionLevels, definitionLevels, page *buffer[byte], data []byte, dict Dictionary) (Page, error) {
+func (c *Column) decodeDataPage(header DataPageHeader, numValues int, repetitionLevels, definitionLevels, page *buffer[byte], data []byte, dict Dictionary, dictType *indexedType) (Page, error) {
 	pageEncoding := LookupEncoding(header.Encoding())
 	pageType := c.Type()
 	pageKind := pageType.Kind()
@@ -963,7 +963,10 @@ func (c *Column) decodeDataPage(header DataPageHeader, numValues int, repetition
 		// the dictionary page, but the page is still encoded using the RLE
 		// encoding in this case, so we convert it to RLE_DICTIONARY.
 		pageEncoding = &RLEDictionary
-		pageType = indexedPageType{newIndexedType(pageType, dict)}
+		if dictType == nil {
+			dictType = newIndexedType(pageType, dict)
+		}
+		pageType = indexedPageType{dictType}
 	}
 
 	var obuf *buffer[uint32]

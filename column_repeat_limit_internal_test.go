@@ -308,7 +308,7 @@ func decodeBooleanDataPage(col *Column, n int, body []byte) (Page, error) {
 		Encoding:                format.RLE,
 		DefinitionLevelEncoding: format.RLE,
 		RepetitionLevelEncoding: format.RLE,
-	}}, newBuffer(booleanPayload(body)), nil, -1)
+	}}, newBuffer(booleanPayload(body)), nil, nil, -1)
 }
 
 func decodeBooleanAlloc(t *testing.T, col *Column, n int, body []byte) (Page, error) {

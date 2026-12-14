@@ -89,7 +89,7 @@ func TestDictionaryIndexBounds(t *testing.T) {
 			NumValues: 3,
 			NumRows:   3,
 			Encoding:  format.RLEDictionary,
-		}}, newBuffer(encoded), dict, -1)
+		}}, newBuffer(encoded), dict, nil, -1)
 		requireDictionaryIndexError(t, page, err)
 	})
 
@@ -215,7 +215,7 @@ func decodeDictionaryPageResult(col *Column, dict Dictionary, enc format.Encodin
 		Encoding:                enc,
 		DefinitionLevelEncoding: format.RLE,
 		RepetitionLevelEncoding: format.RLE,
-	}}, newBuffer(data), dict, -1)
+	}}, newBuffer(data), dict, nil, -1)
 }
 
 func mustDictionaryPage(t *testing.T, page Page, err error) Page {

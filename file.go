@@ -1321,6 +1321,7 @@ type FilePages struct {
 	index      int
 	skip       int64
 	dictionary Dictionary
+	dictType   *indexedType
 
 	// track the last page to prevent re-reading the same page
 	lastPageIndex int
@@ -1366,6 +1367,8 @@ func (f *FilePages) init(c *FileColumnChunk, reader io.ReaderAt) {
 	f.lastPage = nil
 	f.lastPageIndex = -1
 	f.serveLastPage = false
+	f.dictionary = nil
+	f.dictType = nil
 
 	// Populate decryption state from the column chunk (only when encrypted).
 	if c.decryptionKey != nil {
@@ -1661,6 +1664,11 @@ func (f *FilePages) readDictionaryPage(header *format.PageHeader, page *buffer[b
 		return err
 	}
 	f.dictionary = d
+	if d != nil {
+		f.dictType = newIndexedType(f.chunk.column.Type(), d)
+	} else {
+		f.dictType = nil
+	}
 	return nil
 }
 
@@ -1673,7 +1681,7 @@ func (f *FilePages) readDataPageV1(header *format.PageHeader, page *buffer[byte]
 			return nil, err
 		}
 	}
-	return f.chunk.column.decodeDataPageV1(DataPageHeaderV1{&header.DataPageHeader.V}, page, f.dictionary, header.UncompressedPageSize)
+	return f.chunk.column.decodeDataPageV1(DataPageHeaderV1{&header.DataPageHeader.V}, page, f.dictionary, f.dictType, header.UncompressedPageSize)
 }
 
 func (f *FilePages) readDataPageV2(header *format.PageHeader, page *buffer[byte]) (Page, error) {
@@ -1688,7 +1696,7 @@ func (f *FilePages) readDataPageV2(header *format.PageHeader, page *buffer[byte]
 			return nil, err
 		}
 	}
-	return f.chunk.column.decodeDataPageV2(DataPageHeaderV2{&header.DataPageHeaderV2.V}, page, f.dictionary, header.UncompressedPageSize)
+	return f.chunk.column.decodeDataPageV2(DataPageHeaderV2{&header.DataPageHeaderV2.V}, page, f.dictionary, f.dictType, header.UncompressedPageSize)
 }
 
 // validatePageHeader rejects page headers whose size or count fields decoded to
@@ -2234,6 +2242,7 @@ func (f *FilePages) Close() error {
 	f.serveLastPage = false
 	f.skip = 0
 	f.dictionary = nil
+	f.dictType = nil
 	return nil
 }
 
