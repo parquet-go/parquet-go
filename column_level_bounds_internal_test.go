@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"math/bits"
+	"strings"
 	"testing"
 
 	"github.com/parquet-go/parquet-go/encoding"
+	"github.com/parquet-go/parquet-go/format"
 )
 
 func TestDecodeLevelsV1Length(t *testing.T) {
@@ -131,4 +134,101 @@ func levelPrefix(length uint32, payload []byte) []byte {
 	binary.LittleEndian.PutUint32(buf, length)
 	copy(buf[4:], payload)
 	return buf
+}
+
+func TestBitPackedLevelCount(t *testing.T) {
+	// Test the level payload independently of page framing.
+	for _, test := range []struct {
+		name          string
+		maxLevel      byte
+		payload, want []byte
+	}{
+		{"present", 1, []byte{0x80}, []byte{1}},
+		{"null", 1, []byte{0}, []byte{0}},
+		{"three levels", 4, []byte{0x90, 0x80}, []byte{4, 4, 1}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			enc := lookupLevelEncoding(format.BitPacked, test.maxLevel)
+			n := len(test.want)
+			levels, err := decodeLevels(enc, n, test.payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer levels.unref()
+			if !bytes.Equal(levels.data.Slice(), test.want) {
+				t.Errorf("levels = %v, want %v", levels.data.Slice(), test.want)
+			}
+			short := test.payload[:len(test.payload)-1]
+			got, err := decodeLevels(enc, n, short)
+			if got != nil {
+				defer got.unref()
+			}
+			if got != nil || err == nil {
+				t.Errorf("decodeLevels(%x): non-nil buffer=%t, err=%v; want nil levels and an error", short, got != nil, err)
+			}
+		})
+	}
+}
+
+func TestDecodeLevelsShort(t *testing.T) {
+	for _, enc := range []encoding.Encoding{&levelEncodingsBitPacked[2], &levelEncodingsRLE[0]} {
+		t.Run(enc.String(), func(t *testing.T) {
+			// Empty input cannot provide any of the declared levels.
+			levels, err := decodeLevels(enc, 1, nil)
+			if levels != nil {
+				defer levels.unref()
+			}
+			if err == nil || levels != nil {
+				t.Fatalf("decodeLevels(short) = %v, %v; want nil levels and an error", levels, err)
+			}
+		})
+	}
+}
+
+// CheckShortLevelPages exercises both RLE page versions under the buffer leak check.
+func CheckShortLevelPages(t *testing.T) {
+	const numValues = 3
+	for _, version := range []int{1, 2} {
+		for _, kind := range []string{"repetition", "definition"} {
+			t.Run(fmt.Sprintf("RLE V%d/%s", version, kind), func(t *testing.T) {
+				col := &Column{typ: Int32Type, maxDefinitionLevel: 4, maxRepetitionLevel: 4,
+					schema: &format.SchemaElement{Name: "value"}}
+				// Shorten one run from three levels to two.
+				rep, def := []byte{6, 0}, []byte{6, 4}
+				if kind == "repetition" {
+					rep[0] = 4
+				} else {
+					def[0] = 4
+				}
+				var data []byte
+				var page Page
+				var err error
+				if version == 1 {
+					data = append(levelPrefix(uint32(len(rep)), rep), levelPrefix(uint32(len(def)), def)...)
+				} else {
+					data = append(append(data, rep...), def...)
+				}
+				for i := range numValues {
+					data = binary.LittleEndian.AppendUint32(data, uint32(i+10))
+				}
+				if version == 1 {
+					page, err = col.DecodeDataPageV1(DataPageHeaderV1{header: &format.DataPageHeader{
+						NumValues: numValues, Encoding: format.Plain, DefinitionLevelEncoding: format.RLE,
+						RepetitionLevelEncoding: format.RLE,
+					}}, data, nil)
+				} else {
+					page, err = col.DecodeDataPageV2(DataPageHeaderV2{header: &format.DataPageHeaderV2{
+						NumValues: numValues, NumRows: numValues, Encoding: format.Plain,
+						RepetitionLevelsByteLength: int32(len(rep)), DefinitionLevelsByteLength: int32(len(def)),
+					}}, data, nil)
+				}
+				if page != nil {
+					defer Release(page)
+				}
+				if page != nil || err == nil || !strings.Contains(err.Error(), "decoding "+kind+" levels") {
+					t.Fatalf("short %s levels: page=%v err=%v, want no page and a level decode error", kind, page, err)
+				}
+			})
+		}
+	}
 }

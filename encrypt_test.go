@@ -13,10 +13,12 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"runtime/metrics"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/parquet-go/parquet-go"
 	"github.com/parquet-go/parquet-go/format"
@@ -831,9 +833,8 @@ func (s *syncBuffer) String() string {
 	return s.b.String()
 }
 
-// flushFilterPagesLeakReport returns tracebuf leak reports whose stack is
-// flushFilterPages. Other leaked buffers are ignored.
-func flushFilterPagesLeakReport(text string) string {
+// tracebufLeakReport returns leak reports whose allocation stack contains origin.
+func tracebufLeakReport(text, origin string) string {
 	const header = "PARQUETGODEBUG: buffer["
 	var b strings.Builder
 	rest := text
@@ -851,7 +852,7 @@ func flushFilterPagesLeakReport(text string) string {
 		} else {
 			rest = ""
 		}
-		if strings.Contains(report, "non-zero reference count") && strings.Contains(report, "flushFilterPages") {
+		if strings.Contains(report, "non-zero reference count") && strings.Contains(report, origin) {
 			if b.Len() > 0 {
 				b.WriteByte('\n')
 			}
@@ -865,13 +866,14 @@ func flushFilterPagesLeakReport(text string) string {
 type tracebufLeakCapture struct {
 	buf     syncBuffer
 	scanned int
+	origin  string
 }
 
 // activeTracebufLeaks is set only in the subprocess started by withTracebufLeakCheck.
 var activeTracebufLeaks *tracebufLeakCapture
 
 // collectTracebufLeaks forces finalizers and fails t when a buffer allocated
-// from flushFilterPages was collected with a non-zero reference count.
+// from the selected allocation stack was collected with a non-zero reference count.
 // Safe to call more than once: each call reports only leaks logged since the
 // previous call. No-op outside the tracing subprocess.
 func collectTracebufLeaks(t *testing.T) {
@@ -886,24 +888,40 @@ func collectTracebufLeaks(t *testing.T) {
 	runtime.GC()
 	runtime.GC()
 	runtime.GC()
+	// GC queues finalizers but does not wait for their log writes to finish.
+	samples := []metrics.Sample{
+		{Name: "/gc/finalizers/queued:finalizers"},
+		{Name: "/gc/finalizers/executed:finalizers"},
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		metrics.Read(samples)
+		if samples[0].Value.Uint64() == samples[1].Value.Uint64() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for buffer finalizers")
+		}
+		runtime.Gosched()
+	}
 	text := c.buf.String()
 	if c.scanned > len(text) {
 		c.scanned = 0
 	}
-	report := flushFilterPagesLeakReport(text[c.scanned:])
+	report := tracebufLeakReport(text[c.scanned:], c.origin)
 	c.scanned = len(text)
 	if report != "" {
-		t.Errorf("PARQUETGODEBUG=tracebuf=1 reported a buffer leaked from flushFilterPages:\n%s", report)
+		t.Errorf("PARQUETGODEBUG=tracebuf=1 reported a buffer leaked from %s:\n%s", c.origin, report)
 	}
 }
 
 // withTracebufLeakCheck re-executes the calling top-level test in a subprocess
 // with PARQUETGODEBUG=tracebuf=1. The subprocess fails when tracebuf reports a
-// buffer leaked from flushFilterPages; logging the leak is not enough.
+// buffer leaked from origin; logging the leak is not enough.
 //
 // Call it before any other test logic. It returns false in the parent process
 // after the subprocess has been checked, and true in the subprocess.
-func withTracebufLeakCheck(t *testing.T) bool {
+func withTracebufLeakCheck(t *testing.T, origin string) bool {
 	t.Helper()
 	if strings.Contains(t.Name(), "/") {
 		t.Fatalf("withTracebufLeakCheck must run on the top-level test, not %s", t.Name())
@@ -924,13 +942,13 @@ func withTracebufLeakCheck(t *testing.T) bool {
 		}
 		// A finalizer can log after the subprocess has already decided the test
 		// passed. Treat that the same as a failure inside the test.
-		if leak := flushFilterPagesLeakReport(string(out)); leak != "" {
-			t.Fatalf("PARQUETGODEBUG=tracebuf=1 reported a buffer leaked from flushFilterPages:\n%s", leak)
+		if leak := tracebufLeakReport(string(out), origin); leak != "" {
+			t.Fatalf("PARQUETGODEBUG=tracebuf=1 reported a buffer leaked from %s:\n%s", origin, leak)
 		}
 		return false
 	}
 
-	logs := &tracebufLeakCapture{}
+	logs := &tracebufLeakCapture{origin: origin}
 	activeTracebufLeaks = logs
 	prev := log.Writer()
 	log.SetOutput(io.MultiWriter(prev, &logs.buf))
@@ -947,7 +965,7 @@ func withTracebufLeakCheck(t *testing.T) bool {
 // tried to thrift-decode the encrypted bloom filter header as plaintext,
 // causing an error whenever SkipBloomFilters=false (the default).
 func TestEncryptionBloomFilter(t *testing.T) {
-	if !withTracebufLeakCheck(t) {
+	if !withTracebufLeakCheck(t, "flushFilterPages") {
 		return
 	}
 	footerKey := aes128Key(0xBC)
@@ -1194,7 +1212,7 @@ func TestEncryptionMultipleRowGroupsOrdinals(t *testing.T) {
 // codex finding 4: newBloomFilterFromBytes only handled the Uncompressed
 // header variant, dropping encrypted gzip-compressed bloom filters silently.
 func TestEncryptionBloomFilterGzip(t *testing.T) {
-	if !withTracebufLeakCheck(t) {
+	if !withTracebufLeakCheck(t, "flushFilterPages") {
 		return
 	}
 	footerKey := aes128Key(0xC1)
@@ -1266,7 +1284,7 @@ func TestEncryptionBloomFilterGzip(t *testing.T) {
 // not sized ahead of time, and the column is not dictionary-encoded, so the
 // writer decrypts each page back into a pooled buffer at flush.
 func TestEncryptionBloomFilterPageBuffers(t *testing.T) {
-	if !withTracebufLeakCheck(t) {
+	if !withTracebufLeakCheck(t, "flushFilterPages") {
 		return
 	}
 
