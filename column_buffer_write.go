@@ -872,8 +872,12 @@ func writeRowsFuncOfStruct(t reflect.Type, schema *Schema, path columnPath, tagR
 				// Interface types handle their own definition levels through
 				// writeRowsFuncOfInterface -> writeValueFuncOf -> writeValueFuncOfOptional
 			case kind == reflect.Slice && !list && f.Type.Elem().Kind() != reflect.Uint8:
-				// For slices other than []byte, optional applies
-				// to the element, not the list.
+				// A JSON column stores the slice as one value, so a nil slice is
+				// null and an empty slice is present. Otherwise optional applies
+				// to the list elements, which the slice writer records.
+				if node.Leaf() && logicalTypeIs[*format.JsonType](node.Type().LogicalType()) {
+					writeRows = writeRowsFuncOfOptional(f.Type, schema, columnPath, writeRows)
+				}
 			case f.Type == reflect.TypeFor[json.RawMessage]():
 				// json.RawMessage handles its own definition levels through
 				// writeRowsFuncFor -> writeValueFuncOf -> writeValueFuncOfOptional,
@@ -1197,6 +1201,51 @@ func writeRowsFuncOfJSON(t reflect.Type, schema *Schema, path columnPath) writeR
 		// Empty group - return no-op function
 		return func(columns []ColumnBuffer, levels columnLevels, rows sparse.Array) {
 			// No-op: empty group has no columns to write
+		}
+	}
+
+	// Optional pointers to a composite JSON value are null only when the
+	// pointer is nil. writeRowsFuncOf selects this function before the pointer
+	// writer, and writeRowsFuncOfStruct does not wrap pointer fields because
+	// that writer is what normally records the definition level. Without the
+	// level here, optionalColumnBuffer treats the encoded bytes as null.
+	// A required pointer stays on the loop below: the column has no definition
+	// level of its own, and a nil pointer is the JSON text "null".
+	// *string and *[]byte already returned above.
+	if t.Kind() == reflect.Pointer && !isStringOrBytes(t.Elem()) {
+		if node := findByPath(schema, path); node != nil && node.Optional() {
+			return func(columns []ColumnBuffer, levels columnLevels, rows sparse.Array) {
+				if rows.Len() == 0 {
+					columns[columnIndex].writeNull(levels)
+					return
+				}
+
+				b := memory.SliceBuffer[byte]{}
+				w := memory.SliceWriter{Buffer: &b}
+				defer b.Reset()
+
+				for i := range rows.Len() {
+					if *(*unsafe.Pointer)(rows.Index(i)) == nil {
+						columns[columnIndex].writeNull(levels)
+						continue
+					}
+					valueLevels := levels
+					valueLevels.definitionLevel++
+
+					v := reflect.NewAt(t, rows.Index(i))
+					b.Resize(0)
+
+					enc := json.NewEncoder(w)
+					enc.SetEscapeHTML(false)
+
+					if err := enc.Encode(v.Interface()); err != nil {
+						panic(err)
+					}
+
+					data := b.Slice()
+					columns[columnIndex].writeByteArray(valueLevels, data[:len(data)-1])
+				}
+			}
 		}
 	}
 
