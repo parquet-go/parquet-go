@@ -80,6 +80,9 @@ func (t int64Type) ConvertValue(val Value, typ Type) (Value, error) {
 	case Boolean:
 		return convertBooleanToInt64(val)
 	case Int32:
+		if val.int32() < 0 && isUnsignedInteger(typ, Int32) {
+			return val.convertToInt64(int64(val.uint32())), nil
+		}
 		return convertInt32ToInt64(val)
 	case Int64:
 		return val, nil

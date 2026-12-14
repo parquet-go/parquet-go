@@ -13,6 +13,7 @@ import (
 
 	"github.com/parquet-go/parquet-go"
 	"github.com/parquet-go/parquet-go/deprecated"
+	"github.com/parquet-go/parquet-go/encoding"
 	"github.com/parquet-go/parquet-go/format"
 )
 
@@ -348,6 +349,30 @@ var conversionTests = [...]struct {
 		scenario: "optional to repeated optional group (null)",
 		from:     struct{ Book *AddressBook }{Book: nil},
 		to:       struct{ Book []*AddressBook }{Book: []*AddressBook{}},
+	},
+
+	{
+		scenario: "convert unsigned integers",
+		from: struct {
+			Signed, Unsigned, Text32, Float32, Double32 uint32
+			Text64, Float64, Double64                   uint64
+		}{
+			math.MaxUint32, math.MaxUint32, math.MaxUint32, math.MaxUint32, math.MaxUint32,
+			math.MaxUint64, math.MaxUint64, math.MaxUint64,
+		},
+		to: struct {
+			Signed   int64
+			Unsigned uint64
+			Text32   string
+			Float32  float32
+			Double32 float64
+			Text64   string
+			Float64  float32
+			Double64 float64
+		}{
+			math.MaxUint32, math.MaxUint32, "4294967295", math.MaxUint32, math.MaxUint32,
+			"18446744073709551615", math.MaxUint64, math.MaxUint64,
+		},
 	},
 
 	{
@@ -1069,6 +1094,10 @@ func newInt64(i int64) *int64 { return new(i) }
 //go:fix inline
 func newString(s string) *string { return new(s) }
 
+type convertedTypeOnly struct{ parquet.Type }
+
+func (convertedTypeOnly) LogicalType() *format.LogicalType { return nil }
+
 func TestConvertValue(t *testing.T) {
 	now := time.Unix(42, 0)
 	ms := now.UnixMilli()
@@ -1275,6 +1304,38 @@ func TestConvertValue(t *testing.T) {
 			fromValue: parquet.Int32Value(-21),
 			toType:    parquet.Int64Type,
 			toValue:   parquet.Int64Value(-21),
+		},
+
+		{
+			scenario:  "legacy uint32 to int64",
+			fromType:  convertedTypeOnly{parquet.Uint(32).Type()},
+			fromValue: parquet.Int32Value(-1),
+			toType:    parquet.Int64Type,
+			toValue:   parquet.Int64Value(math.MaxUint32),
+		},
+
+		{
+			scenario:  "legacy uint64 to double",
+			fromType:  convertedTypeOnly{parquet.Uint(64).Type()},
+			fromValue: parquet.Int64Value(-1),
+			toType:    parquet.DoubleType,
+			toValue:   parquet.DoubleValue(math.MaxUint64),
+		},
+
+		{
+			scenario:  "uint32 column buffer to int64",
+			fromType:  parquet.Uint(32).Type().NewColumnBuffer(0, 1).Type(),
+			fromValue: parquet.Int32Value(-1),
+			toType:    parquet.Int64Type,
+			toValue:   parquet.Int64Value(math.MaxUint32),
+		},
+
+		{
+			scenario:  "uint64 dictionary to string",
+			fromType:  parquet.Uint(64).Type().NewDictionary(0, 0, encoding.Uint64Values(nil)).Type(),
+			fromValue: parquet.Int64Value(-1),
+			toType:    parquet.String().Type(),
+			toValue:   parquet.ValueOf("18446744073709551615"),
 		},
 
 		{
