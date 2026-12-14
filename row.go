@@ -577,12 +577,25 @@ func mapEntryHasCollection(keyValue Node) bool {
 
 // mapEntryKeepsSchema reports whether one flat map entry must use the schema
 // node. schemaOf stores a time.Time as Unix nanoseconds and panics on read,
-// setting the physical integer into the time.Time.
+// setting the physical integer into the time.Time. A JSON leaf's Go type is
+// []byte, so the same rebuild drops the annotation and then tries to assign
+// that byte array to the map's value type.
 func mapEntryKeepsSchema(keyValue Node) bool {
 	if mapEntryHasCollection(keyValue) {
 		return false
 	}
-	return temporalMapLeaf(fieldByName(keyValue, "key")) || temporalMapLeaf(fieldByName(keyValue, "value"))
+	key := fieldByName(keyValue, "key")
+	value := fieldByName(keyValue, "value")
+	return temporalMapLeaf(key) || temporalMapLeaf(value) || jsonLeaf(key) || jsonLeaf(value)
+}
+
+// jsonLeaf reports whether node is a JSON leaf. Optional leaves count.
+// Repeated groups do not.
+func jsonLeaf(node Node) bool {
+	if node == nil || !node.Leaf() || node.Repeated() {
+		return false
+	}
+	return logicalTypeIs[*format.JsonType](node.Type().LogicalType())
 }
 
 // mapEntryNode is the node used to read and write one map entry.
@@ -608,10 +621,11 @@ func deconstructFuncOfMap(columnIndex uint16, node Node) (uint16, deconstructFun
 		return deconstructFuncOfRepeated(columnIndex, fieldByName(keyValue, "key"))
 	}
 	keyValueElem := keyValue.GoType().Elem()
-	// DATE and TIMESTAMP leaves report Go types int32 and int64. schemaOf on
-	// that synthetic struct drops the annotation: a time.Time is stored as
-	// Unix nanoseconds, or the write panics when the physical type is int32.
-	// Keep the schema node so makeValue sees the declared logical type.
+	// DATE and TIMESTAMP leaves report Go types int32 and int64, and a JSON
+	// leaf reports []byte. schemaOf on that synthetic struct drops the
+	// annotation: a time.Time is stored as Unix nanoseconds, or a JSON struct
+	// is assigned as a plain byte array. Keep the schema node so the logical
+	// type is still visible.
 	nextColumnIndex, deconstruct := deconstructFuncOf(columnIndex, mapEntryNode(keyValue))
 	return nextColumnIndex, func(columns [][]Value, levels columnLevels, mapValue reflect.Value) {
 		// A map stored in an interface (a map[string]any field, or a value
