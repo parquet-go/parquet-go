@@ -1486,7 +1486,6 @@ func TestWriteRowGroupCallbacks(t *testing.T) {
 			var out bytes.Buffer
 			w := NewGenericWriter[copyTestRow](&out, MaxRowsPerRowGroup(2))
 			want := rows
-			wantCount := len(rows)
 			g := callbackRowGroup{RowGroup: input}
 			segmented := action == "segment flush" || action == "segment prefix" || action == "nested segment flush"
 			if segmented || action == "unsplit segment flush" {
@@ -1496,7 +1495,6 @@ func TestWriteRowGroupCallbacks(t *testing.T) {
 				}
 				g.RowGroup = middle
 				want = makeCopyTestRows(8)
-				wantCount = len(want)
 			}
 			called := false
 			g.write = func(dst RowWriter) (int64, error) {
@@ -1529,7 +1527,6 @@ func TestWriteRowGroupCallbacks(t *testing.T) {
 					w.Reset(&out)
 					write(batch[1:])
 					want = rows[1:]
-					wantCount = len(want)
 				case "independent rows":
 					prefix := []copyTestRow{{ID: -1}, {ID: -2}}
 					if _, err := w.Write(prefix); err != nil {
@@ -1554,7 +1551,6 @@ func TestWriteRowGroupCallbacks(t *testing.T) {
 			if action == "unsplit segment flush" {
 				source = MultiRowGroup(NewGenericBuffer[copyTestRow](), g)
 				want = rows[2:3]
-				wantCount = 0 // The final flush writes nothing.
 			} else if segmented {
 				first := writeCopyTestFile(t, want[:2]).RowGroups()[0]
 				if action == "nested segment flush" {
@@ -1568,6 +1564,10 @@ func TestWriteRowGroupCallbacks(t *testing.T) {
 			n, err := w.WriteRowGroup(source)
 			if !called {
 				t.Fatal("source callback was bypassed")
+			}
+			wantCount := len(want)
+			if action == "unsplit segment flush" {
+				wantCount = 0 // The final flush writes nothing.
 			}
 			if err != nil || n != int64(wantCount) {
 				t.Errorf("WriteRowGroup = %d, %v; want %d, nil", n, err, wantCount)

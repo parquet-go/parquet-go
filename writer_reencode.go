@@ -98,7 +98,7 @@ func (w *Writer) reencodableRowGroup(rowGroup RowGroup) ([]ColumnChunk, bool) {
 // row group, undershooting MaxRowsPerRowGroup as needed. Non-file-backed
 // segments (overlapping heap merges) or segments larger than the limit flush the
 // pending batch and are written individually through the row path.
-func (w *Writer) writeSegmentsPacked(segments []RowGroup, schema *Schema, sortingColumns []SortingColumn, count *rowGroupCount) (int64, error) {
+func (w *Writer) writeSegmentsPacked(segments []RowGroup, schema *Schema, sortingColumns []SortingColumn, start *flushStart) (int64, error) {
 	maxRows := w.writer.currentRowGroup.maxRows
 
 	var (
@@ -116,9 +116,9 @@ func (w *Writer) writeSegmentsPacked(segments []RowGroup, schema *Schema, sortin
 		case 0:
 			return nil
 		case 1:
-			n, err = w.writeRowGroup(pending[0], count)
+			n, err = w.writeRowGroup(pending[0], start)
 		default:
-			n, err = w.packSegmentsByColumn(pending, schema, sortingColumns, count)
+			n, err = w.packSegmentsByColumn(pending, schema, sortingColumns, start)
 		}
 		total += n
 		pending = pending[:0]
@@ -140,7 +140,7 @@ func (w *Writer) writeSegmentsPacked(segments []RowGroup, schema *Schema, sortin
 		if err := flushPending(); err != nil {
 			return total, err
 		}
-		n, err := w.writeRowGroup(seg, count)
+		n, err := w.writeRowGroup(seg, start)
 		total += n
 		if err != nil {
 			return total, err
@@ -154,18 +154,17 @@ func (w *Writer) writeSegmentsPacked(segments []RowGroup, schema *Schema, sortin
 
 // packSegmentsByColumn consolidates several file-backed segments into a single
 // output row group by re-encoding each column across all segments in order.
-func (w *Writer) packSegmentsByColumn(segments []RowGroup, schema *Schema, sortingColumns []SortingColumn, count *rowGroupCount) (int64, error) {
-	if err := w.writer.flush(); err != nil {
+func (w *Writer) packSegmentsByColumn(segments []RowGroup, schema *Schema, sortingColumns []SortingColumn, start *flushStart) (int64, error) {
+	if err := start.flush(w.writer); err != nil {
 		return 0, err
 	}
 	dst := w.writer.currentRowGroup.columns
 	buf := make([]Value, reencodeValueBufferSize)
-	count.group = w.writer.currentRowGroup
 	w.configureBloomFiltersForSegments(segments)
 	for _, seg := range segments {
 		columns := seg.ColumnChunks()
 		for i := range columns {
-			if err := copyColumnValues(dst[i], columns[i], buf, count); err != nil {
+			if err := copyColumnValues(dst[i], columns[i], buf); err != nil {
 				return 0, err
 			}
 		}
@@ -218,11 +217,11 @@ func (w *Writer) configureBloomFiltersForSegments(segments []RowGroup) {
 
 // writeRowGroupByColumn re-encodes each source column chunk into its destination
 // column writer, reading values column-wise instead of materializing rows.
-func (w *Writer) writeRowGroupByColumn(columns []ColumnChunk, count *rowGroupCount) error {
+func (w *Writer) writeRowGroupByColumn(columns []ColumnChunk) error {
 	dst := w.writer.currentRowGroup.columns
 	buf := make([]Value, reencodeValueBufferSize)
 	for i, col := range columns {
-		if err := copyColumnValues(dst[i], col, buf, count); err != nil {
+		if err := copyColumnValues(dst[i], col, buf); err != nil {
 			return err
 		}
 	}
@@ -238,13 +237,13 @@ const reencodeValueBufferSize = 1024
 // without materializing rows. It uses buf synchronously and does not retain it,
 // so callers may reuse buf after this function returns but must not share it
 // with a concurrent call.
-func copyColumnValues(dst *ColumnWriter, src ColumnChunk, buf []Value, count *rowGroupCount) error {
+func copyColumnValues(dst *ColumnWriter, src ColumnChunk, buf []Value) error {
 	reader := NewColumnChunkValueReader(src)
 	defer reader.Close()
 
 	// On flat columns every value is a row, so a batch can never split one.
 	if dst.maxRepetitionLevel == 0 {
-		return copyFlatColumnValues(dst, reader, buf, count)
+		return copyFlatColumnValues(dst, reader, buf)
 	}
 
 	// Values held back across reads can outlive their source page, so detach
@@ -255,24 +254,14 @@ func copyColumnValues(dst *ColumnWriter, src ColumnChunk, buf []Value, count *ro
 			r.detach = true
 		}
 	}
-	return copyRepeatedColumnValues(dst, reader, buf, count)
+	return copyRepeatedColumnValues(dst, reader, buf)
 }
 
-// Record rows at each destination write, not across source reads or Close:
-// those can flush the writer. As in physicalRows, only column zero counts.
-func (c *rowGroupCount) writeRowValues(dst *ColumnWriter, values []Value) error {
-	n, err := dst.WriteRowValues(values)
-	if dst == c.group.columns[0] {
-		c.add(int64(n))
-	}
-	return err
-}
-
-func copyFlatColumnValues(dst *ColumnWriter, reader ValueReader, buf []Value, count *rowGroupCount) error {
+func copyFlatColumnValues(dst *ColumnWriter, reader ValueReader, buf []Value) error {
 	for {
 		n, err := reader.ReadValues(buf)
 		if n > 0 {
-			if werr := count.writeRowValues(dst, buf[:n]); werr != nil {
+			if _, werr := dst.WriteRowValues(buf[:n]); werr != nil {
 				return werr
 			}
 		}
@@ -288,7 +277,7 @@ func copyFlatColumnValues(dst *ColumnWriter, reader ValueReader, buf []Value, co
 // copyRepeatedColumnValues trims each batch to the last row boundary and holds
 // the remainder for the next read, so WriteRowValues never sees a row split
 // across calls.
-func copyRepeatedColumnValues(dst *ColumnWriter, reader ValueReader, buf []Value, count *rowGroupCount) error {
+func copyRepeatedColumnValues(dst *ColumnWriter, reader ValueReader, buf []Value) error {
 	var pending []Value
 
 	for {
@@ -304,7 +293,7 @@ func copyRepeatedColumnValues(dst *ColumnWriter, reader ValueReader, buf []Value
 
 		toWrite, remainder := rowAlignedPrefix(pending, atEOF)
 		if len(toWrite) > 0 {
-			if werr := count.writeRowValues(dst, toWrite); werr != nil {
+			if _, werr := dst.WriteRowValues(toWrite); werr != nil {
 				return werr
 			}
 		}

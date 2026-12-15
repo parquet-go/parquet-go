@@ -335,7 +335,6 @@ func (w *GenericWriter[T]) File() FileView {
 // While multiple row groups can be created concurrently, a single row group must be written
 // sequentially.
 type ConcurrentRowGroupWriter struct {
-	committed   *bool
 	writer      *writer
 	config      *WriterConfig
 	values      [][]Value
@@ -607,28 +606,45 @@ func (w *Writer) WriteRows(rows []Row) (int, error) {
 
 // WriteRowGroup writes a row group to the parquet file.
 //
+// When a successful copy spans multiple output groups, the count includes
+// all rows flushed after the initial flush of buffered rows, even rows
+// the source writes directly to the writer during the copy.
+//
 // Buffered rows will be flushed prior to writing rows from the group, unless
 // the row group was empty in which case nothing is written to the file.
 //
 // The content of the row group is flushed to the writer; after the method
 // returns successfully, the row group will be empty and in ready to be reused.
 func (w *Writer) WriteRowGroup(rowGroup RowGroup) (int64, error) {
-	var count rowGroupCount
-	n, err := w.writeRowGroup(rowGroup, &count)
-	if err != nil {
-		return n, err
+	var start flushStart
+	n, err := w.writeRowGroup(rowGroup, &start)
+	// Preserve the final flush count for a single group and the partial
+	// counts from individual segments if any part of the copy failed.
+	if err == nil && w.writer.flushedGroups-start.groups > 1 {
+		return w.writer.flushedRows - start.rows, nil
 	}
-	count.finish()
-	if count.groups > 1 {
-		return count.rows, nil
-	}
-	return n, nil
+	return n, err
 }
 
-// Keep returning the final flush count for each segment: callers rely on
-// those partial counts if a later segment fails. Only replace the result
-// once the whole call succeeds and the input actually spanned groups.
-func (w *Writer) writeRowGroup(rowGroup RowGroup, count *rowGroupCount) (int64, error) {
+// Take one snapshot for the entire copy, after flushing any rows buffered
+// before the first segment. Later segments must not move the starting point.
+type flushStart struct {
+	rows, groups int64
+	started      bool
+}
+
+func (s *flushStart) flush(w *writer) error {
+	if err := w.flush(); err != nil {
+		return err
+	}
+	if !s.started {
+		s.rows, s.groups = w.flushedRows, w.flushedGroups
+		s.started = true
+	}
+	return nil
+}
+
+func (w *Writer) writeRowGroup(rowGroup RowGroup, start *flushStart) (int64, error) {
 	rowGroupSchema := rowGroup.Schema()
 	switch {
 	case rowGroupSchema == nil:
@@ -644,17 +660,16 @@ func (w *Writer) writeRowGroup(rowGroup RowGroup, count *rowGroupCount) (int64, 
 	// so the copyable ones take the fast path. Row group sizing below
 	// MaxRowsPerRowGroup is an unspecified internal; data and order are preserved.
 	if segments, ok := w.splittableCopyableSegments(rowGroup); ok {
-		return w.writeSegmentsPacked(segments, rowGroup.Schema(), rowGroup.SortingColumns(), count)
+		return w.writeSegmentsPacked(segments, rowGroup.Schema(), rowGroup.SortingColumns(), start)
 	}
-	if err := w.writer.flush(); err != nil {
+	if err := start.flush(w.writer); err != nil {
 		return 0, err
 	}
-	count.group = w.writer.currentRowGroup
 	// Fast path: when the whole row group can be copied verbatim from a source
 	// file, splice the compressed bytes in directly instead of decoding and
 	// re-encoding every value (see writer_copy.go).
 	if srcs, ok := w.copyableColumnChunks(rowGroup); ok {
-		if err := w.loadCopiedChunks(srcs, count); err != nil {
+		if err := w.loadCopiedChunks(srcs); err != nil {
 			return 0, err
 		}
 		return w.writer.writeRowGroup(w.writer.currentRowGroup, rowGroup.Schema(), rowGroup.SortingColumns())
@@ -664,7 +679,7 @@ func (w *Writer) writeRowGroup(rowGroup RowGroup, count *rowGroupCount) (int64, 
 	// the row assembly/deconstruction round-trip of the path below.
 	if cols, ok := w.reencodableRowGroup(rowGroup); ok {
 		w.writer.currentRowGroup.configureBloomFilters(rowGroup.ColumnChunks(), rowGroup.NumRows())
-		if err := w.writeRowGroupByColumn(cols, count); err != nil {
+		if err := w.writeRowGroupByColumn(cols); err != nil {
 			return 0, err
 		}
 		return w.writer.writeRowGroup(w.writer.currentRowGroup, rowGroup.Schema(), rowGroup.SortingColumns())
@@ -673,48 +688,11 @@ func (w *Writer) writeRowGroup(rowGroup RowGroup, count *rowGroupCount) (int64, 
 	rows := rowGroup.Rows()
 	defer rows.Close()
 	sortingColumns := rowGroup.SortingColumns()
-	// A source can retain its destination and use it again in Close.
-	// Snapshot its contribution before that happens.
-	local := *count
-	n, err := CopyRows(rowGroupWriter{w.writer, rowGroupSchema, sortingColumns, &local}, rows)
+	n, err := CopyRows(rowGroupWriter{w.writer, rowGroupSchema, sortingColumns}, rows)
 	if err != nil {
 		return n, err
 	}
-	*count = local
 	return w.writer.writeRowGroup(w.writer.currentRowGroup, rowGroupSchema, sortingColumns)
-}
-
-// A source may flush or reset the destination between writes, or buffer
-// unrelated rows. Track only the physical rows added through this destination.
-// Each group shares a commit flag so a reset can discard pending rows without
-// losing contributions already flushed by another operation.
-type rowGroupCount struct {
-	group                 *ConcurrentRowGroupWriter
-	committed             *bool
-	pending, rows, groups int64
-}
-
-func (c *rowGroupCount) finish() {
-	if c.committed != nil && *c.committed {
-		c.rows += c.pending
-		c.groups++
-	}
-	c.pending = 0
-}
-
-func (c *rowGroupCount) add(n int64) {
-	if n == 0 {
-		return
-	}
-	rg := c.group
-	if rg.committed == nil {
-		rg.committed = new(bool)
-	}
-	if c.committed != rg.committed {
-		c.finish()
-		c.committed = rg.committed
-	}
-	c.pending += n
 }
 
 // rowGroupWriter carries source sorting metadata through row-count-triggered
@@ -723,18 +701,10 @@ type rowGroupWriter struct {
 	*writer
 	schema         *Schema
 	sortingColumns []SortingColumn
-	count          *rowGroupCount
 }
 
 func (w rowGroupWriter) WriteRows(rows []Row) (int, error) {
-	return w.writer.writeRows(rows, w.schema, w.sortingColumns, w.count)
-}
-
-func (w rowGroupWriter) WriteValues(values []Value) (int, error) {
-	before := w.currentRowGroup.physicalRows()
-	n, err := w.writer.WriteValues(values)
-	w.count.add(w.currentRowGroup.physicalRows() - before)
-	return n, err
+	return w.writer.writeRows(rows, w.schema, w.sortingColumns)
 }
 
 // ReadRowsFrom reads rows from the reader passed as arguments and writes them
@@ -1053,15 +1023,7 @@ func newConcurrentRowGroupWriter(w *writer, config *WriterConfig) *ConcurrentRow
 	return rg
 }
 
-func (rg *ConcurrentRowGroupWriter) physicalRows() int64 {
-	if len(rg.columns) == 0 {
-		return 0
-	}
-	return rg.columns[0].totalRowCount()
-}
-
 func (rg *ConcurrentRowGroupWriter) reset() {
-	rg.committed = nil
 	rg.numRows = 0
 	for _, c := range rg.columns {
 		c.reset()
@@ -1281,6 +1243,9 @@ func (rg *ConcurrentRowGroupWriter) writeRows(numRows int, write func(i, j int) 
 }
 
 type writer struct {
+	// Lifetime totals so Reset during a copy drops only unflushed rows.
+	flushedRows, flushedGroups int64
+
 	buffer          *bufio.Writer
 	writer          offsetTrackingWriter
 	currentRowGroup *ConcurrentRowGroupWriter
@@ -1807,7 +1772,10 @@ func (w *writer) writeFileFooter() error {
 }
 
 func (w *writer) writeRowGroup(rg *ConcurrentRowGroupWriter, rowGroupSchema *Schema, rowGroupSortingColumns []SortingColumn) (written int64, err error) {
-	numRows := rg.physicalRows()
+	if len(rg.columns) == 0 {
+		return 0, nil
+	}
+	numRows := rg.columns[0].totalRowCount()
 	if numRows == 0 {
 		return 0, nil
 	}
@@ -2218,27 +2186,19 @@ func (w *writer) writeRowGroup(rg *ConcurrentRowGroupWriter, rowGroupSchema *Sch
 		reuseRowGroup.Ordinal = ordinal
 	}
 
-	if rg.committed != nil {
-		*rg.committed = true
-	}
+	w.flushedRows += numRows
+	w.flushedGroups++
 	return numRows, nil
 }
 
 func (w *writer) WriteRows(rows []Row) (int, error) {
-	return w.writeRows(rows, nil, nil, nil)
+	return w.writeRows(rows, nil, nil)
 }
 
-func (w *writer) writeRows(rows []Row, schema *Schema, sortingColumns []SortingColumn, count *rowGroupCount) (written int, err error) {
+func (w *writer) writeRows(rows []Row, schema *Schema, sortingColumns []SortingColumn) (written int, err error) {
 	var n int
 	for len(rows) > 0 {
-		var before int64
-		if count != nil {
-			before = w.currentRowGroup.physicalRows()
-		}
 		n, err = w.currentRowGroup.WriteRows(rows)
-		if count != nil {
-			count.add(w.currentRowGroup.physicalRows() - before)
-		}
 		rows = rows[n:]
 		written += n
 		if err != ErrTooManyRowGroups {
