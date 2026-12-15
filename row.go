@@ -1543,10 +1543,34 @@ var errAssign = errors.New("cannot assign parquet value")
 // work per row or per value. A file schema does not know the destination, so
 // the wrapper turns a panic from that same function into an error.
 func installMapRead(node Node, base reconstructFunc) reconstructFunc {
-	if fastGoMap(node) {
-		return base
+	guarded := guardMapRead(base)
+	if !fastGoMap(node) {
+		return guarded
 	}
-	return guardMapRead(base)
+	// Omitted columns are empty. The entry loop assumes every column has a
+	// value, and columns[0][0] or column[:1] panics otherwise. The check is
+	// once per map; a complete row goes to base with no further tests.
+	return func(value reflect.Value, levels columnLevels, columns [][]Value) error {
+		if columnsMissing(columns) {
+			return guarded(value, levels, columns)
+		}
+		return base(value, levels, columns)
+	}
+}
+
+func columnsMissing(columns [][]Value) bool {
+	if len(columns) == 0 {
+		return true
+	}
+	for i, column := range columns {
+		// Row.Range numbers groups from zero. A row that starts at a later
+		// column is split across the wrong slots, and an omitted column is
+		// empty. Either one panics in the entry loop.
+		if len(column) == 0 || column[0].Column() != i {
+			return true
+		}
+	}
+	return false
 }
 
 func fastGoMap(node Node) bool {
@@ -1611,6 +1635,8 @@ func mapPanicError(rec any) error {
 		return fmt.Errorf("%w (%s)", errRepeatedDest, text)
 	case strings.Contains(text, "non-map"), strings.Contains(text, "Key of non-map"):
 		return fmt.Errorf("%w (%s)", errMapDest, text)
+	case strings.Contains(text, "index out of range"), strings.Contains(text, "slice bounds"):
+		return fmt.Errorf("%w (%s)", errAssign, text)
 	default:
 		return fmt.Errorf("%w (%s)", errAssign, text)
 	}

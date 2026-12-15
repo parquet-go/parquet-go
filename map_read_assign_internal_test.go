@@ -498,3 +498,48 @@ func timeKeyRows(t *testing.T, group string, keyNode, valueNode Node, keyValue, 
 	)
 	return root, []Row{levelRow(schema, 0), one, many}
 }
+
+// TestReconstructMapOmittedColumn is a concrete Go map, which uses the fast
+// reconstruct function. An omitted column is empty. Reconstruct must return
+// an error instead of panicking on columns[0][0] or column[:1].
+func TestReconstructMapOmittedColumn(t *testing.T) {
+	type row struct {
+		M map[string]int32 `parquet:"m"`
+	}
+	schema := SchemaOf(row{})
+	full := schema.Deconstruct(nil, row{M: map[string]int32{"a": 1, "b": 2}})
+	one := schema.Deconstruct(nil, row{M: map[string]int32{"a": 1}})
+	empty := schema.Deconstruct(nil, row{M: map[string]int32{}})
+	var got row
+	if err := schema.Reconstruct(&got, empty.Clone()); err != nil || len(got.M) != 0 {
+		t.Fatalf("empty map %#v err=%v", got.M, err)
+	}
+	got = row{}
+	if err := schema.Reconstruct(&got, full.Clone()); err != nil || !reflect.DeepEqual(got.M, map[string]int32{"a": 1, "b": 2}) {
+		t.Fatalf("full map %#v err=%v", got.M, err)
+	}
+	cols := map[int]struct{}{}
+	for _, v := range full {
+		cols[v.Column()] = struct{}{}
+	}
+	if len(cols) < 2 {
+		t.Fatalf("columns = %v", cols)
+	}
+	for _, src := range []Row{one, full} {
+		for drop := range cols {
+			partial := make(Row, 0, len(src))
+			for _, v := range src {
+				if v.Column() != drop {
+					partial = append(partial, v)
+				}
+			}
+			assertNoPanic(t, func() {
+				var out row
+				err := schema.Reconstruct(&out, partial.Clone())
+				if !errors.Is(err, errAssign) && !errors.Is(err, errMapDest) {
+					t.Fatalf("omit column %d from %d values err=%v", drop, len(src), err)
+				}
+			})
+		}
+	}
+}
