@@ -66,7 +66,7 @@ func (t int32Type) AssignValue(dst reflect.Value, src Value) error {
 	case reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint, reflect.Uint64, reflect.Uintptr:
 		dst.SetUint(uint64(v))
 	default:
-		dst.Set(reflect.ValueOf(v))
+		return assignChecked(dst, reflect.ValueOf(v))
 	}
 	return nil
 }
@@ -126,7 +126,7 @@ func (t uint32Type) AssignValue(dst reflect.Value, src Value) error {
 	case reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint, reflect.Uint64, reflect.Uintptr:
 		dst.SetUint(uint64(v))
 	default:
-		dst.Set(reflect.ValueOf(v))
+		return assignChecked(dst, reflect.ValueOf(v))
 	}
 	return nil
 }

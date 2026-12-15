@@ -985,14 +985,16 @@ func reconstructFuncOfOptional(columnIndex uint16, node Node, name string) (uint
 	}
 }
 
-func setMakeSlice(v reflect.Value, n int) reflect.Value {
+func setMakeSlice(v reflect.Value, n int) (reflect.Value, error) {
 	t := v.Type()
 	if t.Kind() == reflect.Interface {
 		t = reflect.TypeFor[[]any]()
+	} else if t.Kind() != reflect.Slice {
+		return reflect.Value{}, fmt.Errorf("%w (%s)", errRepeatedDest, t)
 	}
 	s := reflect.MakeSlice(t, n, n)
 	v.Set(s)
-	return s
+	return s, nil
 }
 
 func setNullSlice(v reflect.Value) reflect.Value {
@@ -1014,8 +1016,8 @@ func reconstructFuncOfRepeated(columnIndex uint16, node Node, name string) (uint
 
 		// Handle empty groups (no columns)
 		if len(columns) == 0 || len(columns[0]) == 0 {
-			setMakeSlice(value, 0)
-			return nil
+			_, err := setMakeSlice(value, 0)
+			return err
 		}
 
 		// A single value below this definition level is an empty list. More than
@@ -1023,8 +1025,8 @@ func reconstructFuncOfRepeated(columnIndex uint16, node Node, name string) (uint
 		// (a nil pointer in a repeated fixed-length column). Those elements
 		// belong to this row; dropping them loses every value after the null.
 		if columns[0][0].definitionLevel < levels.definitionLevel && len(columns[0]) == 1 {
-			setMakeSlice(value, 0)
-			return nil
+			_, err := setMakeSlice(value, 0)
+			return err
 		}
 
 		b := acquireValuesSliceBuffer()
@@ -1045,7 +1047,12 @@ func reconstructFuncOfRepeated(columnIndex uint16, node Node, name string) (uint
 			}
 		}
 
-		value = setMakeSlice(value, n)
+		var err error
+		value, err = setMakeSlice(value, n)
+		if err != nil {
+			b.release()
+			return err
+		}
 
 		for i := range n {
 			for j, column := range values {
@@ -1202,9 +1209,12 @@ func (r *collectionMapReconstructor) reconstruct(value reflect.Value, levels col
 	levels.repetitionDepth++
 	levels.definitionLevel++
 
-	t := value.Type()
-	if t.Kind() == reflect.Interface {
-		t = reflect.TypeFor[map[string]any]()
+	t, err := mapReadType(value)
+	if err != nil {
+		return err
+	}
+	if len(columns) == 0 || len(columns[0]) == 0 {
+		return fmt.Errorf("%w (no column values)", errMapDest)
 	}
 	if columns[0][0].definitionLevel < levels.definitionLevel {
 		value.Set(reflect.MakeMap(t))
@@ -1235,6 +1245,10 @@ func (r *collectionMapReconstructor) reconstruct(value reflect.Value, levels col
 	for range n {
 		for j, column := range values {
 			column = column[:cap(column)]
+			if len(column) == 0 {
+				values[j] = column
+				continue
+			}
 			k := 1
 			for k < len(column) && column[k].repetitionLevel > levels.repetitionDepth {
 				k++
@@ -1270,7 +1284,14 @@ func (r *collectionMapReconstructor) reconstruct(value reflect.Value, levels col
 				return fmt.Errorf("key → %w", err)
 			}
 		}
-		m.SetMapIndex(mapKey, elem)
+		if mapKey.Kind() != reflect.Interface && mapKey.Type() == t.Key() && elem.Type() == t.Elem() {
+			m.SetMapIndex(mapKey, elem)
+		} else if err := setReconstructedMapIndex(m, mapKey, elem); err != nil {
+			key.SetZero()
+			elem.SetZero()
+			b.release()
+			return err
+		}
 		key.SetZero()
 		elem.SetZero()
 		levels.repetitionLevel = levels.repetitionDepth
@@ -1299,12 +1320,18 @@ func (r *mapReconstructor) reconstruct(value reflect.Value, levels columnLevels,
 	levels.repetitionDepth++
 	levels.definitionLevel++
 
+	t, err := mapReadType(value)
+	if err != nil {
+		return err
+	}
+	if len(columns) == 0 || len(columns[0]) == 0 {
+		return fmt.Errorf("%w (no column values)", errMapDest)
+	}
 	if columns[0][0].definitionLevel < levels.definitionLevel {
-		valueType := value.Type()
-		if valueType.Kind() == reflect.Interface {
+		if value.Type().Kind() == reflect.Interface {
 			value.Set(reflect.ValueOf(map[string]any{}))
 		} else {
-			value.Set(reflect.MakeMap(valueType))
+			value.Set(reflect.MakeMap(t))
 		}
 		return nil
 	}
@@ -1312,10 +1339,6 @@ func (r *mapReconstructor) reconstruct(value reflect.Value, levels columnLevels,
 	b := acquireValuesSliceBuffer()
 	values := b.reserve(len(columns))
 	column := columns[0]
-	t := value.Type()
-	if t.Kind() == reflect.Interface {
-		t = reflect.TypeFor[map[string]any]()
-	}
 	k := t.Key()
 	v := t.Elem()
 	n := 0
@@ -1355,6 +1378,12 @@ func (r *mapReconstructor) reconstruct(value reflect.Value, levels columnLevels,
 	for range n {
 		for j, column := range values {
 			column = column[:cap(column)]
+			// A column shorter than the key column is empty on a later entry.
+			// [:1] panics when that remainder has cap 0.
+			if len(column) == 0 {
+				values[j] = column
+				continue
+			}
 			k := 1
 
 			for k < len(column) && column[k].repetitionLevel > levels.repetitionDepth {
@@ -1387,10 +1416,23 @@ func (r *mapReconstructor) reconstruct(value reflect.Value, levels columnLevels,
 		mapValue := elem.Field(1)
 
 		if mapValue.Type() != v {
+			if !integerKind(mapValue.Kind()) || !integerKind(v.Kind()) {
+				if !mapValueCanConvert(mapValue, v) {
+					elem.SetZero()
+					b.release()
+					return fmt.Errorf("%w (%s to %s)", errMapValueType, mapValue.Type(), v)
+				}
+			}
 			mapValue = mapValue.Convert(v)
 		}
 
-		value.SetMapIndex(mapKey, mapValue)
+		if mapKey.Kind() != reflect.Interface && mapKey.Type() == k && mapValue.Type() == v {
+			value.SetMapIndex(mapKey, mapValue)
+		} else if err := setReconstructedMapIndex(value, mapKey, mapValue); err != nil {
+			elem.SetZero()
+			b.release()
+			return err
+		}
 		elem.SetZero()
 		levels.repetitionLevel = levels.repetitionDepth
 	}
@@ -1513,8 +1555,28 @@ func mapKeyIntegerFormat(key Node) (integer, unsigned bool, bits uint) {
 var errMapKeyString = errors.New("cannot convert map key to a string")
 
 // errMapKeyType is returned when the destination Go type cannot hold the
-// reconstructed map key. reflect.Value.Convert panics on that conversion.
+// reconstructed map key. reflect.Value.Convert panics on that conversion,
+// including a slice shorter than the destination array. An interface key
+// whose dynamic type is not comparable panics in reflect.Value.SetMapIndex.
 var errMapKeyType = errors.New("cannot convert map key")
+
+// errMapValueType is returned when a reconstructed map value cannot be
+// stored in the destination Go type. reflect.Value.Convert panics on that
+// conversion.
+var errMapValueType = errors.New("cannot read map value")
+
+// errMapDest is returned when a MAP is read into a Go value that is not a
+// map. reflect.MakeMap and reflect.Type.Key panic on that type. A pointer
+// to a map is unwrapped by the optional reader before this point.
+var errMapDest = errors.New("cannot read a map into a Go value")
+
+// errRepeatedDest is returned when a list is read into a Go value that is
+// not a slice. reflect.MakeSlice panics on that type.
+var errRepeatedDest = errors.New("cannot read a repeated value into a Go value")
+
+// errAssign is returned when a parquet value cannot be stored with
+// reflect.Value.Set. The call panics when the value is not assignable.
+var errAssign = errors.New("cannot assign parquet value")
 
 // errKeyOnlyMap is returned when a key-only MAP is read into a Go map.
 // The column is a list of keys. reflect.MakeSlice panics on a map type.
@@ -1552,10 +1614,111 @@ func convertReconstructedMapKey(key reflect.Value, dst reflect.Type, integer, un
 			return reflect.Value{}, fmt.Errorf("%w (%s)", errMapKeyString, key.Type())
 		}
 	}
-	if !key.Type().ConvertibleTo(dst) {
+	if !mapValueCanConvert(key, dst) {
 		return reflect.Value{}, mapKeyConvertError(key, dst)
 	}
 	return key.Convert(dst), nil
+}
+
+// mapReadType is the Go map a reconstructed MAP is stored in. An interface
+// becomes map[string]any, the same untyped map as before. Any other non-map
+// is rejected so reflect.MakeMap and reflect.Type.Key are not called.
+func mapReadType(value reflect.Value) (reflect.Type, error) {
+	t := value.Type()
+	if t.Kind() == reflect.Interface {
+		return reflect.TypeFor[map[string]any](), nil
+	}
+	if t.Kind() != reflect.Map {
+		return nil, fmt.Errorf("%w (%s)", errMapDest, t)
+	}
+	return t, nil
+}
+
+// mapValueCanConvert reports whether Convert can store v in dst.
+// Type.ConvertibleTo is not enough: a slice converts to an array only when
+// the slice is at least as long as the array, and a shorter slice panics.
+// A longer slice keeps the leading elements, which is the conversion already
+// used for byte-array keys.
+func mapValueCanConvert(v reflect.Value, dst reflect.Type) bool {
+	if !v.IsValid() {
+		return false
+	}
+	sk, dk := v.Kind(), dst.Kind()
+	// Integer and string kinds convert to each other without the reflect
+	// type walk. That walk is the expensive part of ConvertibleTo, and these
+	// are the conversions on the typed map read path.
+	if integerKind(sk) && integerKind(dk) || sk == reflect.String && dk == reflect.String {
+		return true
+	}
+	// A slice converts to an array only when it is at least as long.
+	// ConvertibleTo ignores the length and Convert then panics.
+	if sk == reflect.Slice && (dk == reflect.Array || dk == reflect.Pointer && dst.Elem().Kind() == reflect.Array) {
+		return v.CanConvert(dst)
+	}
+	return v.Type().ConvertibleTo(dst)
+}
+
+func integerKind(k reflect.Kind) bool {
+	switch k {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return true
+	default:
+		return false
+	}
+}
+
+// setReconstructedMapIndex stores one map entry. SetMapIndex panics when the
+// key or value is not assignable, and when an interface key holds a type that
+// is not comparable.
+func setReconstructedMapIndex(m, key, elem reflect.Value) error {
+	kt := m.Type().Key()
+	if (key.Type() != kt && !key.Type().AssignableTo(kt)) || unhashableMapKey(key) {
+		got := key.Type()
+		if key.Kind() == reflect.Interface && key.IsValid() && !key.IsNil() {
+			got = key.Elem().Type()
+		}
+		return fmt.Errorf("%w (%s to %s)", errMapKeyType, got, kt)
+	}
+	vt := m.Type().Elem()
+	if elem.Type() != vt && !elem.Type().AssignableTo(vt) {
+		return fmt.Errorf("%w (%s to %s)", errMapValueType, elem.Type(), vt)
+	}
+	m.SetMapIndex(key, elem)
+	return nil
+}
+
+func unhashableMapKey(key reflect.Value) bool {
+	if key.Kind() != reflect.Interface || !key.IsValid() || key.IsNil() {
+		return false
+	}
+	return !key.Elem().Type().Comparable()
+}
+
+// assignChecked stores src in dst when the assignment is legal.
+func assignChecked(dst, src reflect.Value) error {
+	if !src.IsValid() || !dst.IsValid() || !src.Type().AssignableTo(dst.Type()) {
+		srcType := "invalid"
+		if src.IsValid() {
+			srcType = src.Type().String()
+		}
+		dstType := "invalid"
+		if dst.IsValid() {
+			dstType = dst.Type().String()
+		}
+		return fmt.Errorf("%w (%s to %s)", errAssign, srcType, dstType)
+	}
+	dst.Set(src)
+	return nil
+}
+
+// setByteSlice stores b in dst. SetBytes panics when dst is not a byte slice.
+func setByteSlice(dst reflect.Value, b []byte) error {
+	if dst.Kind() != reflect.Slice || dst.Type().Elem().Kind() != reflect.Uint8 {
+		return fmt.Errorf("%w ([]uint8 to %s)", errAssign, dst.Type())
+	}
+	dst.SetBytes(copyBytes(b))
+	return nil
 }
 
 func mapKeyConvertError(key reflect.Value, dst reflect.Type) error {

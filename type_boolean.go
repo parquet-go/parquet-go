@@ -59,7 +59,7 @@ func (t booleanType) AssignValue(dst reflect.Value, src Value) error {
 	case reflect.Bool:
 		dst.SetBool(v)
 	default:
-		dst.Set(reflect.ValueOf(v))
+		return assignChecked(dst, reflect.ValueOf(v))
 	}
 	return nil
 }

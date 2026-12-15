@@ -59,7 +59,7 @@ func (t doubleType) AssignValue(dst reflect.Value, src Value) error {
 	case reflect.Float32, reflect.Float64:
 		dst.SetFloat(v)
 	default:
-		dst.Set(reflect.ValueOf(v))
+		return assignChecked(dst, reflect.ValueOf(v))
 	}
 	return nil
 }

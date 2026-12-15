@@ -60,7 +60,7 @@ func (t byteArrayType) AssignValue(dst reflect.Value, src Value) error {
 	case reflect.String:
 		dst.SetString(string(v))
 	case reflect.Slice:
-		dst.SetBytes(copyBytes(v))
+		return setByteSlice(dst, v)
 	case reflect.Pointer:
 		// Handle pointer types like *string
 		if src.IsNull() {
@@ -74,8 +74,7 @@ func (t byteArrayType) AssignValue(dst reflect.Value, src Value) error {
 			dst.Set(elem)
 		}
 	default:
-		val := reflect.ValueOf(string(v))
-		dst.Set(val)
+		return assignChecked(dst, reflect.ValueOf(string(v)))
 	}
 	return nil
 }
