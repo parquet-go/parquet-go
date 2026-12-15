@@ -1139,7 +1139,7 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 	// AssignValue call reflect.Set of that integer into a time.Time.
 	if mapEntryKeepsSchema(keyValue) {
 		nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, Required(keyValue), "")
-		return nextColumnIndex, installMapRead(node, mapReconstructFunc(&mapReconstructor{
+		return nextColumnIndex, installMapRead(node, columnIndex, mapReconstructFunc(&mapReconstructor{
 			entryType:        keyValueElem,
 			untypedEntryType: untypedEntryType,
 			reconstructEntry: reconstruct,
@@ -1167,7 +1167,7 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 	}
 	if !hasCollections || EqualNodes(Required(keyValue), keyValueSchema) {
 		nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, keyValueSchema, "")
-		return nextColumnIndex, installMapRead(node, mapReconstructFunc(&mapReconstructor{
+		return nextColumnIndex, installMapRead(node, columnIndex, mapReconstructFunc(&mapReconstructor{
 			entryType:        keyValueElem,
 			untypedEntryType: untypedEntryType,
 			reconstructEntry: reconstruct,
@@ -1182,7 +1182,7 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 	keyNode := fieldByName(keyValue, "key")
 	valueColumnIndex, reconstructKey := reconstructFuncOf(columnIndex, keyNode, "key")
 	nextColumnIndex, reconstructValue := reconstructFuncOf(valueColumnIndex, valueNode, "value")
-	return nextColumnIndex, installMapRead(node, (&collectionMapReconstructor{
+	return nextColumnIndex, installMapRead(node, columnIndex, (&collectionMapReconstructor{
 		keyType:          keyValueElem.Field(0).Type,
 		keyColumns:       int(valueColumnIndex - columnIndex),
 		reconstructKey:   reconstructKey,
@@ -1542,36 +1542,29 @@ var errAssign = errors.New("cannot assign parquet value")
 // created from the destination type calls, so a matching read does no extra
 // work per row or per value. A file schema does not know the destination, so
 // the wrapper turns a panic from that same function into an error.
-func installMapRead(node Node, base reconstructFunc) reconstructFunc {
+func installMapRead(node Node, columnIndex uint16, base reconstructFunc) reconstructFunc {
 	guarded := guardMapRead(base)
 	if !fastGoMap(node) {
 		return guarded
 	}
-	// Omitted columns are empty. The entry loop assumes every column has a
-	// value, and columns[0][0] or column[:1] panics otherwise. The check is
-	// once per map; a complete row goes to base with no further tests.
+	// columnIndex is this map's first leaf. Omitted or shifted columns do not
+	// line up with it, and the entry loop panics on those. The check is once
+	// per map; a complete row goes to base with no further tests.
+	first := int(columnIndex)
 	return func(value reflect.Value, levels columnLevels, columns [][]Value) error {
-		if columnsMissing(columns) {
+		if columnsMissing(columns, first) {
 			return guarded(value, levels, columns)
 		}
 		return base(value, levels, columns)
 	}
 }
 
-func columnsMissing(columns [][]Value) bool {
-	if len(columns) == 0 || len(columns[0]) == 0 {
-		return true
-	}
-	// columns is the map's own slice, so the first leaf is not schema column
-	// zero when the map follows another field. The leaves of one map are
-	// contiguous. An empty column, or a row split onto the wrong slots, is
-	// not.
-	base := columns[0][0].Column()
-	if base < 0 {
+func columnsMissing(columns [][]Value, first int) bool {
+	if len(columns) == 0 {
 		return true
 	}
 	for i, column := range columns {
-		if len(column) == 0 || column[0].Column() != base+i {
+		if len(column) == 0 || column[0].Column() != first+i {
 			return true
 		}
 	}
