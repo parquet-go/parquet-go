@@ -1772,6 +1772,88 @@ func TestReadPointerMapKeyMatchesMain(t *testing.T) {
 	}
 }
 
+func TestReadMismatchedOptionalValueNoPanic(t *testing.T) {
+	keyNode := Group{"a": Int(32), "b": String()}
+	cases := []struct {
+		name string
+		key  Node
+		keys []Value
+		run  func(*testing.T, Node, []Row)
+	}{
+		{
+			name: "group into bool",
+			key:  keyNode,
+			run: func(t *testing.T, root Node, rows []Row) {
+				assertTypedMapKeyError(t, root, rows, errMapKeyType, boolMapRow{M: map[bool]int32{}}, false)
+			},
+		},
+		{
+			name: "int32 into bool",
+			key:  Int(32),
+			keys: []Value{Int32Value(1), Int32Value(0)},
+			run: func(t *testing.T, root Node, rows []Row) {
+				assertTypedMapKeyError(t, root, rows, errMapKeyType, boolMapRow{M: map[bool]int32{}}, false)
+			},
+		},
+		{
+			name: "string into bool",
+			key:  String(),
+			keys: []Value{ByteArrayValue([]byte("a")), ByteArrayValue([]byte("b"))},
+			run: func(t *testing.T, root Node, rows []Row) {
+				assertTypedMapKeyError(t, root, rows, errMapKeyType, boolMapRow{M: map[bool]int32{}}, false)
+			},
+		},
+		{
+			name: "int96 into bool",
+			key:  Leaf(Int96Type),
+			keys: []Value{Int96Value(deprecated.Int96{1, 0, 0})},
+			run: func(t *testing.T, root Node, rows []Row) {
+				assertTypedMapKeyError(t, root, rows, errMapKeyType, boolMapRow{M: map[bool]int32{}}, false)
+			},
+		},
+		{
+			name: "fixed into int32",
+			key:  Leaf(FixedLenByteArrayType(4)),
+			keys: []Value{FixedLenByteArrayValue([]byte{1, 2, 3, 4})},
+			run: func(t *testing.T, root Node, rows []Row) {
+				assertTypedMapKeyError(t, root, rows, errMapKeyType, i32MapRow{M: map[int32]int32{}}, false)
+			},
+		},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			for _, group := range []string{"key_value", "entries"} {
+				t.Run(group, func(t *testing.T) {
+					root := Group{"m": readMapNode(group, test.key, Optional(Int(32)))}
+					schema := NewSchema("schema", root)
+					if test.name == "group into bool" {
+						a := mustLeaf(t, schema, "m", group, "key", "a")
+						b := mustLeaf(t, schema, "m", group, "key", "b")
+						value := mustLeaf(t, schema, "m", group, "value")
+						one := Row{
+							Int32Value(1).Level(0, a.MaxDefinitionLevel, a.ColumnIndex),
+							ByteArrayValue([]byte("x")).Level(0, b.MaxDefinitionLevel, b.ColumnIndex),
+							Int32Value(7).Level(0, value.MaxDefinitionLevel, value.ColumnIndex),
+						}
+						empty := boolMapRow{M: map[bool]int32{}}
+						assertTypedMapKeyError(t, root, []Row{one}, errMapKeyType, empty, false)
+						assertTypedMapKeyError(t, root, []Row{levelRow(schema, 0), one}, errMapKeyType, empty, true)
+						return
+					}
+					key := mustLeaf(t, schema, "m", group, "key")
+					value := mustLeaf(t, schema, "m", group, "value")
+					vals := make([]Value, len(test.keys))
+					for i := range vals {
+						vals[i] = Int32Value(int32(i + 1))
+					}
+					one := mapEntryRow(key, value, test.keys[:1], vals[:1])
+					test.run(t, root, []Row{one})
+				})
+			}
+		})
+	}
+}
+
 func TestJSONKeyMismatchedValueNoPanic(t *testing.T) {
 	// These JSON texts do not decode as int32. Main returns that decode error.
 	// A number or JSON null does decode, and the mismatched string value then

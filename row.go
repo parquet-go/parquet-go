@@ -528,12 +528,13 @@ func deconstructFuncOfList(columnIndex uint16, node Node) (uint16, deconstructFu
 // string is decimal text, not a time.
 //
 // A value type that cannot convert to the schema value, such as an optional
-// column read into a non-pointer, normally keeps the destination key. JSON
-// decoding, time.Time assignment, and pointer assignment all write into that
-// type. A string destination that is not JSON keeps the schema key instead,
-// so a fixed-length array or INT96 is converted to a string after it is read
-// rather than assigned directly into the string.
-func makeKeyValueType(keyValueElem reflect.Type, actualKey, actualVal reflect.Type, schemaStringKey bool) reflect.Type {
+// column read into a non-pointer, keeps the destination key when that key is
+// JSON, a struct, or a pointer. Those assignments decode into the destination.
+// A plain string, bool, integer, or float destination keeps the schema key
+// instead, unless the column is JSON. The key is converted after it is read,
+// which returns an error when the Go type cannot hold it and avoids
+// reflect.Set panicking inside AssignValue.
+func makeKeyValueType(keyValueElem reflect.Type, actualKey, actualVal reflect.Type, plainSchemaKey bool) reflect.Type {
 	schemaKey := keyValueElem.Field(0).Type
 	schemaVal := keyValueElem.Field(1).Type
 	if actualVal == schemaVal || actualVal.ConvertibleTo(schemaVal) {
@@ -546,13 +547,29 @@ func makeKeyValueType(keyValueElem reflect.Type, actualKey, actualVal reflect.Ty
 		})
 	}
 	keyType := actualKey
-	if schemaStringKey && actualKey.Kind() == reflect.String {
+	if plainSchemaKey && plainMapKeyKind(actualKey) {
 		keyType = schemaKey
 	}
 	return reflect.StructOf([]reflect.StructField{
 		{Name: keyValueElem.Field(0).Name, Type: keyType, Tag: keyValueElem.Field(0).Tag},
 		{Name: keyValueElem.Field(1).Name, Type: actualVal, Tag: keyValueElem.Field(1).Tag},
 	})
+}
+
+// plainMapKeyKind reports whether a destination map key is a plain comparable
+// type. AssignValue of a different physical key into one of these panics.
+// Structs, pointers, and arrays are filled by AssignValue or by group
+// reconstruction, so they stay on the destination type.
+func plainMapKeyKind(key reflect.Type) bool {
+	switch key.Kind() {
+	case reflect.String, reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64:
+		return true
+	default:
+		return false
+	}
 }
 
 // temporalMapKeyDestination reports whether a value type that already matches
