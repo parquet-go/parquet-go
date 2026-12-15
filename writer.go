@@ -606,12 +606,45 @@ func (w *Writer) WriteRows(rows []Row) (int, error) {
 
 // WriteRowGroup writes a row group to the parquet file.
 //
+// When a successful copy spans multiple output groups, the count includes
+// all rows flushed after the initial flush of buffered rows, even rows
+// the source writes directly to the writer during the copy.
+//
 // Buffered rows will be flushed prior to writing rows from the group, unless
 // the row group was empty in which case nothing is written to the file.
 //
 // The content of the row group is flushed to the writer; after the method
 // returns successfully, the row group will be empty and in ready to be reused.
 func (w *Writer) WriteRowGroup(rowGroup RowGroup) (int64, error) {
+	var start flushStart
+	n, err := w.writeRowGroup(rowGroup, &start)
+	// Preserve the final flush count for a single group and the partial
+	// counts from individual segments if any part of the copy failed.
+	if err == nil && w.writer.flushedGroups-start.groups > 1 {
+		return w.writer.flushedRows - start.rows, nil
+	}
+	return n, err
+}
+
+// Take one snapshot for the entire copy, after flushing any rows buffered
+// before the first segment. Later segments must not move the starting point.
+type flushStart struct {
+	rows, groups int64
+	started      bool
+}
+
+func (s *flushStart) flush(w *writer) error {
+	if err := w.flush(); err != nil {
+		return err
+	}
+	if !s.started {
+		s.rows, s.groups = w.flushedRows, w.flushedGroups
+		s.started = true
+	}
+	return nil
+}
+
+func (w *Writer) writeRowGroup(rowGroup RowGroup, start *flushStart) (int64, error) {
 	rowGroupSchema := rowGroup.Schema()
 	switch {
 	case rowGroupSchema == nil:
@@ -627,9 +660,9 @@ func (w *Writer) WriteRowGroup(rowGroup RowGroup) (int64, error) {
 	// so the copyable ones take the fast path. Row group sizing below
 	// MaxRowsPerRowGroup is an unspecified internal; data and order are preserved.
 	if segments, ok := w.splittableCopyableSegments(rowGroup); ok {
-		return w.writeSegmentsPacked(segments, rowGroup.Schema(), rowGroup.SortingColumns())
+		return w.writeSegmentsPacked(segments, rowGroup.Schema(), rowGroup.SortingColumns(), start)
 	}
-	if err := w.writer.flush(); err != nil {
+	if err := start.flush(w.writer); err != nil {
 		return 0, err
 	}
 	// Fast path: when the whole row group can be copied verbatim from a source
@@ -1210,6 +1243,9 @@ func (rg *ConcurrentRowGroupWriter) writeRows(numRows int, write func(i, j int) 
 }
 
 type writer struct {
+	// Lifetime totals so Reset during a copy drops only unflushed rows.
+	flushedRows, flushedGroups int64
+
 	buffer          *bufio.Writer
 	writer          offsetTrackingWriter
 	currentRowGroup *ConcurrentRowGroupWriter
@@ -2150,6 +2186,8 @@ func (w *writer) writeRowGroup(rg *ConcurrentRowGroupWriter, rowGroupSchema *Sch
 		reuseRowGroup.Ordinal = ordinal
 	}
 
+	w.flushedRows += numRows
+	w.flushedGroups++
 	return numRows, nil
 }
 
