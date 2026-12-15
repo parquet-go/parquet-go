@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/parquet-go/parquet-go/deprecated"
 	"github.com/parquet-go/parquet-go/format"
 )
 
@@ -525,11 +526,19 @@ func deconstructFuncOfList(columnIndex uint16, node Node) (uint16, deconstructFu
 // the time.Time would panic. The time.Time is kept so the logical type can
 // convert it. Other keys stay on the schema type: an int32 key read as a
 // string is decimal text, not a time.
-func makeKeyValueType(keyValueElem reflect.Type, actualKey, actualVal reflect.Type) reflect.Type {
+//
+// A value type that cannot convert to the schema value, such as an optional
+// column read into a non-pointer, keeps the destination key when that key is
+// JSON, a struct, or a pointer. Those assignments decode into the destination.
+// A plain string, bool, integer, or float destination keeps the schema key
+// instead, unless the column is JSON. The key is converted after it is read,
+// which returns an error when the Go type cannot hold it and avoids
+// reflect.Set panicking inside AssignValue.
+func makeKeyValueType(keyValueElem reflect.Type, actualKey, actualVal reflect.Type, plainSchemaKey bool) reflect.Type {
 	schemaKey := keyValueElem.Field(0).Type
 	schemaVal := keyValueElem.Field(1).Type
 	if actualVal == schemaVal || actualVal.ConvertibleTo(schemaVal) {
-		if actualKey == schemaKey || actualKey.ConvertibleTo(schemaKey) || actualKey != reflect.TypeFor[time.Time]() {
+		if !temporalMapKeyDestination(actualKey, schemaKey) {
 			return keyValueElem
 		}
 		return reflect.StructOf([]reflect.StructField{
@@ -537,10 +546,37 @@ func makeKeyValueType(keyValueElem reflect.Type, actualKey, actualVal reflect.Ty
 			{Name: keyValueElem.Field(1).Name, Type: schemaVal, Tag: keyValueElem.Field(1).Tag},
 		})
 	}
+	keyType := actualKey
+	if plainSchemaKey && plainMapKeyKind(actualKey) {
+		keyType = schemaKey
+	}
 	return reflect.StructOf([]reflect.StructField{
-		{Name: keyValueElem.Field(0).Name, Type: actualKey, Tag: keyValueElem.Field(0).Tag},
+		{Name: keyValueElem.Field(0).Name, Type: keyType, Tag: keyValueElem.Field(0).Tag},
 		{Name: keyValueElem.Field(1).Name, Type: actualVal, Tag: keyValueElem.Field(1).Tag},
 	})
+}
+
+// plainMapKeyKind reports whether a destination map key is a plain comparable
+// type. AssignValue of a different physical key into one of these panics.
+// Structs, pointers, and arrays are filled by AssignValue or by group
+// reconstruction, so they stay on the destination type.
+func plainMapKeyKind(key reflect.Type) bool {
+	switch key.Kind() {
+	case reflect.String, reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64:
+		return true
+	default:
+		return false
+	}
+}
+
+// temporalMapKeyDestination reports whether a value type that already matches
+// the schema must still use the destination key. time.Time is that case: the
+// logical type converts the stored integer only when the field is a time.Time.
+func temporalMapKeyDestination(actualKey, schemaKey reflect.Type) bool {
+	return actualKey == reflect.TypeFor[time.Time]() && !actualKey.ConvertibleTo(schemaKey)
 }
 
 // temporalMapLeaf reports whether node is a DATE or TIMESTAMP leaf.
@@ -645,7 +681,7 @@ func deconstructFuncOfMap(columnIndex uint16, node Node) (uint16, deconstructFun
 		levels.repetitionDepth++
 		levels.definitionLevel++
 
-		elem := reflect.New(makeKeyValueType(keyValueElem, mapValue.Type().Key(), mapValue.Type().Elem())).Elem()
+		elem := reflect.New(makeKeyValueType(keyValueElem, mapValue.Type().Key(), mapValue.Type().Elem(), false)).Elem()
 		k := elem.Field(0)
 		v := elem.Field(1)
 
@@ -1092,7 +1128,7 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 	// Keep the original entry type for typed destinations and other values.
 	var untypedEntryType reflect.Type
 	if logicalTypeIs[*format.StringType](valueNode.Type().LogicalType()) && keyValueElem.Field(1).Type == reflect.TypeFor[[]byte]() {
-		untypedEntryType = makeKeyValueType(keyValueElem, keyValueElem.Field(0).Type, reflect.TypeFor[any]())
+		untypedEntryType = makeKeyValueType(keyValueElem, keyValueElem.Field(0).Type, reflect.TypeFor[any](), false)
 	}
 	// Same case as deconstruct. The synthetic int32 or int64 schema makes
 	// AssignValue call reflect.Set of that integer into a time.Time.
@@ -1105,6 +1141,7 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 			keyInteger:       keyInteger,
 			keyUnsigned:      keyUnsigned,
 			keyBits:          keyBits,
+			keyJSON:          jsonLeaf(fieldByName(keyValue, "key")),
 			valueUint64:      valueUint64,
 		})
 	}
@@ -1132,6 +1169,7 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 			keyInteger:       keyInteger,
 			keyUnsigned:      keyUnsigned,
 			keyBits:          keyBits,
+			keyJSON:          jsonLeaf(fieldByName(keyValue, "key")),
 			valueUint64:      valueUint64,
 		})
 	}
@@ -1249,6 +1287,9 @@ type mapReconstructor struct {
 	keyInteger       bool
 	keyUnsigned      bool
 	keyBits          uint
+	// keyJSON is set when the key column is JSON. A mismatched value still
+	// assigns that key into the destination type so numbers and bools decode.
+	keyJSON bool
 	// valueUint64 is set when the value column is UINT_64. Untyped map
 	// values otherwise use the physical int64 Go type.
 	valueUint64 bool
@@ -1305,7 +1346,7 @@ func (r *mapReconstructor) reconstruct(value reflect.Value, levels columnLevels,
 		}
 		actualVal = entryType.Field(1).Type
 	}
-	elemType := makeKeyValueType(entryType, k, actualVal)
+	elemType := makeKeyValueType(entryType, k, actualVal, !r.keyJSON)
 	elem := b.mapEntry
 	if !elem.IsValid() || elem.Type() != elemType {
 		elem = reflect.New(elemType).Elem()
@@ -1466,9 +1507,14 @@ func mapKeyIntegerFormat(key Node) (integer, unsigned bool, bits uint) {
 }
 
 // errMapKeyString is returned when a reconstructed map key has no string form.
-// Boolean, floating-point, integer, and byte-array keys do. A group does not:
-// reflect.Value.Convert panics, and a lossy formatting would drop entries.
+// Boolean, floating-point, integer, byte-array, fixed-length byte-array, and
+// INT96 keys do. A group does not: reflect.Value.Convert panics, and a lossy
+// formatting would drop entries.
 var errMapKeyString = errors.New("cannot convert map key to a string")
+
+// errMapKeyType is returned when the destination Go type cannot hold the
+// reconstructed map key. reflect.Value.Convert panics on that conversion.
+var errMapKeyType = errors.New("cannot convert map key")
 
 // errKeyOnlyMap is returned when a key-only MAP is read into a Go map.
 // The column is a list of keys. reflect.MakeSlice panics on a map type.
@@ -1478,8 +1524,12 @@ var errKeyOnlyMap = errors.New("cannot read a key-only map into a Go map")
 // Integer keys destined for a string are decimal text. Go's conversion of an
 // integer to a string yields a rune, so 1114112 and 1114113 would both become
 // "\uFFFD" and one map entry would be lost. Boolean and floating-point keys
-// use the same text as Value.String. Other convertible keys, including byte
-// arrays and DATE, keep reflect.Value.Convert.
+// use the same text as Value.String. INT96 keys use that decimal text too.
+// Fixed-length byte arrays, including UUID, FLOAT16, INTERVAL, and DECIMAL
+// stored as FIXED_LEN_BYTE_ARRAY, use the raw bytes as a string, the same
+// conversion BYTE_ARRAY keys already get. Other convertible keys, including
+// byte arrays and DATE, keep reflect.Value.Convert. A key the destination
+// cannot hold returns an error instead of panicking.
 func convertReconstructedMapKey(key reflect.Value, dst reflect.Type, integer, unsigned bool, bits uint) (reflect.Value, error) {
 	if dst.Kind() == reflect.String {
 		if integer {
@@ -1494,11 +1544,42 @@ func convertReconstructedMapKey(key reflect.Value, dst reflect.Type, integer, un
 			return stringMapKey(strconv.FormatFloat(key.Float(), 'g', -1, 32), dst), nil
 		case reflect.Float64:
 			return stringMapKey(strconv.FormatFloat(key.Float(), 'g', -1, 64), dst), nil
+		case reflect.Array:
+			if text, ok := formatArrayMapKey(key); ok {
+				return stringMapKey(text, dst), nil
+			}
 		case reflect.Struct:
 			return reflect.Value{}, fmt.Errorf("%w (%s)", errMapKeyString, key.Type())
 		}
 	}
+	if !key.Type().ConvertibleTo(dst) {
+		return reflect.Value{}, mapKeyConvertError(key, dst)
+	}
 	return key.Convert(dst), nil
+}
+
+func mapKeyConvertError(key reflect.Value, dst reflect.Type) error {
+	if dst.Kind() == reflect.String {
+		return fmt.Errorf("%w (%s)", errMapKeyString, key.Type())
+	}
+	return fmt.Errorf("%w (%s to %s)", errMapKeyType, key.Type(), dst)
+}
+
+// formatArrayMapKey returns the string form of an array key.
+// INT96 uses the decimal text of Value.String. A byte array uses its raw
+// bytes, matching []byte keys. Any other array has no string form.
+func formatArrayMapKey(key reflect.Value) (string, bool) {
+	if key.Type() == reflect.TypeFor[deprecated.Int96]() {
+		return key.Interface().(deprecated.Int96).String(), true
+	}
+	if key.Type().Elem().Kind() != reflect.Uint8 {
+		return "", false
+	}
+	buf := make([]byte, key.Len())
+	for i := range buf {
+		buf[i] = byte(key.Index(i).Uint())
+	}
+	return string(buf), true
 }
 
 func stringMapKey(text string, dst reflect.Type) reflect.Value {

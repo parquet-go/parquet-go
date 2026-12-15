@@ -591,7 +591,7 @@ func writeValueFuncOfMap(columnIndex uint16, node Node) (uint16, writeValueFunc)
 			// element to discover the actual key/value Go types.
 			var kvType reflect.Type
 			for mapKey, mapVal := range m.Range {
-				kvType = makeKeyValueType(keyValueElem, reflect.TypeOf(mapKey.Interface()), reflect.TypeOf(mapVal.Interface()))
+				kvType = makeKeyValueType(keyValueElem, reflect.TypeOf(mapKey.Interface()), reflect.TypeOf(mapVal.Interface()), false)
 				break
 			}
 			if kvType == nil {
@@ -626,7 +626,7 @@ func writeValueFuncOfMap(columnIndex uint16, node Node) (uint16, writeValueFunc)
 		mapKey := reflect.New(mapType.Key()).Elem()
 		mapElem := reflect.New(mapType.Elem()).Elem()
 
-		elem := reflect.New(makeKeyValueType(keyValueElem, mapType.Key(), mapType.Elem())).Elem()
+		elem := reflect.New(makeKeyValueType(keyValueElem, mapType.Key(), mapType.Elem(), false)).Elem()
 		k := elem.Field(0)
 		v := elem.Field(1)
 
