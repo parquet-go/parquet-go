@@ -1071,7 +1071,16 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 		}
 	}
 	if keyOnly {
-		return reconstructFuncOfRepeated(columnIndex, fieldByName(keyValue, "key"), "key")
+		// A key-only map is a list of keys. Interfaces and slices already read
+		// that list. A Go map has nowhere to put a missing value, and
+		// reflect.MakeSlice panics on it.
+		nextColumnIndex, reconstruct := reconstructFuncOfRepeated(columnIndex, fieldByName(keyValue, "key"), "key")
+		return nextColumnIndex, func(value reflect.Value, levels columnLevels, columns [][]Value) error {
+			if value.Kind() == reflect.Map {
+				return fmt.Errorf("%w (%s)", errKeyOnlyMap, value.Type())
+			}
+			return reconstruct(value, levels, columns)
+		}
 	}
 	keyValueElem := keyValue.GoType().Elem()
 	keyInteger, keyUnsigned, keyBits := mapKeyIntegerFormat(fieldByName(keyValue, "key"))
@@ -1214,7 +1223,14 @@ func (r *collectionMapReconstructor) reconstruct(value reflect.Value, levels col
 
 		mapKey := key
 		if mapKey.Type() != t.Key() {
-			mapKey = convertReconstructedMapKey(mapKey, t.Key(), r.keyInteger, r.keyUnsigned, r.keyBits)
+			var err error
+			mapKey, err = convertReconstructedMapKey(mapKey, t.Key(), r.keyInteger, r.keyUnsigned, r.keyBits)
+			if err != nil {
+				key.SetZero()
+				elem.SetZero()
+				b.release()
+				return fmt.Errorf("key → %w", err)
+			}
 		}
 		m.SetMapIndex(mapKey, elem)
 		key.SetZero()
@@ -1319,7 +1335,13 @@ func (r *mapReconstructor) reconstruct(value reflect.Value, levels columnLevels,
 
 		mapKey := elem.Field(0)
 		if mapKey.Type() != k {
-			mapKey = convertReconstructedMapKey(mapKey, k, r.keyInteger, r.keyUnsigned, r.keyBits)
+			var err error
+			mapKey, err = convertReconstructedMapKey(mapKey, k, r.keyInteger, r.keyUnsigned, r.keyBits)
+			if err != nil {
+				elem.SetZero()
+				b.release()
+				return fmt.Errorf("key → %w", err)
+			}
 		}
 		mapValue := elem.Field(1)
 
@@ -1443,20 +1465,47 @@ func mapKeyIntegerFormat(key Node) (integer, unsigned bool, bits uint) {
 	}
 }
 
+// errMapKeyString is returned when a reconstructed map key has no string form.
+// Boolean, floating-point, integer, and byte-array keys do. A group does not:
+// reflect.Value.Convert panics, and a lossy formatting would drop entries.
+var errMapKeyString = errors.New("cannot convert map key to a string")
+
+// errKeyOnlyMap is returned when a key-only MAP is read into a Go map.
+// The column is a list of keys. reflect.MakeSlice panics on a map type.
+var errKeyOnlyMap = errors.New("cannot read a key-only map into a Go map")
+
 // convertReconstructedMapKey converts a reconstructed map key to dst.
 // Integer keys destined for a string are decimal text. Go's conversion of an
 // integer to a string yields a rune, so 1114112 and 1114113 would both become
-// "\uFFFD" and one map entry would be lost.
-func convertReconstructedMapKey(key reflect.Value, dst reflect.Type, integer, unsigned bool, bits uint) reflect.Value {
-	if integer && dst.Kind() == reflect.String {
-		if text, ok := formatIntegerMapKey(key, unsigned, bits); ok {
-			if dst.Name() == "" {
-				return reflect.ValueOf(text)
+// "\uFFFD" and one map entry would be lost. Boolean and floating-point keys
+// use the same text as Value.String. Other convertible keys, including byte
+// arrays and DATE, keep reflect.Value.Convert.
+func convertReconstructedMapKey(key reflect.Value, dst reflect.Type, integer, unsigned bool, bits uint) (reflect.Value, error) {
+	if dst.Kind() == reflect.String {
+		if integer {
+			if text, ok := formatIntegerMapKey(key, unsigned, bits); ok {
+				return stringMapKey(text, dst), nil
 			}
-			return reflect.ValueOf(text).Convert(dst)
+		}
+		switch key.Kind() {
+		case reflect.Bool:
+			return stringMapKey(strconv.FormatBool(key.Bool()), dst), nil
+		case reflect.Float32:
+			return stringMapKey(strconv.FormatFloat(key.Float(), 'g', -1, 32), dst), nil
+		case reflect.Float64:
+			return stringMapKey(strconv.FormatFloat(key.Float(), 'g', -1, 64), dst), nil
+		case reflect.Struct:
+			return reflect.Value{}, fmt.Errorf("%w (%s)", errMapKeyString, key.Type())
 		}
 	}
-	return key.Convert(dst)
+	return key.Convert(dst), nil
+}
+
+func stringMapKey(text string, dst reflect.Type) reflect.Value {
+	if dst.Name() == "" {
+		return reflect.ValueOf(text)
+	}
+	return reflect.ValueOf(text).Convert(dst)
 }
 
 func formatIntegerMapKey(key reflect.Value, unsigned bool, bits uint) (string, bool) {
