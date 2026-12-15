@@ -1078,6 +1078,182 @@ func TestMergeRowGroupsSeekToRow(t *testing.T) {
 	}()
 }
 
+func TestMergeRowGroupsSeekToRowForward(t *testing.T) {
+	type model struct {
+		A int
+	}
+
+	schema := parquet.SchemaOf(model{})
+	options := []parquet.RowGroupOption{
+		parquet.SortingRowGroupConfig(
+			parquet.SortingColumns(
+				parquet.Ascending(schema.Columns()[0]...),
+			),
+		),
+	}
+
+	makeOverlapping := func() parquet.RowGroup {
+		even := make([]any, 0, 5)
+		odd := make([]any, 0, 5)
+		for i := range 10 {
+			if i%2 == 0 {
+				even = append(even, model{A: i})
+			} else {
+				odd = append(odd, model{A: i})
+			}
+		}
+		m, err := parquet.MergeRowGroups(
+			[]parquet.RowGroup{
+				sortedRowGroup(options, even...),
+				sortedRowGroup(options, odd...),
+			},
+			options...,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+
+	makeNonOverlapping := func() parquet.RowGroup {
+		first := make([]any, 0, 5)
+		second := make([]any, 0, 5)
+		for i := range 5 {
+			first = append(first, model{A: i})
+			second = append(second, model{A: i + 5})
+		}
+		m, err := parquet.MergeRowGroups(
+			[]parquet.RowGroup{
+				sortedRowGroup(options, first...),
+				sortedRowGroup(options, second...),
+			},
+			options...,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+
+	readAllValues := func(t *testing.T, rows parquet.Rows, bufLen int) []int {
+		t.Helper()
+		buf := make([]parquet.Row, bufLen)
+		var got []int
+		for {
+			n, err := rows.ReadRows(buf)
+			for i := range n {
+				var v model
+				if recErr := schema.Reconstruct(&v, buf[i]); recErr != nil {
+					t.Fatal(recErr)
+				}
+				got = append(got, v.A)
+			}
+			if errors.Is(err, io.EOF) {
+				return got
+			}
+			if err != nil {
+				t.Fatalf("ReadRows: %v", err)
+			}
+			if n == 0 {
+				t.Fatal("ReadRows returned (0, nil) with non-empty buffer")
+			}
+		}
+	}
+
+	t.Run("overlapping skip less than buffer", func(t *testing.T) {
+		rows := makeOverlapping().Rows()
+		defer rows.Close()
+
+		if err := rows.SeekToRow(3); err != nil {
+			t.Fatal(err)
+		}
+		got := readAllValues(t, rows, 5)
+		want := []int{3, 4, 5, 6, 7, 8, 9}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("overlapping skip equal to buffer", func(t *testing.T) {
+		rows := makeOverlapping().Rows()
+		defer rows.Close()
+
+		if err := rows.SeekToRow(5); err != nil {
+			t.Fatal(err)
+		}
+		got := readAllValues(t, rows, 5)
+		want := []int{5, 6, 7, 8, 9}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("overlapping skip greater than buffer", func(t *testing.T) {
+		rows := makeOverlapping().Rows()
+		defer rows.Close()
+
+		if err := rows.SeekToRow(7); err != nil {
+			t.Fatal(err)
+		}
+		got := readAllValues(t, rows, 2)
+		want := []int{7, 8, 9}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("overlapping empty read after seek", func(t *testing.T) {
+		rows := makeOverlapping().Rows()
+		defer rows.Close()
+
+		if err := rows.SeekToRow(3); err != nil {
+			t.Fatal(err)
+		}
+		n, err := rows.ReadRows(nil)
+		if n != 0 || err != nil {
+			t.Fatalf("ReadRows(nil) = (%d, %v), want (0, nil)", n, err)
+		}
+		got := readAllValues(t, rows, 2)
+		want := []int{3, 4, 5, 6, 7, 8, 9}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("overlapping seek past eof", func(t *testing.T) {
+		rows := makeOverlapping().Rows()
+		defer rows.Close()
+
+		if err := rows.SeekToRow(15); err != nil {
+			t.Fatalf("SeekToRow(15): %v", err)
+		}
+		buf := make([]parquet.Row, 4)
+		n, err := rows.ReadRows(buf)
+		if n != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("ReadRows after seek past EOF = (%d, %v), want (0, io.EOF)", n, err)
+		}
+		if err := rows.SeekToRow(5); err == nil {
+			t.Fatal("expected backward SeekToRow(5) after EOF to fail")
+		}
+	})
+
+	t.Run("non-overlapping seek to and past eof", func(t *testing.T) {
+		for _, target := range []int64{10, 15} {
+			rows := makeNonOverlapping().Rows()
+			if err := rows.SeekToRow(target); err != nil {
+				rows.Close()
+				t.Fatalf("SeekToRow(%d): %v", target, err)
+			}
+			buf := make([]parquet.Row, 4)
+			n, err := rows.ReadRows(buf)
+			rows.Close()
+			if n != 0 || !errors.Is(err, io.EOF) {
+				t.Fatalf("ReadRows after SeekToRow(%d) = (%d, %v), want (0, io.EOF)", target, n, err)
+			}
+		}
+	})
+}
+
 func BenchmarkMergeRowGroups(b *testing.B) {
 	for _, test := range readerTests {
 		b.Run(test.scenario, func(b *testing.B) {
