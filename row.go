@@ -1739,13 +1739,23 @@ func rejectStoredValue(node Node, dest reflect.Type) error {
 	if stored == nil || stored == dest || stored.AssignableTo(dest) {
 		return nil
 	}
-	if dest.Kind() == reflect.Pointer {
-		return rejectStoredValue(node, dest.Elem())
+	decimal := logicalTypeIs[*format.DecimalType](node.Type().LogicalType())
+	if decimal && decimalAssignsTo(node, dest) {
+		return nil
 	}
-	if logicalTypeIs[*format.DecimalType](node.Type().LogicalType()) {
-		if decimalAssignsTo(node, dest) {
+	if dest.Kind() == reflect.Pointer {
+		// Byte-array AssignValue fills one pointer itself. An optional column
+		// is unwrapped once, then assigned to the element. A required scalar
+		// stored into a pointer, or more than one pointer, panics.
+		if leafAssignsTo(node, dest) {
 			return nil
 		}
+		if node.Optional() && dest.Elem().Kind() != reflect.Pointer {
+			return rejectStoredValue(node, dest.Elem())
+		}
+		return fmt.Errorf("%w (%s)", errAssign, dest)
+	}
+	if decimal {
 		return fmt.Errorf("%w (%s to %s)", errAssign, stored, dest)
 	}
 	// A scalar column cannot fill a slice or a map. A list column is handled
@@ -1831,26 +1841,44 @@ func leafAssignsTo(node Node, dest reflect.Type) bool {
 	}
 }
 
-// decimalAssignsTo reports the destinations decimalType.AssignValue stores.
-// An integer decimal accepts its physical width, floating point, and
-// big.Float. A wider integer panics. A byte-array decimal also accepts the
-// raw bytes.
+// decimalAssignsTo reports destinations a flat decimal map value can fill.
+// The decimal annotation is dropped, so an integer decimal uses the physical
+// integer assignment and accepts a wider integer. A byte-array decimal accepts
+// a byte slice, a string, and floating point. A fixed-length decimal accepts a
+// byte slice, an array of the same length, and a UUID string.
 func decimalAssignsTo(node Node, dest reflect.Type) bool {
-	if dest.Kind() == reflect.Pointer {
-		return decimalAssignsTo(node, dest.Elem())
-	}
 	if dest == bigFloatType || dest == bigFloatPtrType {
 		return true
 	}
 	switch node.Type().Kind() {
-	case Int32:
-		return dest.Kind() == reflect.Int32 || dest.Kind() == reflect.Float32 || dest.Kind() == reflect.Float64
-	case Int64:
-		return dest.Kind() == reflect.Int64 || dest.Kind() == reflect.Float32 || dest.Kind() == reflect.Float64
-	case ByteArray, FixedLenByteArray:
+	case Int32, Int64:
 		switch dest.Kind() {
-		case reflect.Slice, reflect.Array, reflect.String, reflect.Float32, reflect.Float64:
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+			reflect.Float32, reflect.Float64:
 			return true
+		default:
+			return false
+		}
+	case ByteArray:
+		switch dest.Kind() {
+		case reflect.String, reflect.Float32, reflect.Float64:
+			return true
+		case reflect.Slice:
+			return dest.Elem() != nil && dest.Elem().Kind() == reflect.Uint8
+		default:
+			return false
+		}
+	case FixedLenByteArray:
+		switch dest.Kind() {
+		case reflect.Float32, reflect.Float64:
+			return true
+		case reflect.Slice:
+			return dest.Elem() != nil && dest.Elem().Kind() == reflect.Uint8
+		case reflect.Array:
+			return dest.Elem() != nil && dest.Elem().Kind() == reflect.Uint8 && dest.Len() == node.Type().Length()
+		case reflect.String:
+			return logicalTypeIs[*format.UUIDType](node.Type().LogicalType())
 		default:
 			return false
 		}
