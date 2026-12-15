@@ -17,10 +17,11 @@ func isInvalidMapShape(err error) bool {
 		strings.Contains(err.Error(), "logical type MAP")
 }
 
-// TestReadMapShape covers MAP groups whose key/value shape is rejected by
-// mapKeyValue, plus a valid MAP and a valid key-only MAP. Null rows are enough
-// to build the reconstructor. Zero rows never reconstruct; one row and many
-// rows do.
+// TestReadMapShape covers MAP groups mapKeyValue rejects. A single repeated
+// field is read as a key, and a second field is read as the value, including
+// when those fields are not named key and value. Optional and repeated keys
+// stay rejected. Null rows are enough to build the reconstructor. Zero rows
+// never reconstruct; one row and many rows do.
 func TestReadMapShape(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -46,14 +47,16 @@ func TestReadMapShape(t *testing.T) {
 			malformed: true,
 		},
 		{
-			name:      "value_only",
-			node:      mapNode{Group{"key_value": Repeated(Group{"value": Int(32)})}},
-			malformed: true,
+			// A single field is the key, whatever it is called.
+			name:  "value_only",
+			node:  mapNode{Group{"key_value": Repeated(Group{"value": Int(32)})}},
+			empty: map[string]any{"m": []any{}},
 		},
 		{
-			name:      "key_and_extra_field",
-			node:      mapNode{Group{"key_value": Repeated(Group{"key": Int(32), "other": Int(32)})}},
-			malformed: true,
+			// The second field is the value when it is not named value.
+			name:  "key_and_extra_field",
+			node:  mapNode{Group{"key_value": Repeated(Group{"key": Int(32), "other": Int(32)})}},
+			empty: map[string]any{"m": map[string]any{}},
 		},
 		{
 			name:  "valid_map",

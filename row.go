@@ -1062,7 +1062,7 @@ func reconstructFuncOfList(columnIndex uint16, node Node, name string) (uint16, 
 
 //go:noinline
 func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFunc) {
-	keyValue, keyOnly, ok := mapKeyValue(node)
+	keyValue, keyOnly, ok := mapEntryForRead(node)
 	if !ok {
 		// The shape is rejected when a row is reconstructed. Building the
 		// reconstructor must not panic; OpenFile and ReadRows never reach here.
@@ -1511,7 +1511,11 @@ func reconstructFuncOfGroup(columnIndex uint16, node Node) (uint16, reconstructF
 			name := reflect.New(reflect.TypeFor[string]()).Elem()
 			elem := reflect.New(elemType).Elem()
 
-			if value.Len() > 0 {
+			// A nil map needs storage only when the group has a field to assign.
+			// An empty group leaves a nil map nil. A map that already has
+			// entries is replaced so a value retained from an earlier read
+			// is not updated in place.
+			if (value.IsNil() && len(funcs) > 0) || value.Len() > 0 {
 				value.Set(reflect.MakeMap(value.Type()))
 			}
 
