@@ -65,6 +65,7 @@ func (c *Codec) Encode(dst, src []byte) ([]byte, error) {
 				zstd.WithEncoderLevel(c.level()),
 				zstd.WithZeroFrames(true),
 				zstd.WithEncoderCRC(false),
+				zstd.WithAllLitEntropyCompression(true),
 			)
 			if err != nil {
 				panic(err)
