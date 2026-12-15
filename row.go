@@ -1666,9 +1666,10 @@ func rejectMapDest(node Node, dest reflect.Type) error {
 	if valueNode == nil {
 		return nil
 	}
-	// A flat value drops a decimal annotation unless the entry keeps the
-	// schema node. A kept node still uses decimalType.AssignValue.
-	return rejectStored(valueNode, dest.Elem(), mapEntryKeepsSchema(keyValue))
+	// makeKeyValueType reads a required decimal as its physical integer and
+	// converts afterward, so a wider integer still works. An optional value
+	// is assigned directly and decimalType.AssignValue panics on another width.
+	return rejectStored(valueNode, dest.Elem(), valueNode.Optional())
 }
 
 func rejectKeyOnlyDest(key Node, dest reflect.Type) error {
@@ -1722,7 +1723,9 @@ func rejectStored(node Node, dest reflect.Type, strictDecimal bool) error {
 		if !ok {
 			return nil
 		}
-		if err := rejectStored(fieldByName(keyValue, "value"), dest.Elem(), mapEntryKeepsSchema(keyValue)); err != nil {
+		value := fieldByName(keyValue, "value")
+		strict := value != nil && value.Optional()
+		if err := rejectStored(value, dest.Elem(), strict); err != nil {
 			return err
 		}
 		return nil
@@ -1865,9 +1868,9 @@ func decimalAssignsTo(node Node, dest reflect.Type, strict bool) bool {
 	}
 	switch node.Type().Kind() {
 	case Int32, Int64:
-		// A flat map drops the annotation and the physical assignment accepts
-		// a wider integer. A list element, a key-only key, and an entry that
-		// keeps the schema node use decimalType.AssignValue, which accepts
+		// A required flat value is converted after it is read as the physical
+		// integer, so a wider integer works. A list element, a key-only key,
+		// and an optional value use decimalType.AssignValue, which accepts
 		// only the physical width.
 		switch dest.Kind() {
 		case reflect.Float32, reflect.Float64:
