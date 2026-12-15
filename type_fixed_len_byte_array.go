@@ -89,7 +89,8 @@ func (t fixedLenByteArrayType) AssignValue(dst reflect.Value, src Value) error {
 			return nil
 		}
 	case reflect.Slice:
-		return setByteSlice(dst, v)
+		dst.SetBytes(copyBytes(v))
+		return nil
 	case reflect.String:
 		if t.isUUID {
 			dst.SetString(uuid.UUID(v).String())
@@ -112,7 +113,9 @@ func (t fixedLenByteArrayType) AssignValue(dst reflect.Value, src Value) error {
 		return nil
 	}
 
-	return assignChecked(dst, reflect.ValueOf(copyBytes(v)))
+	val := reflect.ValueOf(copyBytes(v))
+	dst.Set(val)
+	return nil
 }
 
 func reflectValueData(v reflect.Value) unsafe.Pointer {

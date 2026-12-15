@@ -66,7 +66,7 @@ func (t floatType) AssignValue(dst reflect.Value, src Value) error {
 	case reflect.Float64:
 		dst.SetFloat(float64(v))
 	default:
-		return assignChecked(dst, reflect.ValueOf(v))
+		dst.Set(reflect.ValueOf(v))
 	}
 	return nil
 }

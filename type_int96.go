@@ -57,7 +57,9 @@ func (t int96Type) EstimateDecodeSize(numValues int, src []byte, enc encoding.En
 }
 
 func (t int96Type) AssignValue(dst reflect.Value, src Value) error {
-	return assignChecked(dst, reflect.ValueOf(src.Int96()))
+	v := src.Int96()
+	dst.Set(reflect.ValueOf(v))
+	return nil
 }
 
 func (t int96Type) ConvertValue(val Value, typ Type) (Value, error) {
