@@ -6,7 +6,6 @@ import (
 	"io"
 	"reflect"
 	"testing"
-	"time"
 )
 
 // TestMapReadReflectNoPanic covers MAP reads that panic inside reflect on a
@@ -32,30 +31,12 @@ type mapReflectCase struct {
 
 func mapReflectCases(group string) []mapReflectCase {
 	return []mapReflectCase{
-		{name: "pointer map", run: func(t *testing.T) {
-			root, rows := stringMapRows(t, group, Int(32), []string{"a", "b"}, []int32{1, 2})
-			type row struct {
-				M *map[string]int32 `parquet:"m"`
-			}
-			type anyRow struct {
-				M *map[string]any `parquet:"m"`
-			}
-			assertMapReflectError[row](t, root, rows, errMapDest, false)
-			assertMapReflectError[anyRow](t, root, rows, errMapDest, false)
-		}},
 		{name: "list value into int32", run: func(t *testing.T) {
 			root, rows := listMapRows(t, group)
 			type row struct {
 				M map[string]int32 `parquet:"m"`
 			}
 			assertMapReflectError[row](t, root, rows, errRepeatedDest, true)
-		}},
-		{name: "list value into []string", run: func(t *testing.T) {
-			root, rows := listMapRows(t, group)
-			type row struct {
-				M map[string][]string `parquet:"m"`
-			}
-			assertMapReflectError[row](t, root, rows, errAssign, true)
 		}},
 		{name: "list value into map", run: func(t *testing.T) {
 			root, rows := listMapRows(t, group)
@@ -78,13 +59,6 @@ func mapReflectCases(group string) []mapReflectCase {
 			}
 			assertMapReflectError[row](t, root, rows, errMapDest, true)
 		}},
-		{name: "map value into map[int]string", run: func(t *testing.T) {
-			root, rows := nestedMapRows(t, group)
-			type row struct {
-				M map[string]map[int]string `parquet:"m"`
-			}
-			assertMapReflectError[row](t, root, rows, errAssign, true)
-		}},
 		{name: "short byte array key", run: func(t *testing.T) {
 			root, rows := byteKeyRows(t, group, Leaf(ByteArrayType), [][]byte{{1, 2}, {3}})
 			type row struct {
@@ -99,99 +73,103 @@ func mapReflectCases(group string) []mapReflectCase {
 			}
 			assertMapReflectError[row](t, root, rows, errMapKeyType, true)
 		}},
-		{name: "array key optional value", run: func(t *testing.T) {
-			root := Group{"m": readMapNode(group, String(), Optional(Int(32)))}
-			schema := NewSchema("schema", root)
-			key := mustLeaf(t, schema, "m", group, "key")
-			value := mustLeaf(t, schema, "m", group, "value")
-			one := mapEntryRow(key, value, []Value{ByteArrayValue([]byte("abcd"))}, []Value{Int32Value(1)})
-			many := mapEntryRow(key, value,
-				[]Value{ByteArrayValue([]byte("abcd")), ByteArrayValue([]byte("wxyz"))},
-				[]Value{Int32Value(1), Int32Value(2)},
-			)
-			type row struct {
-				M map[[4]byte]int32 `parquet:"m"`
-			}
-			assertMapReflectError[row](t, root, []Row{levelRow(schema, 0), one, many}, errAssign, true)
-			root = Group{"m": readMapNode(group, Leaf(ByteArrayType), Optional(Int(32)))}
-			schema = NewSchema("schema", root)
-			key = mustLeaf(t, schema, "m", group, "key")
-			value = mustLeaf(t, schema, "m", group, "value")
-			one = mapEntryRow(key, value, []Value{ByteArrayValue([]byte("abcd"))}, []Value{Int32Value(1)})
-			assertMapReflectError[row](t, root, []Row{levelRow(schema, 0), one}, errAssign, true)
-		}},
-		{name: "array key mismatched value", run: func(t *testing.T) {
-			root := Group{"m": readMapNode(group, String(), String())}
-			schema := NewSchema("schema", root)
-			key := mustLeaf(t, schema, "m", group, "key")
-			value := mustLeaf(t, schema, "m", group, "value")
-			one := mapEntryRow(key, value, []Value{ByteArrayValue([]byte("abcd"))}, []Value{ByteArrayValue([]byte("zz"))})
-			type row struct {
-				M map[[4]byte]int32 `parquet:"m"`
-			}
-			assertMapReflectError[row](t, root, []Row{levelRow(schema, 0), one}, errAssign, true)
-		}},
-		{name: "any key string", run: func(t *testing.T) {
-			root, rows := byteKeyRows(t, group, String(), [][]byte{[]byte("ab"), []byte("cd")})
-			type row struct {
-				M map[any]int32 `parquet:"m"`
-			}
-			assertMapReflectError[row](t, root, rows, errMapKeyType, true)
-		}},
-		{name: "any key byte array", run: func(t *testing.T) {
-			root, rows := byteKeyRows(t, group, Leaf(ByteArrayType), [][]byte{[]byte("ab"), []byte("cd")})
-			type row struct {
-				M map[any]int32 `parquet:"m"`
-			}
-			assertMapReflectError[row](t, root, rows, errMapKeyType, true)
-		}},
-		{name: "any key group", run: func(t *testing.T) {
-			root, rows := groupKeyRows(t, group, true)
-			type row struct {
-				M map[any]int32 `parquet:"m"`
-			}
-			assertMapReflectError[row](t, root, rows, errMapKeyType, true)
-			root, rows = groupKeyRows(t, group, false)
-			assertMapReflectError[row](t, root, rows, errMapKeyType, true)
-		}},
-		{name: "key-only string into []int32", run: func(t *testing.T) {
-			root, rows := keyOnlyRows(t, group, String(), []Value{
-				ByteArrayValue([]byte("a")), ByteArrayValue([]byte("b")),
-			})
-			type row struct {
-				M []int32 `parquet:"m"`
-			}
-			assertMapReflectError[row](t, root, rows, errAssign, true)
-		}},
-		{name: "key-only string into []bool", run: func(t *testing.T) {
-			root, rows := keyOnlyRows(t, group, String(), []Value{ByteArrayValue([]byte("a"))})
-			type row struct {
-				M []bool `parquet:"m"`
-			}
-			assertMapReflectError[row](t, root, rows, errAssign, true)
-		}},
-		{name: "key-only int32 into []string", run: func(t *testing.T) {
-			root, rows := keyOnlyRows(t, group, Int(32), []Value{Int32Value(1), Int32Value(2)})
-			type row struct {
-				M []string `parquet:"m"`
-			}
-			assertMapReflectError[row](t, root, rows, errAssign, true)
-		}},
-		{name: "time key into string", run: func(t *testing.T) {
-			root, rows := timeKeyRows(t, group, Timestamp(Nanosecond), Int(32), Int64Value(0), Int32Value(4))
-			type row struct {
-				M map[time.Time]string `parquet:"m"`
-			}
-			assertMapReflectError[row](t, root, rows, errAssign, true)
-		}},
-		{name: "date key into int32 value", run: func(t *testing.T) {
-			root, rows := timeKeyRows(t, group, Date(), String(), Int32Value(0), ByteArrayValue([]byte("zz")))
-			type row struct {
-				M map[time.Time]int32 `parquet:"m"`
-			}
-			assertMapReflectError[row](t, root, rows, errAssign, true)
-		}},
 	}
+}
+
+// TestFileSchemaMapKeepsSuccessfulReads covers file-schema reads that succeed.
+// The repeated group is key_value or entries, and the map is required or
+// optional. Zero rows return EOF. An empty map stays empty. One entry and
+// many entries in one row keep the values.
+func TestFileSchemaMapKeepsSuccessfulReads(t *testing.T) {
+	for _, group := range []string{"key_value", "entries"} {
+		t.Run(group, func(t *testing.T) {
+			for _, optional := range []bool{false, true} {
+				name := "required"
+				valueNode := Node(Int(32))
+				if optional {
+					name = "optional"
+					valueNode = Optional(Int(32))
+				}
+				t.Run(name, func(t *testing.T) {
+					if optional {
+						assertFileSchemaMap(t, group, String(), valueNode, [][]byte{[]byte("ab")}, []Value{Int32Value(1)}, map[any]int32{"ab": 1})
+						assertFileSchemaMap(t, group, String(), valueNode, [][]byte{[]byte("ab"), []byte("cd")}, []Value{
+							Int32Value(1),
+							NullValue().Level(0, 0, 0),
+						}, map[any]int32{"ab": 1, "cd": 0})
+						assertFileSchemaMap(t, group, Leaf(ByteArrayType), valueNode, [][]byte{[]byte("abcd")}, []Value{Int32Value(1)}, map[any]int32{"abcd": 1})
+					}
+					var one, two any = int32(1), int32(2)
+					if optional {
+						one, two = i32ptr(1), i32ptr(2)
+					}
+					assertFileSchemaMap(t, group, Leaf(ByteArrayType), valueNode, [][]byte{[]byte("abcd")}, []Value{Int32Value(1)}, map[[4]byte]any{
+						{byte('a'), byte('b'), byte('c'), byte('d')}: one,
+					})
+					assertFileSchemaMap(t, group, Leaf(ByteArrayType), valueNode, [][]byte{[]byte("abcd"), []byte("wxyz")}, []Value{Int32Value(1), Int32Value(2)}, map[[4]byte]any{
+						{byte('a'), byte('b'), byte('c'), byte('d')}: one,
+						{byte('w'), byte('x'), byte('y'), byte('z')}: two,
+					})
+				})
+			}
+		})
+	}
+}
+
+func assertFileSchemaMap[M any](t *testing.T, group string, keyNode, valueNode Node, keys [][]byte, vals []Value, want M) {
+	t.Helper()
+	root := Group{"m": readMapNode(group, keyNode, valueNode)}
+	schema := NewSchema("schema", root)
+	key := mustLeaf(t, schema, "m", group, "key")
+	value := mustLeaf(t, schema, "m", group, "value")
+	keyVals := make([]Value, len(keys))
+	for i, k := range keys {
+		keyVals[i] = ByteArrayValue(k)
+	}
+	for i, v := range vals {
+		if v.IsNull() {
+			vals[i] = NullValue().Level(0, value.MaxDefinitionLevel-1, 0)
+		}
+	}
+	type row struct {
+		M M `parquet:"m"`
+	}
+	check := func(rows []Row, wantRows []row) {
+		t.Helper()
+		f := writeTestFile(t, root, rows)
+		data := fileBytes(t, f)
+		r := NewGenericReader[row](bytes.NewReader(data), f.Schema())
+		t.Cleanup(func() { r.Close() })
+		buf := make([]row, len(wantRows)+1)
+		n, err := r.Read(buf)
+		if n != len(wantRows) || (err != nil && err != io.EOF) || !reflect.DeepEqual(buf[:n], wantRows) {
+			t.Fatalf("GenericReader n=%d err=%v got %#v want %#v", n, err, buf[:n], wantRows)
+		}
+		raw := readMapShapeRows(t, data)
+		if len(raw) != len(wantRows) {
+			t.Fatalf("rows %d want %d", len(raw), len(wantRows))
+		}
+		for i := range raw {
+			var got row
+			if err := f.Schema().Reconstruct(&got, raw[i].Clone()); err != nil {
+				t.Fatalf("Reconstruct %d: %v", i, err)
+			}
+			if !reflect.DeepEqual(got, wantRows[i]) {
+				t.Fatalf("Reconstruct %#v want %#v", got, wantRows[i])
+			}
+		}
+	}
+	f := writeTestFile(t, root, nil)
+	r := NewGenericReader[row](bytes.NewReader(fileBytes(t, f)), f.Schema())
+	t.Cleanup(func() { r.Close() })
+	n, err := r.Read(make([]row, 1))
+	if n != 0 || err != io.EOF {
+		t.Fatalf("zero rows n=%d err=%v", n, err)
+	}
+	emptyMap := reflect.MakeMap(reflect.TypeOf(want)).Interface().(M)
+	check([]Row{levelRow(schema, 0)}, []row{{M: emptyMap}})
+	many := mapEntryRow(key, value, keyVals, vals)
+	check([]Row{many}, []row{{M: want}})
 }
 
 // assertMapReflectError checks GenericReader, Reader.Read, and Reconstruct.

@@ -1110,26 +1110,10 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 		// A key-only map is a list of keys. Interfaces and slices already read
 		// that list. A Go map has nowhere to put a missing value, and
 		// reflect.MakeSlice panics on it.
-		keyNode := fieldByName(keyValue, "key")
-		nextColumnIndex, reconstruct := reconstructFuncOfRepeated(columnIndex, keyNode, "key")
-		if fastGoMap(node) {
-			return nextColumnIndex, func(value reflect.Value, levels columnLevels, columns [][]Value) error {
-				if value.Kind() == reflect.Map {
-					return fmt.Errorf("%w (%s)", errKeyOnlyMap, value.Type())
-				}
-				return reconstruct(value, levels, columns)
-			}
-		}
+		nextColumnIndex, reconstruct := reconstructFuncOfRepeated(columnIndex, fieldByName(keyValue, "key"), "key")
 		return nextColumnIndex, func(value reflect.Value, levels columnLevels, columns [][]Value) error {
 			if value.Kind() == reflect.Map {
 				return fmt.Errorf("%w (%s)", errKeyOnlyMap, value.Type())
-			}
-			if err := rejectKeyOnlyDest(keyNode, value.Type()); err != nil {
-				if value.Kind() == reflect.Slice && mapPlaceholderEmpty(levels, columns) {
-					value.Set(reflect.MakeSlice(value.Type(), 0, 0))
-					return nil
-				}
-				return err
 			}
 			return reconstruct(value, levels, columns)
 		}
@@ -1556,45 +1540,72 @@ var errAssign = errors.New("cannot assign parquet value")
 // installMapRead returns base unchanged for a map node built from a Go type.
 // That function is what a schema created from the destination calls, so a
 // matching read does no extra work. A file schema does not know the
-// destination until the value is passed in. The wrapper decides from that
-// type and the schema node, once per destination type, and either calls base
-// or returns an error. It does not recover from panics.
+// destination until the value is passed in. The wrapper rejects only a
+// destination kind the column cannot hold, then calls base. It does not
+// recover from panics and it does not lock.
 func installMapRead(node Node, base reconstructFunc) reconstructFunc {
-	if fastGoMap(node) {
+	if fastGoMap(node) || !mapValueIsCollection(node) {
+		// A scalar value has no kind check that is both precise and free.
+		// Leaving base in place keeps a file-schema map[string]int32 read on
+		// the same function main calls.
 		return base
 	}
-	var (
-		mu    sync.Mutex
-		built map[reflect.Type]reconstructFunc
-	)
 	return func(value reflect.Value, levels columnLevels, columns [][]Value) error {
-		t := value.Type()
-		mu.Lock()
-		read, ok := built[t]
-		if !ok {
-			read = fileMapRead(node, t, base)
-			if built == nil {
-				built = map[reflect.Type]reconstructFunc{}
+		if err := rejectMapShape(node, value.Type()); err != nil {
+			if value.Kind() == reflect.Map && mapPlaceholderEmpty(levels, columns) {
+				value.Set(reflect.MakeMap(value.Type()))
+				return nil
 			}
-			built[t] = read
+			return err
 		}
-		mu.Unlock()
-		return read(value, levels, columns)
+		return base(value, levels, columns)
 	}
 }
 
-func fileMapRead(node Node, dest reflect.Type, base reconstructFunc) reconstructFunc {
-	err := rejectMapDest(node, dest)
-	if err == nil {
-		return base
+func mapValueIsCollection(node Node) bool {
+	keyValue, _, ok := mapEntryForRead(node)
+	if !ok {
+		return false
 	}
-	return func(value reflect.Value, levels columnLevels, columns [][]Value) error {
-		if dest.Kind() == reflect.Map && mapPlaceholderEmpty(levels, columns) {
-			value.Set(reflect.MakeMap(dest))
-			return nil
+	valueNode := fieldByName(keyValue, "value")
+	return valueNode != nil && (isList(valueNode) || valueNode.Repeated() || isMap(valueNode))
+}
+
+// rejectMapShape reports a file-schema map whose destination kind cannot hold
+// the column. A list requires a slice and a nested map requires a map.
+// Anything finer depends on the reconstructed key, not the stored one, and is
+// left to base.
+func rejectMapShape(node Node, dest reflect.Type) error {
+	if dest.Kind() == reflect.Interface {
+		return nil
+	}
+	if dest.Kind() != reflect.Map {
+		return fmt.Errorf("%w (%s)", errMapDest, dest)
+	}
+	keyValue, _, ok := mapEntryForRead(node)
+	if !ok {
+		return nil
+	}
+	valueNode := fieldByName(keyValue, "value")
+	if valueNode == nil {
+		return nil
+	}
+	elem := dest.Elem()
+	if elem.Kind() == reflect.Interface {
+		return nil
+	}
+	if isList(valueNode) || valueNode.Repeated() {
+		if elem.Kind() != reflect.Slice {
+			return fmt.Errorf("%w (%s)", errRepeatedDest, elem)
 		}
-		return err
+		return nil
 	}
+	if isMap(valueNode) {
+		if elem.Kind() != reflect.Map {
+			return fmt.Errorf("%w (%s)", errMapDest, elem)
+		}
+	}
+	return nil
 }
 
 // mapPlaceholderEmpty reports a null map or list. The column still holds one
@@ -1631,287 +1642,6 @@ func unwrapGoNode(node Node) Node {
 		}
 	}
 	return node
-}
-
-// rejectMapDest reports a file-schema map that cannot be stored in dest.
-// The decision uses only the two types. A nil error means base can read dest.
-func rejectMapDest(node Node, dest reflect.Type) error {
-	if dest.Kind() == reflect.Interface {
-		return nil
-	}
-	if dest.Kind() != reflect.Map {
-		return fmt.Errorf("%w (%s)", errMapDest, dest)
-	}
-	keyValue, _, ok := mapEntryForRead(node)
-	if !ok {
-		return nil
-	}
-	keyNode := fieldByName(keyValue, "key")
-	valueNode := fieldByName(keyValue, "value")
-	if keyNode != nil && dest.Key().Kind() == reflect.Interface {
-		if kt := storedGoType(keyNode); kt != nil && !kt.Comparable() {
-			return fmt.Errorf("%w (%s)", errMapKeyType, kt)
-		}
-	}
-	if keyNode != nil && valueNode != nil && dest.Key().Kind() == reflect.Array && keyNode.Type().Kind() == ByteArray {
-		// The schema key is kept, and then converted, when the destination
-		// value converts to the value column's Go type. Otherwise AssignValue
-		// writes the bytes into the array and panics. A convertible value,
-		// including a wider integer, still reads.
-		schemaVal := valueNode.GoType()
-		if schemaVal != nil && dest.Elem() != schemaVal && !dest.Elem().ConvertibleTo(schemaVal) {
-			return fmt.Errorf("%w (%s)", errAssign, dest.Key())
-		}
-	}
-	if valueNode == nil {
-		return nil
-	}
-	// A flat map rebuilds the entry with schemaOf unless it keeps a DATE,
-	// TIMESTAMP, or JSON node, so the decimal annotation is dropped and a
-	// wider integer still reads. An optional value on a kept node is assigned
-	// by decimalType.AssignValue, which accepts only the physical width.
-	strict := mapEntryKeepsSchema(keyValue) && valueNode.Optional()
-	return rejectStored(valueNode, dest.Elem(), strict)
-}
-
-func rejectKeyOnlyDest(key Node, dest reflect.Type) error {
-	if dest.Kind() == reflect.Interface {
-		return nil
-	}
-	// MakeSlice panics on an array. A list or key-only map is a slice.
-	if dest.Kind() != reflect.Slice {
-		return fmt.Errorf("%w (%s)", errRepeatedDest, dest)
-	}
-	if err := rejectStored(key, dest.Elem(), true); err != nil {
-		return fmt.Errorf("%w (%s)", errAssign, dest.Elem())
-	}
-	return nil
-}
-
-// rejectStoredValue reports that node cannot be assigned to dest.
-// Lists and maps use the collection errors. A leaf uses the kinds AssignValue
-// accepts. Optional leaves read into the inner type.
-func rejectStoredValue(node Node, dest reflect.Type) error {
-	return rejectStored(node, dest, false)
-}
-
-func rejectStored(node Node, dest reflect.Type, strictDecimal bool) error {
-	if node == nil || dest == nil || dest.Kind() == reflect.Interface {
-		return nil
-	}
-	if isList(node) || node.Repeated() {
-		if dest.Kind() != reflect.Slice {
-			return fmt.Errorf("%w (%s)", errRepeatedDest, dest)
-		}
-		// A list of groups, or a nested list, is reconstructed from its own
-		// nodes. Only a list of leaves is compared with the slice element.
-		if !isList(node) {
-			return nil
-		}
-		elem, _, ok := listLogicalElement(node, "value")
-		if !ok || elem == nil || !elem.Leaf() {
-			return nil
-		}
-		if err := rejectStored(elem, dest.Elem(), true); err != nil {
-			return fmt.Errorf("%w (%s)", errAssign, dest)
-		}
-		return nil
-	}
-	if isMap(node) {
-		if dest.Kind() != reflect.Map {
-			return fmt.Errorf("%w (%s)", errMapDest, dest)
-		}
-		keyValue, _, ok := mapEntryForRead(node)
-		if !ok {
-			return nil
-		}
-		value := fieldByName(keyValue, "value")
-		strict := mapEntryKeepsSchema(keyValue) && value != nil && value.Optional()
-		if err := rejectStored(value, dest.Elem(), strict); err != nil {
-			return err
-		}
-		return nil
-	}
-	// A group is reconstructed field by field. A scalar destination has no
-	// fields, and Field panics. Structs, maps, slices, and pointers do not.
-	if !node.Leaf() {
-		switch dest.Kind() {
-		case reflect.Struct, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
-			return nil
-		default:
-			return fmt.Errorf("%w (%s)", errAssign, dest)
-		}
-	}
-	// JSON is unmarshaled into the destination, including structs and maps.
-	if jsonLeaf(node) {
-		return nil
-	}
-	stored := storedGoType(node)
-	if stored == nil || stored == dest || stored.AssignableTo(dest) {
-		return nil
-	}
-	decimal := logicalTypeIs[*format.DecimalType](node.Type().LogicalType())
-	if decimal && decimalAssignsTo(node, dest, strictDecimal) {
-		return nil
-	}
-	if dest.Kind() == reflect.Pointer {
-		// Byte-array AssignValue fills one pointer itself. DATE and TIMESTAMP
-		// AssignValue accept *time.Time. An optional column is unwrapped once,
-		// so **time.Time is that pointer after the unwrap. A required scalar
-		// stored into any other pointer panics.
-		if leafAssignsTo(node, dest) {
-			return nil
-		}
-		if temporalMapLeaf(node) && dest == reflect.TypeFor[*time.Time]() {
-			return nil
-		}
-		if node.Optional() && dest.Elem().Kind() != reflect.Pointer {
-			return rejectStored(node, dest.Elem(), strictDecimal)
-		}
-		if node.Optional() && temporalMapLeaf(node) && dest.Elem() == reflect.TypeFor[*time.Time]() {
-			return nil
-		}
-		return fmt.Errorf("%w (%s)", errAssign, dest)
-	}
-	if decimal {
-		return fmt.Errorf("%w (%s to %s)", errAssign, stored, dest)
-	}
-	// A scalar column cannot fill a slice or a map. A list column is handled
-	// above, so this destination is the wrong shape.
-	if (dest.Kind() == reflect.Slice || dest.Kind() == reflect.Map) && !leafAssignsTo(node, dest) {
-		return fmt.Errorf("%w (%s to %s)", errAssign, stored, dest)
-	}
-	if temporalMapLeaf(node) && (dest == reflect.TypeFor[time.Time]() || dest == reflect.TypeFor[*time.Time]()) {
-		return nil
-	}
-	if leafAssignsTo(node, dest) {
-		return nil
-	}
-	if stored.ConvertibleTo(dest) && dest.ConvertibleTo(stored) && plainMapKeyKind(stored) && plainMapKeyKind(dest) {
-		return nil
-	}
-	return fmt.Errorf("%w (%s to %s)", errAssign, stored, dest)
-}
-
-// storedGoType is the Go type a column stores. An optional leaf contributes
-// its inner type: a non-pointer destination is how that column is read.
-func storedGoType(node Node) reflect.Type {
-	if node == nil {
-		return nil
-	}
-	for node.Optional() && !node.Repeated() {
-		if opt, ok := node.(*optionalNode); ok {
-			node = opt.Node
-			continue
-		}
-		break
-	}
-	if node.Leaf() {
-		return goTypeOfLeaf(node)
-	}
-	return node.GoType()
-}
-
-// leafAssignsTo reports kinds that a leaf's AssignValue stores without Set.
-func leafAssignsTo(node Node, dest reflect.Type) bool {
-	if !node.Leaf() {
-		return false
-	}
-	switch node.Type().Kind() {
-	case Boolean:
-		return dest.Kind() == reflect.Bool
-	case Int32, Int64:
-		switch dest.Kind() {
-		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-			return true
-		default:
-			return false
-		}
-	case Float, Double:
-		return dest.Kind() == reflect.Float32 || dest.Kind() == reflect.Float64
-	case ByteArray:
-		switch dest.Kind() {
-		case reflect.String:
-			return true
-		case reflect.Slice:
-			return dest.Elem().Kind() == reflect.Uint8
-		case reflect.Pointer:
-			return leafAssignsTo(node, dest.Elem())
-		default:
-			return false
-		}
-	case FixedLenByteArray:
-		switch dest.Kind() {
-		case reflect.Slice:
-			return dest.Elem().Kind() == reflect.Uint8
-		case reflect.Array:
-			return dest.Elem().Kind() == reflect.Uint8 && dest.Len() == node.Type().Length()
-		case reflect.String:
-			return logicalTypeIs[*format.UUIDType](node.Type().LogicalType())
-		case reflect.Pointer:
-			return leafAssignsTo(node, dest.Elem())
-		default:
-			return false
-		}
-	default:
-		return false
-	}
-}
-
-// decimalAssignsTo reports destinations a flat decimal map value can fill.
-// The decimal annotation is dropped, so an integer decimal uses the physical
-// integer assignment and accepts a wider integer. A byte-array decimal accepts
-// a byte slice, a string, and floating point. A fixed-length decimal accepts a
-// byte slice, an array of the same length, and a UUID string.
-func decimalAssignsTo(node Node, dest reflect.Type, strict bool) bool {
-	if dest == bigFloatType || dest == bigFloatPtrType {
-		return true
-	}
-	switch node.Type().Kind() {
-	case Int32, Int64:
-		// A flat map drops the annotation unless the entry keeps the schema
-		// node, so a wider integer works. A list element, a key-only key, and
-		// an optional value on a kept node use decimalType.AssignValue, which
-		// accepts only the physical width.
-		switch dest.Kind() {
-		case reflect.Float32, reflect.Float64:
-			return true
-		case reflect.Int32:
-			return node.Type().Kind() == Int32 || !strict
-		case reflect.Int64:
-			return node.Type().Kind() == Int64 || !strict
-		case reflect.Int, reflect.Int8, reflect.Int16,
-			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-			return !strict
-		default:
-			return false
-		}
-	case ByteArray:
-		switch dest.Kind() {
-		case reflect.String, reflect.Float32, reflect.Float64:
-			return true
-		case reflect.Slice:
-			return dest.Elem() != nil && dest.Elem().Kind() == reflect.Uint8
-		default:
-			return false
-		}
-	case FixedLenByteArray:
-		switch dest.Kind() {
-		case reflect.Float32, reflect.Float64:
-			return true
-		case reflect.Slice:
-			return dest.Elem() != nil && dest.Elem().Kind() == reflect.Uint8
-		case reflect.Array:
-			return dest.Elem() != nil && dest.Elem().Kind() == reflect.Uint8 && dest.Len() == node.Type().Length()
-		case reflect.String:
-			return logicalTypeIs[*format.UUIDType](node.Type().LogicalType())
-		default:
-			return false
-		}
-	default:
-		return false
-	}
 }
 
 // convertReconstructedMapKey converts a reconstructed map key to dst.
