@@ -1469,10 +1469,10 @@ message AddressBook {
 }
 
 
-Row group 0:  count: 2  391.00 B records  start: 4  total(compressed): 782 B total(uncompressed):705 B
+Row group 0:  count: 2  390.50 B records  start: 4  total(compressed): 781 B total(uncompressed):705 B
 --------------------------------------------------------------------------------
                       type      encodings count     avg size   nulls   min / max
-owner                 BINARY    Z         2         72.00 B    0       "A. Nonymous" / "Julien Le Dem"
+owner                 BINARY    Z         2         71.50 B    0       "A. Nonymous" / "Julien Le Dem"
 ownerPhoneNumbers     BINARY    G         3         81.67 B    1       "555 123 4567" / "555 666 1337"
 contacts.name         BINARY    _         3         71.33 B    1       "Chris Aniszczyk" / "Dmitriy Ryaboy"
 contacts.phoneNumber  BINARY    Z         3         59.67 B    2       "555 987 6543" / "555 987 6543"
@@ -1548,10 +1548,10 @@ message AddressBook {
 }
 
 
-Row group 0:  count: 2  384.50 B records  start: 4  total(compressed): 769 B total(uncompressed):692 B
+Row group 0:  count: 2  384.00 B records  start: 4  total(compressed): 768 B total(uncompressed):692 B
 --------------------------------------------------------------------------------
                       type      encodings count     avg size   nulls   min / max
-owner                 BINARY    Z         2         74.50 B    0       "A. Nonymous" / "Julien Le Dem"
+owner                 BINARY    Z         2         74.00 B    0       "A. Nonymous" / "Julien Le Dem"
 ownerPhoneNumbers     BINARY    G         3         79.33 B    1       "555 123 4567" / "555 666 1337"
 contacts.name         BINARY    _         3         69.33 B    1       "Chris Aniszczyk" / "Dmitriy Ryaboy"
 contacts.phoneNumber  BINARY    Z         3         58.00 B    2       "555 987 6543" / "555 987 6543"

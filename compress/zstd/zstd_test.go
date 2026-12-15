@@ -2,7 +2,9 @@ package zstd_test
 
 import (
 	"bytes"
+	"encoding/hex"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"runtime"
 	"sync"
@@ -154,5 +156,80 @@ func BenchmarkCodecCold(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func makeRandomBytes(n int) []byte {
+	out := make([]byte, n)
+	_, _ = rand.NewChaCha8([32]byte{}).Read(out)
+	return out
+}
+
+func makeHexBytes(n int) []byte {
+	raw := makeRandomBytes(n / 2)
+	out := make([]byte, len(raw)*2)
+	hex.Encode(out, raw)
+	return out
+}
+
+func TestCodecAllLitEntropyCompression(t *testing.T) {
+	src := makeHexBytes(128 << 10)
+	for _, level := range []zstd.Level{zstd.SpeedFastest, zstd.SpeedDefault} {
+		t.Run(fmt.Sprint(level), func(t *testing.T) {
+			c := &zstd.Codec{Level: level}
+			encoded, err := c.Encode(nil, src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// 16-symbol lowercase hex compresses to ~4 bits/byte with Huffman coding.
+			if maxSize := len(src) * 60 / 100; len(encoded) >= maxSize {
+				t.Fatalf("expected all-literal entropy compression (< %d bytes), got %d bytes from %d", maxSize, len(encoded), len(src))
+			}
+			decoded, err := c.Decode(nil, encoded)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(decoded, src) {
+				t.Fatal("decoded data differs from input")
+			}
+		})
+	}
+}
+
+func BenchmarkCodecEncode(b *testing.B) {
+	html, err := os.ReadFile("../testdata/html.txt")
+	if err != nil {
+		b.Fatal(err)
+	}
+	inputs := []struct {
+		name string
+		data []byte
+	}{
+		{name: "hex128k", data: makeHexBytes(128 << 10)},
+		{name: "html", data: html},
+		{name: "random128k", data: makeRandomBytes(128 << 10)},
+	}
+	levels := []zstd.Level{zstd.SpeedFastest, zstd.SpeedDefault}
+
+	for _, in := range inputs {
+		for _, level := range levels {
+			b.Run(fmt.Sprintf("%s/%s", in.name, level), func(b *testing.B) {
+				c := &zstd.Codec{Level: level}
+				dst, err := c.Encode(nil, in.data)
+				if err != nil {
+					b.Fatal(err)
+				}
+				compressedLen := float64(len(dst))
+				b.SetBytes(int64(len(in.data)))
+				b.ReportAllocs()
+				for b.Loop() {
+					dst, err = c.Encode(dst[:0], in.data)
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+				b.ReportMetric(compressedLen, "compressed-bytes/op")
+			})
+		}
 	}
 }
