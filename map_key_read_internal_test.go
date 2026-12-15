@@ -1,0 +1,767 @@
+package parquet
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"reflect"
+	"testing"
+)
+
+// TestReadMapStringAnyUnchanged locks the map[string]any values produced for
+// keys that already read. Boolean, floating-point, and group keys are covered
+// separately: those reads panic on the revision this test was added against.
+func TestReadMapStringAnyUnchanged(t *testing.T) {
+	for _, group := range []string{"key_value", "entries"} {
+		t.Run(group, func(t *testing.T) {
+			t.Run("string", func(t *testing.T) {
+				root := Group{"m": readMapNode(group, String(), Int(32))}
+				schema := NewSchema("schema", root)
+				key := mustLeaf(t, schema, "m", group, "key")
+				value := mustLeaf(t, schema, "m", group, "value")
+				one := mapEntryRow(key, value,
+					[]Value{ByteArrayValue([]byte("ab"))},
+					[]Value{Int32Value(10)},
+				)
+				many := mapEntryRow(key, value,
+					[]Value{
+						ByteArrayValue([]byte("ab")),
+						ByteArrayValue([]byte("A")),
+						ByteArrayValue([]byte("")),
+						ByteArrayValue([]byte{0xff, 0x00}),
+					},
+					[]Value{Int32Value(1), Int32Value(2), Int32Value(3), Int32Value(4)},
+				)
+				wantMany := []any{
+					map[string]any{"m": map[string]any{}},
+					map[string]any{"m": map[string]any{"ab": int32(10)}},
+					map[string]any{"m": map[string]any{
+						"ab": int32(1), "A": int32(2), "": int32(3), "\xff\x00": int32(4),
+					}},
+				}
+				assertAnyMaps(t, root, nil, nil)
+				assertAnyMaps(t, root, []Row{levelRow(schema, 0), one, many}, wantMany)
+			})
+
+			t.Run("int32", func(t *testing.T) {
+				root := Group{"m": readMapNode(group, Int(32), Int(32))}
+				schema := NewSchema("schema", root)
+				key := mustLeaf(t, schema, "m", group, "key")
+				value := mustLeaf(t, schema, "m", group, "value")
+				one := mapEntryRow(key, value,
+					[]Value{Int32Value(0)},
+					[]Value{Int32Value(10)},
+				)
+				many := mapEntryRow(key, value,
+					[]Value{Int32Value(0), Int32Value(65), Int32Value(-1), Int32Value(1114112), Int32Value(1114113)},
+					[]Value{Int32Value(1), Int32Value(2), Int32Value(3), Int32Value(4), Int32Value(5)},
+				)
+				want := []any{
+					map[string]any{"m": map[string]any{}},
+					map[string]any{"m": map[string]any{"0": int32(10)}},
+					map[string]any{"m": map[string]any{
+						"0": int32(1), "65": int32(2), "-1": int32(3), "1114112": int32(4), "1114113": int32(5),
+					}},
+				}
+				assertAnyMaps(t, root, nil, nil)
+				assertAnyMaps(t, root, []Row{levelRow(schema, 0), one, many}, want)
+			})
+
+			t.Run("int64", func(t *testing.T) {
+				root := Group{"m": readMapNode(group, Int(64), Int(64))}
+				schema := NewSchema("schema", root)
+				key := mustLeaf(t, schema, "m", group, "key")
+				value := mustLeaf(t, schema, "m", group, "value")
+				many := mapEntryRow(key, value,
+					[]Value{Int64Value(0), Int64Value(math.MinInt64), Int64Value(math.MaxInt64)},
+					[]Value{Int64Value(1), Int64Value(2), Int64Value(3)},
+				)
+				want := []any{
+					map[string]any{"m": map[string]any{}},
+					map[string]any{"m": map[string]any{
+						"0": int64(1), "-9223372036854775808": int64(2), "9223372036854775807": int64(3),
+					}},
+				}
+				assertAnyMaps(t, root, []Row{levelRow(schema, 0), many}, want)
+			})
+
+			t.Run("optional", func(t *testing.T) {
+				root := Group{"m": Optional(readMapNode(group, String(), Optional(Int(32))))}
+				schema := NewSchema("schema", root)
+				key := mustLeaf(t, schema, "m", group, "key")
+				value := mustLeaf(t, schema, "m", group, "value")
+				if key.MaxDefinitionLevel != 2 || value.MaxDefinitionLevel != 3 {
+					t.Fatalf("levels key=%d value=%d, want 2 and 3", key.MaxDefinitionLevel, value.MaxDefinitionLevel)
+				}
+				present := Row{
+					ByteArrayValue([]byte("a")).Level(0, key.MaxDefinitionLevel, key.ColumnIndex),
+					ByteArrayValue([]byte("b")).Level(1, key.MaxDefinitionLevel, key.ColumnIndex),
+					Int32Value(1).Level(0, value.MaxDefinitionLevel, value.ColumnIndex),
+					NullValue().Level(1, value.MaxDefinitionLevel-1, value.ColumnIndex),
+				}
+				want := []any{
+					map[string]any{"m": nil},
+					map[string]any{"m": map[string]any{}},
+					map[string]any{"m": map[string]any{"a": i32ptr(1), "b": (*int32)(nil)}},
+				}
+				assertAnyMaps(t, root, nil, nil)
+				assertAnyMaps(t, root, []Row{levelRow(schema, 0), levelRow(schema, 1), present}, want)
+			})
+
+			t.Run("date", func(t *testing.T) {
+				// DATE keys are int32 days. The string form is Go's integer
+				// conversion, not the day count: 65 is "A", and 1114112 collapses
+				// with 1114113.
+				root := Group{"m": readMapNode(group, Date(), Int(32))}
+				schema := NewSchema("schema", root)
+				key := mustLeaf(t, schema, "m", group, "key")
+				value := mustLeaf(t, schema, "m", group, "value")
+				many := mapEntryRow(key, value,
+					[]Value{Int32Value(0), Int32Value(65), Int32Value(1114112), Int32Value(1114113)},
+					[]Value{Int32Value(1), Int32Value(2), Int32Value(3), Int32Value(4)},
+				)
+				want := []any{
+					map[string]any{"m": map[string]any{
+						"\x00": int32(1), "A": int32(2), "\uFFFD": int32(4),
+					}},
+				}
+				assertAnyMaps(t, root, []Row{many}, want)
+			})
+
+			t.Run("byte array", func(t *testing.T) {
+				root := Group{"m": readMapNode(group, Leaf(ByteArrayType), Int(32))}
+				schema := NewSchema("schema", root)
+				key := mustLeaf(t, schema, "m", group, "key")
+				value := mustLeaf(t, schema, "m", group, "value")
+				many := mapEntryRow(key, value,
+					[]Value{ByteArrayValue([]byte("ab")), ByteArrayValue([]byte{0xff, 0x00}), ByteArrayValue([]byte{})},
+					[]Value{Int32Value(1), Int32Value(2), Int32Value(3)},
+				)
+				want := []any{
+					map[string]any{"m": map[string]any{"ab": int32(1), "\xff\x00": int32(2), "": int32(3)}},
+				}
+				assertAnyMaps(t, root, []Row{many}, want)
+			})
+		})
+	}
+}
+
+// TestReadKeyOnlyMapListUnchanged locks the list of keys a key-only MAP already
+// produces. A Go map field is not in this set: that read panics.
+func TestReadKeyOnlyMapListUnchanged(t *testing.T) {
+	for _, group := range []string{"key_value", "entries"} {
+		for _, optional := range []bool{false, true} {
+			name := group
+			if optional {
+				name += "/optional"
+			}
+			t.Run(name, func(t *testing.T) {
+				node := readMapNode(group, Int(32), nil)
+				if optional {
+					node = Optional(node)
+				}
+				root := Group{"m": node}
+				schema := NewSchema("schema", root)
+				key := mustLeaf(t, schema, "m", group, "key")
+				rows := []Row{levelRow(schema, 0)}
+				want := []any{map[string]any{"m": []any{}}}
+				if optional {
+					rows = []Row{levelRow(schema, 0), levelRow(schema, 1)}
+					want = []any{
+						map[string]any{"m": nil},
+						map[string]any{"m": []any{}},
+					}
+				}
+				one := Row{Int32Value(1).Level(0, key.MaxDefinitionLevel, key.ColumnIndex)}
+				many := Row{
+					Int32Value(4).Level(0, key.MaxDefinitionLevel, key.ColumnIndex),
+					Int32Value(5).Level(1, key.MaxDefinitionLevel, key.ColumnIndex),
+					Int32Value(6).Level(1, key.MaxDefinitionLevel, key.ColumnIndex),
+				}
+				rows = append(rows, one, many)
+				want = append(want,
+					map[string]any{"m": []any{int32(1)}},
+					map[string]any{"m": []any{int32(4), int32(5), int32(6)}},
+				)
+				assertAnyMaps(t, root, nil, nil)
+				assertAnyMaps(t, root, rows, want)
+
+				f := writeTestFile(t, root, rows)
+				type sliceRow struct {
+					M []int32 `parquet:"m"`
+				}
+				got := readWithFileSchema[sliceRow](t, f)
+				for i, row := range want {
+					keys, _ := row.(map[string]any)["m"].([]any)
+					var sliceWant []int32
+					if row.(map[string]any)["m"] != nil {
+						sliceWant = make([]int32, len(keys))
+						for j, k := range keys {
+							sliceWant[j] = k.(int32)
+						}
+					}
+					if !reflect.DeepEqual(got[i].M, sliceWant) {
+						t.Errorf("row %d []int32 = %#v, want %#v", i, got[i].M, sliceWant)
+					}
+				}
+				type anyField struct {
+					M any `parquet:"m"`
+				}
+				anyGot := readWithFileSchema[anyField](t, f)
+				for i := range anyGot {
+					if !reflect.DeepEqual(anyGot[i].M, want[i].(map[string]any)["m"]) {
+						t.Errorf("row %d any field = %#v, want %#v", i, anyGot[i].M, want[i].(map[string]any)["m"])
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestReadScalarMapKeyAsString(t *testing.T) {
+	nan32 := math.Float32frombits(0x7f800001)
+	tests := []struct {
+		name string
+		key  Node
+		keys func(leaf LeafColumn) []Value
+		want map[string]any
+	}{
+		{
+			name: "bool",
+			key:  Leaf(BooleanType),
+			keys: func(leaf LeafColumn) []Value {
+				return []Value{BooleanValue(false), BooleanValue(true)}
+			},
+			want: map[string]any{"false": int32(1), "true": int32(2)},
+		},
+		{
+			name: "float",
+			key:  Leaf(FloatType),
+			keys: func(leaf LeafColumn) []Value {
+				return []Value{
+					FloatValue(0),
+					FloatValue(float32(math.Copysign(0, -1))),
+					FloatValue(1.5),
+					FloatValue(float32(math.NaN())),
+					FloatValue(nan32),
+					FloatValue(float32(math.Inf(1))),
+					FloatValue(float32(math.Inf(-1))),
+					FloatValue(1.000001),
+					FloatValue(float32(math.SmallestNonzeroFloat32)),
+					FloatValue(float32(math.MaxFloat32)),
+				}
+			},
+			want: map[string]any{
+				"0":             int32(1),
+				"-0":            int32(2),
+				"1.5":           int32(3),
+				"NaN":           int32(5),
+				"+Inf":          int32(6),
+				"-Inf":          int32(7),
+				"1.000001":      int32(8),
+				"1e-45":         int32(9),
+				"3.4028235e+38": int32(10),
+			},
+		},
+		{
+			name: "double",
+			key:  Leaf(DoubleType),
+			keys: func(leaf LeafColumn) []Value {
+				return []Value{
+					DoubleValue(0),
+					DoubleValue(math.Copysign(0, -1)),
+					DoubleValue(1.5),
+					DoubleValue(math.NaN()),
+					DoubleValue(math.Float64frombits(0x7ff0000000000001)),
+					DoubleValue(math.Inf(1)),
+					DoubleValue(math.Inf(-1)),
+					DoubleValue(math.SmallestNonzeroFloat64),
+					DoubleValue(math.MaxFloat64),
+				}
+			},
+			want: map[string]any{
+				"0":                       int32(1),
+				"-0":                      int32(2),
+				"1.5":                     int32(3),
+				"NaN":                     int32(5),
+				"+Inf":                    int32(6),
+				"-Inf":                    int32(7),
+				"5e-324":                  int32(8),
+				"1.7976931348623157e+308": int32(9),
+			},
+		},
+	}
+
+	for _, group := range []string{"key_value", "entries"} {
+		for _, test := range tests {
+			t.Run(group+"/"+test.name, func(t *testing.T) {
+				for _, optional := range []bool{false, true} {
+					t.Run(fmt.Sprintf("optional=%t", optional), func(t *testing.T) {
+						node := readMapNode(group, test.key, Int(32))
+						if optional {
+							node = Optional(node)
+						}
+						root := Group{"m": node}
+						schema := NewSchema("schema", root)
+						key := mustLeaf(t, schema, "m", group, "key")
+						value := mustLeaf(t, schema, "m", group, "value")
+						keys := test.keys(key)
+						vals := make([]Value, len(keys))
+						for i := range vals {
+							vals[i] = Int32Value(int32(i + 1))
+						}
+						present := mapEntryRow(key, value, keys, vals)
+						one := mapEntryRow(key, value, keys[:1], vals[:1])
+						oneWant := map[string]any{}
+						for k, v := range test.want {
+							if v.(int32) == 1 {
+								oneWant[k] = v
+							}
+						}
+						rows := []Row{levelRow(schema, 0), one, present}
+						want := []any{
+							map[string]any{"m": map[string]any{}},
+							map[string]any{"m": oneWant},
+							map[string]any{"m": test.want},
+						}
+						if optional {
+							rows = append([]Row{levelRow(schema, 0), levelRow(schema, 1)}, rows[1:]...)
+							want = append([]any{
+								map[string]any{"m": nil},
+								map[string]any{"m": map[string]any{}},
+							}, want[1:]...)
+						}
+						assertAnyMaps(t, root, nil, nil)
+						assertAnyMaps(t, root, rows, want)
+
+						f := writeTestFile(t, root, rows[len(rows)-1:])
+						type plain struct {
+							M map[string]int32 `parquet:"m"`
+						}
+						got := readWithFileSchema[plain](t, f)
+						if len(got) != 1 || !reflect.DeepEqual(got[0].M, int32Map(test.want)) {
+							t.Fatalf("map[string]int32 = %#v, want %#v", got, int32Map(test.want))
+						}
+						type named struct {
+							M map[mapKeyString]int32 `parquet:"m"`
+						}
+						namedGot := readWithFileSchema[named](t, f)
+						if len(namedGot) != 1 || !reflect.DeepEqual(namedGot[0].M, namedMap(test.want)) {
+							t.Fatalf("named string key = %#v, want %#v", namedGot, namedMap(test.want))
+						}
+					})
+				}
+			})
+		}
+	}
+}
+
+func TestReadGroupMapKey(t *testing.T) {
+	keyNode := Group{"a": Int(32), "b": String()}
+	for _, group := range []string{"key_value", "entries"} {
+		t.Run(group, func(t *testing.T) {
+			root := Group{"m": readMapNode(group, keyNode, Int(32))}
+			schema := NewSchema("schema", root)
+			a := mustLeaf(t, schema, "m", group, "key", "a")
+			b := mustLeaf(t, schema, "m", group, "key", "b")
+			value := mustLeaf(t, schema, "m", group, "value")
+			empty := levelRow(schema, 0)
+			one := Row{
+				Int32Value(1).Level(0, a.MaxDefinitionLevel, a.ColumnIndex),
+				ByteArrayValue([]byte("x")).Level(0, b.MaxDefinitionLevel, b.ColumnIndex),
+				Int32Value(7).Level(0, value.MaxDefinitionLevel, value.ColumnIndex),
+			}
+			many := Row{
+				Int32Value(1).Level(0, a.MaxDefinitionLevel, a.ColumnIndex),
+				Int32Value(2).Level(1, a.MaxDefinitionLevel, a.ColumnIndex),
+				ByteArrayValue([]byte("a b")).Level(0, b.MaxDefinitionLevel, b.ColumnIndex),
+				ByteArrayValue([]byte("a")).Level(1, b.MaxDefinitionLevel, b.ColumnIndex),
+				Int32Value(8).Level(0, value.MaxDefinitionLevel, value.ColumnIndex),
+				Int32Value(9).Level(1, value.MaxDefinitionLevel, value.ColumnIndex),
+			}
+			assertAnyMaps(t, root, nil, nil)
+			assertAnyMaps(t, root, []Row{empty}, []any{map[string]any{"m": map[string]any{}}})
+			assertMapKeyError(t, root, []Row{one}, errMapKeyString)
+			assertMapKeyError(t, root, []Row{many}, errMapKeyString)
+			// A row that has no keys still reads when a later row does not.
+			assertMapKeyError(t, root, []Row{empty, one}, errMapKeyString)
+
+			opt := Group{"m": Optional(readMapNode(group, keyNode, Int(32)))}
+			optSchema := NewSchema("schema", opt)
+			assertAnyMaps(t, opt, []Row{levelRow(optSchema, 0)}, []any{map[string]any{"m": nil}})
+			assertAnyMaps(t, opt, []Row{levelRow(optSchema, 1)}, []any{map[string]any{"m": map[string]any{}}})
+		})
+	}
+}
+
+func TestReadKeyOnlyMapIntoGoMap(t *testing.T) {
+	for _, group := range []string{"key_value", "entries"} {
+		t.Run(group, func(t *testing.T) {
+			for _, optional := range []bool{false, true} {
+				t.Run(fmt.Sprintf("optional=%t", optional), func(t *testing.T) {
+					node := readMapNode(group, Int(32), nil)
+					if optional {
+						node = Optional(node)
+					}
+					root := Group{"m": node}
+					schema := NewSchema("schema", root)
+					key := mustLeaf(t, schema, "m", group, "key")
+					type mapRow struct {
+						M map[int32]int32 `parquet:"m"`
+					}
+					type anyMapRow struct {
+						M map[string]any `parquet:"m"`
+					}
+
+					if optional {
+						// A null map never reaches the key-only reconstructor, so the
+						// Go map stays nil instead of becoming an error.
+						f := writeTestFile(t, root, []Row{levelRow(schema, 0)})
+						got := readWithFileSchema[mapRow](t, f)
+						if len(got) != 1 || got[0].M != nil {
+							t.Fatalf("null optional map = %#v, want nil", got)
+						}
+						anyGot := readWithFileSchema[anyMapRow](t, f)
+						if len(anyGot) != 1 || anyGot[0].M != nil {
+							t.Fatalf("null optional map[string]any = %#v, want nil", anyGot)
+						}
+					}
+
+					present := []Row{{Int32Value(1).Level(0, key.MaxDefinitionLevel, key.ColumnIndex)}}
+					empty := []Row{levelRow(schema, 0)}
+					if optional {
+						empty = []Row{levelRow(schema, 1)}
+					}
+					many := []Row{{
+						Int32Value(4).Level(0, key.MaxDefinitionLevel, key.ColumnIndex),
+						Int32Value(5).Level(1, key.MaxDefinitionLevel, key.ColumnIndex),
+						Int32Value(6).Level(1, key.MaxDefinitionLevel, key.ColumnIndex),
+					}}
+					for _, rows := range [][]Row{empty, present, many} {
+						assertKeyOnlyMapError[mapRow](t, root, rows)
+						assertKeyOnlyMapError[anyMapRow](t, root, rows)
+					}
+					// Zero rows never reconstruct, so a Go map field is left alone.
+					f := writeTestFile(t, root, nil)
+					r := NewGenericReader[mapRow](bytes.NewReader(fileBytes(t, f)), f.Schema())
+					t.Cleanup(func() { r.Close() })
+					n, err := r.Read(make([]mapRow, 1))
+					if n != 0 || !errors.Is(err, io.EOF) {
+						t.Fatalf("zero rows n=%d err=%v", n, err)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestTypedMapKeyRoundTrip(t *testing.T) {
+	type boolRow struct {
+		M map[bool]int32 `parquet:"m"`
+	}
+	boolRows := []boolRow{
+		{},
+		{M: map[bool]int32{}},
+		{M: map[bool]int32{true: 1}},
+		{M: map[bool]int32{false: 1, true: 2}},
+	}
+	assertRoundTrip(t, boolRows, []boolRow{
+		{M: map[bool]int32{}},
+		{M: map[bool]int32{}},
+		{M: map[bool]int32{true: 1}},
+		{M: map[bool]int32{false: 1, true: 2}},
+	})
+
+	type optBool struct {
+		M map[bool]int32 `parquet:"m,optional"`
+	}
+	assertRoundTrip(t, []optBool{
+		{},
+		{M: map[bool]int32{}},
+		{M: map[bool]int32{false: 0}},
+		{M: map[bool]int32{true: 1, false: 2}},
+	}, []optBool{
+		{},
+		{M: map[bool]int32{}},
+		{M: map[bool]int32{false: 0}},
+		{M: map[bool]int32{true: 1, false: 2}},
+	})
+
+	type f32Row struct {
+		M map[float32]int32 `parquet:"m"`
+	}
+	assertRoundTrip(t, []f32Row{
+		{},
+		{M: map[float32]int32{}},
+		{M: map[float32]int32{1.5: 1}},
+		{M: map[float32]int32{1.5: 1, 2: 2}},
+	}, []f32Row{
+		{M: map[float32]int32{}},
+		{M: map[float32]int32{}},
+		{M: map[float32]int32{1.5: 1}},
+		{M: map[float32]int32{1.5: 1, 2: 2}},
+	})
+
+	type f64Row struct {
+		M map[float64]int32 `parquet:"m"`
+	}
+	assertRoundTrip(t, []f64Row{
+		{},
+		{M: map[float64]int32{1.5: 1, -2.5: 2}},
+	}, []f64Row{
+		{M: map[float64]int32{}},
+		{M: map[float64]int32{1.5: 1, -2.5: 2}},
+	})
+
+	type gk struct {
+		A int32  `parquet:"a"`
+		B string `parquet:"b"`
+	}
+	type gRow struct {
+		M map[gk]int32 `parquet:"m"`
+	}
+	assertRoundTrip(t, []gRow{
+		{},
+		{M: map[gk]int32{}},
+		{M: map[gk]int32{{A: 1, B: "x"}: 7}},
+		{M: map[gk]int32{{A: 1, B: "a b"}: 8, {A: 2, B: "a"}: 9}},
+	}, []gRow{
+		{M: map[gk]int32{}},
+		{M: map[gk]int32{}},
+		{M: map[gk]int32{{A: 1, B: "x"}: 7}},
+		{M: map[gk]int32{{A: 1, B: "a b"}: 8, {A: 2, B: "a"}: 9}},
+	})
+}
+
+type mapKeyString string
+
+func readMapNode(group string, key, value Node) Node {
+	fields := Group{"key": Required(key)}
+	if value != nil {
+		fields["value"] = value
+	}
+	return mapNode{Group{group: Repeated(fields)}}
+}
+
+func levelRow(schema *Schema, def int) Row {
+	cols := schema.Columns()
+	row := make(Row, len(cols))
+	for i := range row {
+		row[i] = NullValue().Level(0, def, i)
+	}
+	return row
+}
+
+func mapEntryRow(key, value LeafColumn, keys, vals []Value) Row {
+	row := make(Row, 0, len(keys)+len(vals))
+	for i, v := range keys {
+		rep := 0
+		if i > 0 {
+			rep = 1
+		}
+		row = append(row, v.Level(rep, key.MaxDefinitionLevel, key.ColumnIndex))
+	}
+	for i, v := range vals {
+		rep := 0
+		if i > 0 {
+			rep = 1
+		}
+		// A value that already carries a definition level is a null. Keep that
+		// level and only fill the column index and repetition.
+		if v.IsNull() {
+			row = append(row, v.Level(rep, v.DefinitionLevel(), value.ColumnIndex))
+			continue
+		}
+		row = append(row, v.Level(rep, value.MaxDefinitionLevel, value.ColumnIndex))
+	}
+	return row
+}
+
+func i32ptr(v int32) *int32 { return &v }
+
+func int32Map(m map[string]any) map[string]int32 {
+	out := make(map[string]int32, len(m))
+	for k, v := range m {
+		out[k] = v.(int32)
+	}
+	return out
+}
+
+func namedMap(m map[string]any) map[mapKeyString]int32 {
+	out := make(map[mapKeyString]int32, len(m))
+	for k, v := range m {
+		out[mapKeyString(k)] = v.(int32)
+	}
+	return out
+}
+
+func assertAnyMaps(t *testing.T, root Node, rows []Row, want []any) {
+	t.Helper()
+	f := writeTestFile(t, root, rows)
+	data := fileBytes(t, f)
+	if len(rows) == 0 {
+		if got := readGenericRows(t, data); len(got) != 0 {
+			t.Fatalf("zero rows generic = %#v", got)
+		}
+		if got := readClassicRows(t, data); len(got) != 0 {
+			t.Fatalf("zero rows reader = %#v", got)
+		}
+		r := NewGenericReader[map[string]any](bytes.NewReader(data), f.Schema())
+		t.Cleanup(func() { r.Close() })
+		n, err := r.Read(make([]map[string]any, 1))
+		if n != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("zero rows map[string]any n=%d err=%v", n, err)
+		}
+		return
+	}
+	got := readGenericRows(t, data)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("NewGenericReader[any] = %#v, want %#v", got, want)
+	}
+	if classic := readClassicRows(t, data); !reflect.DeepEqual(classic, want) {
+		t.Fatalf("Reader.Read = %#v, want %#v", classic, want)
+	}
+	r := NewGenericReader[map[string]any](bytes.NewReader(data), f.Schema())
+	t.Cleanup(func() { r.Close() })
+	buf := make([]map[string]any, len(want))
+	n, err := r.Read(buf)
+	if n != len(want) || (err != nil && !errors.Is(err, io.EOF)) || !reflect.DeepEqual(buf[:n], anyToMaps(want)) {
+		t.Fatalf("NewGenericReader[map[string]any] n=%d err=%v got %#v, want %#v", n, err, buf[:n], want)
+	}
+	raw := readMapShapeRows(t, data)
+	if len(raw) != len(want) {
+		t.Fatalf("ReadRows = %d, want %d", len(raw), len(want))
+	}
+	for i, row := range raw {
+		var v any
+		if err := f.Schema().Reconstruct(&v, row.Clone()); err != nil {
+			t.Fatalf("Reconstruct row %d: %v", i, err)
+		}
+		if !reflect.DeepEqual(v, want[i]) {
+			t.Fatalf("Reconstruct row %d = %#v, want %#v", i, v, want[i])
+		}
+	}
+}
+
+func anyToMaps(rows []any) []map[string]any {
+	out := make([]map[string]any, len(rows))
+	for i, row := range rows {
+		out[i] = row.(map[string]any)
+	}
+	return out
+}
+
+func assertMapKeyError(t *testing.T, root Node, rows []Row, sentinel error) {
+	t.Helper()
+	f := writeTestFile(t, root, rows)
+	data := fileBytes(t, f)
+	r := NewGenericReader[map[string]any](bytes.NewReader(data), f.Schema())
+	t.Cleanup(func() { r.Close() })
+	buf := make([]map[string]any, len(rows))
+	n, err := r.Read(buf)
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("Read n=%d err=%v, want %v", n, err, sentinel)
+	}
+	// A row with no keys is returned. The row whose key cannot be converted is not.
+	if len(rows) > 1 {
+		if n != 1 || !reflect.DeepEqual(buf[0], map[string]any{"m": map[string]any{}}) {
+			t.Fatalf("Read n=%d first=%#v err=%v, want the empty map and %v", n, buf[0], err, sentinel)
+		}
+	} else if n != 0 {
+		t.Fatalf("Read n=%d, want 0 when the first row fails", n)
+	}
+	raw := readMapShapeRows(t, data)
+	saw := false
+	for i, row := range raw {
+		var v any
+		err := f.Schema().Reconstruct(&v, row.Clone())
+		if errors.Is(err, sentinel) {
+			saw = true
+			continue
+		}
+		if err != nil {
+			t.Fatalf("Reconstruct row %d: %v", i, err)
+		}
+	}
+	if !saw {
+		t.Fatal("Reconstruct succeeded for every row")
+	}
+}
+
+func readWithFileSchema[T any](t *testing.T, f *File) []T {
+	t.Helper()
+	r := NewGenericReader[T](bytes.NewReader(fileBytes(t, f)), f.Schema())
+	t.Cleanup(func() { r.Close() })
+	buf := make([]T, 8)
+	n, err := r.Read(buf)
+	if err != nil && !errors.Is(err, io.EOF) {
+		t.Fatalf("read: n=%d err=%v", n, err)
+	}
+	if n == len(buf) {
+		t.Fatal("row buffer filled")
+	}
+	return append([]T(nil), buf[:n]...)
+}
+
+func assertKeyOnlyMapError[T any](t *testing.T, root Node, rows []Row) {
+	t.Helper()
+	f := writeTestFile(t, root, rows)
+	data := fileBytes(t, f)
+	r := NewGenericReader[T](bytes.NewReader(data), f.Schema())
+	t.Cleanup(func() { r.Close() })
+	buf := make([]T, len(rows))
+	n, err := r.Read(buf)
+	if n != 0 || !errors.Is(err, errKeyOnlyMap) {
+		t.Fatalf("%T Read n=%d err=%v, want %v", *new(T), n, err, errKeyOnlyMap)
+	}
+	raw := readMapShapeRows(t, data)
+	if len(raw) != len(rows) {
+		t.Fatalf("ReadRows = %d, want %d", len(raw), len(rows))
+	}
+	var zero T
+	if err := f.Schema().Reconstruct(&zero, raw[0].Clone()); !errors.Is(err, errKeyOnlyMap) {
+		t.Fatalf("Reconstruct err=%v, want %v", err, errKeyOnlyMap)
+	}
+}
+
+func assertRoundTrip[T any](t *testing.T, in, want []T) {
+	t.Helper()
+	var buf bytes.Buffer
+	w := NewGenericWriter[T](&buf)
+	if _, err := w.Write(in); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Read[T](bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("round trip %#v, want %#v", got, want)
+	}
+	if len(in) == 0 {
+		return
+	}
+	// Zero rows of the same type leave the reader at EOF.
+	empty, err := Read[T](bytes.NewReader(writeTyped(t, []T{})), int64(len(writeTyped(t, []T{}))))
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("zero rows %#v err=%v", empty, err)
+	}
+}
+
+func writeTyped[T any](t *testing.T, rows []T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := NewGenericWriter[T](&buf)
+	if _, err := w.Write(rows); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
