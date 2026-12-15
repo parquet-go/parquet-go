@@ -42,6 +42,7 @@ func unexpectedEOF(err error) error {
 	return err
 }
 
+// ReadByte reads the next raw byte.
 func (s StreamReader) ReadByte() (byte, error) { return s.R.ReadByte() }
 
 func (s StreamReader) readUvarint(typ string, max uint64) (uint64, error) {
@@ -66,26 +67,35 @@ func (s StreamReader) readVarint(typ string, min, max int64) (int64, error) {
 	return v, nil
 }
 
+// ReadInt16 reads a zigzag-encoded int16. A value outside the int16 range
+// returns an error.
 func (s StreamReader) ReadInt16() (int16, error) {
 	v, err := s.readVarint("int16", math.MinInt16, math.MaxInt16)
 	return int16(v), err
 }
 
+// ReadInt32 reads a zigzag-encoded int32. A value outside the int32 range
+// returns an error.
 func (s StreamReader) ReadInt32() (int32, error) {
 	v, err := s.readVarint("int32", math.MinInt32, math.MaxInt32)
 	return int32(v), err
 }
 
+// ReadInt64 reads a zigzag-encoded int64.
 func (s StreamReader) ReadInt64() (int64, error) {
 	v, err := binary.ReadVarint(s.R)
 	return v, unexpectedEOF(err)
 }
 
+// ReadLength reads an unsigned varint used as a byte length or a container
+// size. A value above math.MaxInt32 returns an error.
 func (s StreamReader) ReadLength() (int, error) {
 	u, err := s.readUvarint("length", math.MaxInt32)
 	return int(u), err
 }
 
+// Discard skips the next n bytes. n of 0 returns nil. A short underlying
+// reader returns io.ErrUnexpectedEOF.
 func (s StreamReader) Discard(n int) error {
 	if n == 0 {
 		return nil

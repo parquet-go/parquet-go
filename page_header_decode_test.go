@@ -14,6 +14,7 @@ import (
 	"github.com/parquet-go/parquet-go/compress/zstd"
 	"github.com/parquet-go/parquet-go/encoding/thrift"
 	"github.com/parquet-go/parquet-go/format"
+	"github.com/parquet-go/parquet-go/internal/thriftcompact"
 )
 
 type pageHeaderFixture struct {
@@ -521,33 +522,33 @@ func TestDecodePageHeaderErrors(t *testing.T) {
 
 	t.Run("deep_nesting_guards", func(t *testing.T) {
 		var nestedStruct []byte
-		for range maxPageHeaderSkipDepth + 5 {
+		for range thriftcompact.MaxSkipDepth + 5 {
 			nestedStruct = append(nestedStruct, byte(1<<4)|byte(thrift.STRUCT))
 		}
-		for range maxPageHeaderSkipDepth + 5 {
+		for range thriftcompact.MaxSkipDepth + 5 {
 			nestedStruct = append(nestedStruct, byte(thrift.STOP))
 		}
-		if err := decode(nestedStruct); !errors.Is(err, errPageHeaderNestingTooDeep) {
-			t.Fatalf("struct: got %v, want errPageHeaderNestingTooDeep", err)
+		if err := decode(nestedStruct); !errors.Is(err, thriftcompact.ErrNestingTooDeep) {
+			t.Fatalf("struct: got %v, want thriftcompact.ErrNestingTooDeep", err)
 		}
 
 		nestedList := appendCompactFieldHeader(nil, 0, 20, thrift.LIST)
-		for range maxPageHeaderSkipDepth + 5 {
+		for range thriftcompact.MaxSkipDepth + 5 {
 			nestedList = append(nestedList, byte(1<<4)|byte(thrift.LIST))
 		}
 		nestedList = append(nestedList, byte(0<<4)|byte(thrift.I32))
-		if err := decode(nestedList); !errors.Is(err, errPageHeaderNestingTooDeep) {
-			t.Fatalf("list: got %v, want errPageHeaderNestingTooDeep", err)
+		if err := decode(nestedList); !errors.Is(err, thriftcompact.ErrNestingTooDeep) {
+			t.Fatalf("list: got %v, want thriftcompact.ErrNestingTooDeep", err)
 		}
 
 		nestedMap := appendCompactFieldHeader(nil, 0, 20, thrift.MAP)
-		for range maxPageHeaderSkipDepth + 5 {
+		for range thriftcompact.MaxSkipDepth + 5 {
 			nestedMap = binary.AppendUvarint(nestedMap, 1)
 			nestedMap = append(nestedMap, byte(thrift.I8<<4)|byte(thrift.MAP), 0)
 		}
 		nestedMap = binary.AppendUvarint(nestedMap, 0)
-		if err := decode(nestedMap); !errors.Is(err, errPageHeaderNestingTooDeep) {
-			t.Fatalf("map: got %v, want errPageHeaderNestingTooDeep", err)
+		if err := decode(nestedMap); !errors.Is(err, thriftcompact.ErrNestingTooDeep) {
+			t.Fatalf("map: got %v, want thriftcompact.ErrNestingTooDeep", err)
 		}
 	})
 }

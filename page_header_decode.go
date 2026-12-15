@@ -2,21 +2,30 @@ package parquet
 
 import (
 	"bufio"
+	"bytes"
 
 	"github.com/parquet-go/parquet-go/encoding/thrift"
 	"github.com/parquet-go/parquet-go/format"
 	"github.com/parquet-go/parquet-go/internal/thriftcompact"
 )
 
-const maxPageHeaderSkipDepth = thriftcompact.MaxSkipDepth
-
-var errPageHeaderNestingTooDeep = thriftcompact.ErrNestingTooDeep
-
 // decodePageHeader decodes a Thrift Compact Protocol PageHeader directly into h
 // without reflection or heap allocations. Page-level Statistics are skipped
 // without allocating because FilePages never reads them.
 func decodePageHeader(r *bufio.Reader, h *format.PageHeader) error {
 	return decodePageHeaderFrom(thriftcompact.StreamReader{R: r}, h)
+}
+
+// encryptedPageHeaderBuffer is large enough for a typical decrypted page
+// header. A longer header is refilled from the bytes.Reader.
+const encryptedPageHeaderBuffer = 256
+
+// decodeEncryptedPageHeader decodes a page header that has already been
+// decrypted. Plaintext pages already sit on a bufio.Reader, so this wraps the
+// plaintext bytes in one and calls decodePageHeader. The stream decoder is
+// shared; there is no second copy for []byte.
+func decodeEncryptedPageHeader(hdrPlain []byte, header *format.PageHeader) error {
+	return decodePageHeader(bufio.NewReaderSize(bytes.NewReader(hdrPlain), encryptedPageHeaderBuffer), header)
 }
 
 func decodePageHeaderFrom(c thriftcompact.StreamReader, h *format.PageHeader) error {
