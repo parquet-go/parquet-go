@@ -31,7 +31,8 @@ const datafusionMapEntries = "" +
 	"QUFBQUFBQUJSQUFBQUFBQUFBQUJBQUVBQVFBQUFBREFBQUFhMlY1QUFjQUFBQmxiblJ5YVdWekFBRUFBQUJ0" +
 	"QUFBQQAYGWRhdGFmdXNpb24gdmVyc2lvbiA1NS4yLjAZLBwAABwAAADjAgAAUEFSMQ=="
 
-func i64ptr(v int64) *int64 { return &v }
+//go:fix inline
+func i64ptr(v int64) *int64 { return new(v) }
 
 // TestReadMapEntryNames covers MAP groups whose repeated group or fields are
 // not named key_value/key/value. Readers identify the key and the value by
