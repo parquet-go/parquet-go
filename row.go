@@ -1654,11 +1654,12 @@ func rejectMapDest(node Node, dest reflect.Type) error {
 		}
 	}
 	if keyNode != nil && valueNode != nil && dest.Key().Kind() == reflect.Array && keyNode.Type().Kind() == ByteArray {
-		// A byte-array key is converted when the value column's stored type
-		// is the destination. An optional value, or a different value type,
-		// makes AssignValue write the bytes into the array, which panics.
-		// Fixed-length keys already have the array type and are not this case.
-		if valueNode.Optional() || storedGoType(valueNode) != dest.Elem() {
+		// The schema key is kept, and then converted, when the destination
+		// value converts to the value column's Go type. Otherwise AssignValue
+		// writes the bytes into the array and panics. A convertible value,
+		// including a wider integer, still reads.
+		schemaVal := valueNode.GoType()
+		if schemaVal != nil && dest.Elem() != schemaVal && !dest.Elem().ConvertibleTo(schemaVal) {
 			return fmt.Errorf("%w (%s)", errAssign, dest.Key())
 		}
 	}
@@ -1672,7 +1673,8 @@ func rejectKeyOnlyDest(key Node, dest reflect.Type) error {
 	if dest.Kind() == reflect.Interface {
 		return nil
 	}
-	if dest.Kind() != reflect.Slice && dest.Kind() != reflect.Array {
+	// MakeSlice panics on an array. A list or key-only map is a slice.
+	if dest.Kind() != reflect.Slice {
 		return fmt.Errorf("%w (%s)", errRepeatedDest, dest)
 	}
 	if err := rejectStoredValue(key, dest.Elem()); err != nil {
@@ -1689,7 +1691,7 @@ func rejectStoredValue(node Node, dest reflect.Type) error {
 		return nil
 	}
 	if isList(node) || node.Repeated() {
-		if dest.Kind() != reflect.Slice && dest.Kind() != reflect.Array {
+		if dest.Kind() != reflect.Slice {
 			return fmt.Errorf("%w (%s)", errRepeatedDest, dest)
 		}
 		// A list of groups, or a nested list, is reconstructed from its own
@@ -1719,22 +1721,36 @@ func rejectStoredValue(node Node, dest reflect.Type) error {
 		}
 		return nil
 	}
-	// Groups and repeated fields that are not a LIST are reconstructed from
-	// their own nodes. Rejecting them from the Go type alone drops reads that
-	// succeed, including a list of strings and a struct value.
+	// A group is reconstructed field by field. A scalar destination has no
+	// fields, and Field panics. Structs, maps, slices, and pointers do not.
 	if !node.Leaf() {
+		switch dest.Kind() {
+		case reflect.Struct, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+			return nil
+		default:
+			return fmt.Errorf("%w (%s)", errAssign, dest)
+		}
+	}
+	// JSON is unmarshaled into the destination, including structs and maps.
+	if jsonLeaf(node) {
 		return nil
 	}
 	stored := storedGoType(node)
 	if stored == nil || stored == dest || stored.AssignableTo(dest) {
 		return nil
 	}
-	if dest.Kind() == reflect.Pointer && stored == dest.Elem() {
-		return nil
+	if dest.Kind() == reflect.Pointer {
+		return rejectStoredValue(node, dest.Elem())
+	}
+	if logicalTypeIs[*format.DecimalType](node.Type().LogicalType()) {
+		if decimalAssignsTo(node, dest) {
+			return nil
+		}
+		return fmt.Errorf("%w (%s to %s)", errAssign, stored, dest)
 	}
 	// A scalar column cannot fill a slice or a map. A list column is handled
 	// above, so this destination is the wrong shape.
-	if dest.Kind() == reflect.Slice || dest.Kind() == reflect.Map {
+	if (dest.Kind() == reflect.Slice || dest.Kind() == reflect.Map) && !leafAssignsTo(node, dest) {
 		return fmt.Errorf("%w (%s to %s)", errAssign, stored, dest)
 	}
 	if temporalMapLeaf(node) && (dest == reflect.TypeFor[time.Time]() || dest == reflect.TypeFor[*time.Time]()) {
@@ -1794,6 +1810,47 @@ func leafAssignsTo(node Node, dest reflect.Type) bool {
 			return dest.Elem().Kind() == reflect.Uint8
 		case reflect.Pointer:
 			return leafAssignsTo(node, dest.Elem())
+		default:
+			return false
+		}
+	case FixedLenByteArray:
+		switch dest.Kind() {
+		case reflect.Slice:
+			return dest.Elem().Kind() == reflect.Uint8
+		case reflect.Array:
+			return dest.Elem().Kind() == reflect.Uint8 && dest.Len() == node.Type().Length()
+		case reflect.String:
+			return logicalTypeIs[*format.UUIDType](node.Type().LogicalType())
+		case reflect.Pointer:
+			return leafAssignsTo(node, dest.Elem())
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+// decimalAssignsTo reports the destinations decimalType.AssignValue stores.
+// An integer decimal accepts its physical width, floating point, and
+// big.Float. A wider integer panics. A byte-array decimal also accepts the
+// raw bytes.
+func decimalAssignsTo(node Node, dest reflect.Type) bool {
+	if dest.Kind() == reflect.Pointer {
+		return decimalAssignsTo(node, dest.Elem())
+	}
+	if dest == bigFloatType || dest == bigFloatPtrType {
+		return true
+	}
+	switch node.Type().Kind() {
+	case Int32:
+		return dest.Kind() == reflect.Int32 || dest.Kind() == reflect.Float32 || dest.Kind() == reflect.Float64
+	case Int64:
+		return dest.Kind() == reflect.Int64 || dest.Kind() == reflect.Float32 || dest.Kind() == reflect.Float64
+	case ByteArray, FixedLenByteArray:
+		switch dest.Kind() {
+		case reflect.Slice, reflect.Array, reflect.String, reflect.Float32, reflect.Float64:
+			return true
 		default:
 			return false
 		}
