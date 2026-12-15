@@ -135,11 +135,10 @@ func (p *rangePages) ReadPage() (Page, error) {
 		p.remaining -= numRows
 		return page, nil
 	}
-	// The range ends inside this page. The slice shares the page's underlying
-	// buffers without incrementing their reference counts, so ownership of the
-	// page transfers to the caller through the slice: the caller's Release of
-	// the slice releases the shared buffers.
+	// The range ends inside this page. Slice retains the underlying buffers
+	// for the returned view, so release the source page's reference.
 	tail := page.Slice(0, p.remaining)
+	Release(page)
 	p.remaining = 0
 	return tail, nil
 }
