@@ -1543,19 +1543,20 @@ var errAssign = errors.New("cannot assign parquet value")
 // work per row or per value. A file schema does not know the destination, so
 // the wrapper turns a panic from that same function into an error.
 func installMapRead(node Node, columnIndex uint16, base reconstructFunc) reconstructFunc {
-	guarded := guardMapRead(base)
+	read := base
 	if !fastGoMap(node) {
-		return guarded
+		read = guardMapRead(base)
 	}
-	// columnIndex is this map's first leaf. Omitted or shifted columns do not
-	// line up with it, and the entry loop panics on those. The check is once
-	// per map; a complete row goes to base with no further tests.
+	// columnIndex is this map's first leaf. A missing or shifted column must
+	// not reach reconstruction: assigning the wrong value calls unsafe.Slice,
+	// and that is a fatal error under the race detector, which recover cannot
+	// turn into an error. The check is once per map.
 	first := int(columnIndex)
 	return func(value reflect.Value, levels columnLevels, columns [][]Value) error {
 		if columnsMissing(columns, first) {
-			return guarded(value, levels, columns)
+			return fmt.Errorf("%w (column %d)", errAssign, first)
 		}
-		return base(value, levels, columns)
+		return read(value, levels, columns)
 	}
 }
 
@@ -1564,7 +1565,13 @@ func columnsMissing(columns [][]Value, first int) bool {
 		return true
 	}
 	for i, column := range columns {
-		if len(column) == 0 || column[0].Column() != first+i {
+		if len(column) == 0 {
+			return true
+		}
+		// A value with no column index is not evidence of a shift. Rows built
+		// by the reader and by Deconstruct carry the schema index.
+		got := column[0].Column()
+		if got >= 0 && got != first+i {
 			return true
 		}
 	}

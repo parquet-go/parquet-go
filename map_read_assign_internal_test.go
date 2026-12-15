@@ -517,6 +517,10 @@ func TestColumnsMissingUsesMapColumnBase(t *testing.T) {
 	if !columnsMissing([][]Value{{key}, {again}}, 3) {
 		t.Fatal("two columns with the same index were present")
 	}
+	var unset Value
+	if columnsMissing([][]Value{{unset}, {unset}}, 0) {
+		t.Fatal("values with no column index were missing")
+	}
 }
 
 // TestReconstructMapOmittedColumn is a concrete Go map, which uses the fast
