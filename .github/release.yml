@@ -1,5 +1,6 @@
 # A pull request is filed under the first matching category.
 # Dependency bumps also carry `type: maintenance`, so `dependencies` comes first.
+# `internal` is its own category so those pull requests are not filed under Other changes.
 changelog:
   exclude:
     labels:
@@ -28,6 +29,9 @@ changelog:
     - title: Maintenance
       labels:
         - "type: maintenance"
+    - title: Internal
+      labels:
+        - internal
     - title: Other changes
       labels:
         - "*"
