@@ -374,6 +374,47 @@ func TestReadGroupSchemaIntoMap(t *testing.T) {
 	read([]map[string]any{{"keep": "no"}})
 }
 
+func TestReadEmptyGroupIntoNilMap(t *testing.T) {
+	type row struct {
+		A  map[string]int64 `parquet:"a"`
+		ID int64            `parquet:"id"`
+	}
+	root := Group{"a": Group{}, "id": Int(64)}
+	schema := NewSchema("schema", root)
+	id := mustLeaf(t, schema, "id")
+	for _, n := range []int{0, 1, 5} {
+		t.Run(fmt.Sprintf("rows=%d", n), func(t *testing.T) {
+			rows := make([]Row, n)
+			for i := range rows {
+				rows[i] = Row{Int64Value(int64(i)).Level(0, id.MaxDefinitionLevel, id.ColumnIndex)}
+			}
+			f := writeTestFile(t, root, rows)
+			data := fileBytes(t, f)
+			r := NewGenericReader[row](bytes.NewReader(data), f.Schema())
+			t.Cleanup(func() { r.Close() })
+			got := make([]row, n+1)
+			nn, err := r.Read(got)
+			if n == 0 {
+				if nn != 0 || !errors.Is(err, io.EOF) {
+					t.Fatalf("empty file n=%d err=%v", nn, err)
+				}
+				return
+			}
+			if nn != n || (err != nil && !errors.Is(err, io.EOF)) {
+				t.Fatalf("n=%d err=%v", nn, err)
+			}
+			for i := range got[:nn] {
+				if got[i].A != nil {
+					t.Fatalf("row %d A = %#v, want nil", i, got[i].A)
+				}
+				if got[i].ID != int64(i) {
+					t.Fatalf("row %d ID = %d, want %d", i, got[i].ID, i)
+				}
+			}
+		})
+	}
+}
+
 func TestReadRenamedTemporalAndJSONMap(t *testing.T) {
 	day := Int32Value(20000)
 	millis := Int64Value(1_700_000_000_000)
