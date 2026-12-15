@@ -526,11 +526,16 @@ func deconstructFuncOfList(columnIndex uint16, node Node) (uint16, deconstructFu
 // the time.Time would panic. The time.Time is kept so the logical type can
 // convert it. Other keys stay on the schema type: an int32 key read as a
 // string is decimal text, not a time.
+//
+// A value type that cannot convert to the schema value, such as an optional
+// column read into a non-pointer, still keeps the schema key. The key is
+// converted after it is read. time.Time stays the destination type so a DATE
+// or TIMESTAMP can be assigned.
 func makeKeyValueType(keyValueElem reflect.Type, actualKey, actualVal reflect.Type) reflect.Type {
 	schemaKey := keyValueElem.Field(0).Type
 	schemaVal := keyValueElem.Field(1).Type
 	if actualVal == schemaVal || actualVal.ConvertibleTo(schemaVal) {
-		if actualKey == schemaKey || actualKey.ConvertibleTo(schemaKey) || actualKey != reflect.TypeFor[time.Time]() {
+		if !mapKeyKeepsDestinationType(actualKey, schemaKey) {
 			return keyValueElem
 		}
 		return reflect.StructOf([]reflect.StructField{
@@ -538,10 +543,21 @@ func makeKeyValueType(keyValueElem reflect.Type, actualKey, actualVal reflect.Ty
 			{Name: keyValueElem.Field(1).Name, Type: schemaVal, Tag: keyValueElem.Field(1).Tag},
 		})
 	}
+	keyType := schemaKey
+	if mapKeyKeepsDestinationType(actualKey, schemaKey) {
+		keyType = actualKey
+	}
 	return reflect.StructOf([]reflect.StructField{
-		{Name: keyValueElem.Field(0).Name, Type: actualKey, Tag: keyValueElem.Field(0).Tag},
+		{Name: keyValueElem.Field(0).Name, Type: keyType, Tag: keyValueElem.Field(0).Tag},
 		{Name: keyValueElem.Field(1).Name, Type: actualVal, Tag: keyValueElem.Field(1).Tag},
 	})
+}
+
+// mapKeyKeepsDestinationType reports whether the reconstructed entry must use
+// the destination key type. time.Time is that case: the logical type converts
+// the stored integer only when the field is a time.Time.
+func mapKeyKeepsDestinationType(actualKey, schemaKey reflect.Type) bool {
+	return actualKey == reflect.TypeFor[time.Time]() && !actualKey.ConvertibleTo(schemaKey)
 }
 
 // temporalMapLeaf reports whether node is a DATE or TIMESTAMP leaf.

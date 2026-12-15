@@ -8,7 +8,9 @@ import (
 	"math"
 	"reflect"
 	"testing"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/parquet-go/parquet-go/deprecated"
 )
 
@@ -1454,6 +1456,191 @@ func assertRoundTrip[T any](t *testing.T, in, want []T) {
 	if err != nil || len(empty) != 0 {
 		t.Fatalf("zero rows %#v err=%v", empty, err)
 	}
+}
+
+func TestReadOptionalValueMapKey(t *testing.T) {
+	uuidBytes := []byte{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}
+	tests := []struct {
+		name string
+		key  Node
+		keys []Value
+		text []string
+	}{
+		{
+			name: "string",
+			key:  String(),
+			keys: []Value{ByteArrayValue([]byte("ab")), ByteArrayValue([]byte{0xff, 0x00})},
+			text: []string{"ab", "\xff\x00"},
+		},
+		{
+			name: "int32",
+			key:  Int(32),
+			keys: []Value{Int32Value(65), Int32Value(0), Int32Value(-1)},
+			text: []string{"65", "0", "-1"},
+		},
+		{
+			name: "bool",
+			key:  Leaf(BooleanType),
+			keys: []Value{BooleanValue(false), BooleanValue(true)},
+			text: []string{"false", "true"},
+		},
+		{
+			name: "float",
+			key:  Leaf(FloatType),
+			keys: []Value{FloatValue(1.5), FloatValue(float32(math.Copysign(0, -1)))},
+			text: []string{"1.5", "-0"},
+		},
+		{
+			name: "fixed",
+			key:  Leaf(FixedLenByteArrayType(4)),
+			keys: []Value{FixedLenByteArrayValue([]byte{1, 2, 3, 4}), FixedLenByteArrayValue([]byte{0, 0, 0, 0})},
+			text: []string{string([]byte{1, 2, 3, 4}), string([]byte{0, 0, 0, 0})},
+		},
+		{
+			name: "uuid",
+			key:  UUID(),
+			keys: []Value{FixedLenByteArrayValue(uuidBytes), FixedLenByteArrayValue(make([]byte, 16))},
+			text: []string{string(uuidBytes), string(make([]byte, 16))},
+		},
+		{
+			name: "int96",
+			key:  Leaf(Int96Type),
+			keys: []Value{Int96Value(deprecated.Int96{1, 0, 0}), Int96Value(deprecated.Int96{})},
+			text: []string{"1", "0"},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			for _, group := range []string{"key_value", "entries"} {
+				t.Run(group, func(t *testing.T) {
+					root := Group{"m": readMapNode(group, test.key, Optional(Int(32)))}
+					schema := NewSchema("schema", root)
+					key := mustLeaf(t, schema, "m", group, "key")
+					value := mustLeaf(t, schema, "m", group, "value")
+					vals := make([]Value, len(test.keys))
+					want := make(map[string]int32, len(test.keys))
+					for i := range test.keys {
+						vals[i] = Int32Value(int32(i + 1))
+						want[test.text[i]] = int32(i + 1)
+					}
+					present := mapEntryRow(key, value, test.keys, vals)
+					one := mapEntryRow(key, value, test.keys[:1], vals[:1])
+					nullVals := make([]Value, len(test.keys))
+					nullWant := make(map[string]int32, len(test.keys))
+					for i := range test.keys {
+						nullVals[i] = NullValue().Level(0, value.MaxDefinitionLevel-1, 0)
+						nullWant[test.text[i]] = 0
+					}
+					nulls := mapEntryRow(key, value, test.keys, nullVals)
+					mixedVals := []Value{
+						Int32Value(9),
+						NullValue().Level(0, value.MaxDefinitionLevel-1, 0),
+					}
+					mixed := mapEntryRow(key, value, test.keys[:2], mixedVals)
+					mixedWant := map[string]int32{test.text[0]: 9, test.text[1]: 0}
+
+					type row struct {
+						M map[string]int32 `parquet:"m"`
+					}
+					assertTypedMaps(t, root, []Row{
+						levelRow(schema, 0),
+						one,
+						present,
+						nulls,
+						mixed,
+					}, []row{
+						{M: map[string]int32{}},
+						{M: map[string]int32{test.text[0]: 1}},
+						{M: want},
+						{M: nullWant},
+						{M: mixedWant},
+					})
+				})
+			}
+		})
+	}
+
+	t.Run("date key stays time", func(t *testing.T) {
+		for _, group := range []string{"key_value", "entries"} {
+			t.Run(group, func(t *testing.T) {
+				root := Group{"m": readMapNode(group, Date(), Optional(Int(32)))}
+				schema := NewSchema("schema", root)
+				key := mustLeaf(t, schema, "m", group, "key")
+				value := mustLeaf(t, schema, "m", group, "value")
+				row := mapEntryRow(key, value, []Value{Int32Value(1)}, []Value{Int32Value(7)})
+				type timeRow struct {
+					M map[time.Time]int32 `parquet:"m"`
+				}
+				want := time.Unix(86400, 0).UTC()
+				assertTypedMaps(t, root, []Row{levelRow(schema, 0), row}, []timeRow{
+					{M: map[time.Time]int32{}},
+					{M: map[time.Time]int32{want: 7}},
+				})
+			})
+		}
+	})
+
+	t.Run("int32 key widens", func(t *testing.T) {
+		for _, group := range []string{"key_value", "entries"} {
+			t.Run(group, func(t *testing.T) {
+				root := Group{"m": readMapNode(group, Int(32), Optional(Int(32)))}
+				schema := NewSchema("schema", root)
+				key := mustLeaf(t, schema, "m", group, "key")
+				value := mustLeaf(t, schema, "m", group, "value")
+				row := mapEntryRow(key, value,
+					[]Value{Int32Value(65), Int32Value(-1)},
+					[]Value{Int32Value(7), NullValue().Level(0, value.MaxDefinitionLevel-1, 0)},
+				)
+				type wideRow struct {
+					M map[int64]int32 `parquet:"m"`
+				}
+				assertTypedMaps(t, root, []Row{row}, []wideRow{{M: map[int64]int32{65: 7, -1: 0}}})
+			})
+		}
+	})
+
+	t.Run("uuid key stays uuid", func(t *testing.T) {
+		id := uuid.UUID{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}
+		for _, group := range []string{"key_value", "entries"} {
+			t.Run(group, func(t *testing.T) {
+				root := Group{"m": readMapNode(group, UUID(), Optional(Int(32)))}
+				schema := NewSchema("schema", root)
+				key := mustLeaf(t, schema, "m", group, "key")
+				value := mustLeaf(t, schema, "m", group, "value")
+				row := mapEntryRow(key, value, []Value{FixedLenByteArrayValue(id[:])}, []Value{Int32Value(7)})
+				type uuidRow struct {
+					M map[uuid.UUID]int32 `parquet:"m"`
+				}
+				assertTypedMaps(t, root, []Row{row}, []uuidRow{{M: map[uuid.UUID]int32{id: 7}}})
+			})
+		}
+	})
+
+	t.Run("group into bool", func(t *testing.T) {
+		keyNode := Group{"a": Int(32), "b": String()}
+		for _, group := range []string{"key_value", "entries"} {
+			t.Run(group, func(t *testing.T) {
+				root := Group{"m": readMapNode(group, keyNode, Optional(Int(32)))}
+				schema := NewSchema("schema", root)
+				a := mustLeaf(t, schema, "m", group, "key", "a")
+				b := mustLeaf(t, schema, "m", group, "key", "b")
+				value := mustLeaf(t, schema, "m", group, "value")
+				one := Row{
+					Int32Value(1).Level(0, a.MaxDefinitionLevel, a.ColumnIndex),
+					ByteArrayValue([]byte("x")).Level(0, b.MaxDefinitionLevel, b.ColumnIndex),
+					Int32Value(7).Level(0, value.MaxDefinitionLevel, value.ColumnIndex),
+				}
+				nullVal := Row{
+					Int32Value(1).Level(0, a.MaxDefinitionLevel, a.ColumnIndex),
+					ByteArrayValue([]byte("x")).Level(0, b.MaxDefinitionLevel, b.ColumnIndex),
+					NullValue().Level(0, value.MaxDefinitionLevel-1, value.ColumnIndex),
+				}
+				empty := boolMapRow{M: map[bool]int32{}}
+				assertTypedMapKeyError(t, root, []Row{levelRow(schema, 0), one}, errMapKeyType, empty, true)
+				assertTypedMapKeyError(t, root, []Row{one, nullVal}, errMapKeyType, empty, false)
+			})
+		}
+	})
 }
 
 func writeTyped[T any](t *testing.T, rows []T) []byte {
