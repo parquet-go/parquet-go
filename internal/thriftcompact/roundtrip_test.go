@@ -70,6 +70,121 @@ func TestAppendMatchesMarshal(t *testing.T) {
 	if _, err := sr.ReadByte(); err != io.EOF {
 		t.Fatalf("stream reader left bytes: %v", err)
 	}
+
+	t.Run("bool", func(t *testing.T) {
+		in := thriftBools{Yes: true, No: false}
+		want := mustMarshalCompact(t, &in)
+		var got []byte
+		got = thriftcompact.AppendBoolField(got, 0, 1, in.Yes)
+		got = thriftcompact.AppendBoolField(got, 1, 2, in.No)
+		got = thriftcompact.AppendStop(got)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("got %x want %x", got, want)
+		}
+	})
+
+	t.Run("binary", func(t *testing.T) {
+		in := thriftBinary{Nil: nil, Empty: []byte{}, Word: []byte("parquet"), Text: "header"}
+		want := mustMarshalCompact(t, &in)
+		var got []byte
+		got = thriftcompact.AppendBinaryField(got, 0, 1, in.Nil)
+		got = thriftcompact.AppendBinaryField(got, 1, 2, in.Empty)
+		got = thriftcompact.AppendBinaryField(got, 2, 3, in.Word)
+		got = thriftcompact.AppendBinaryField(got, 3, 4, []byte(in.Text))
+		got = thriftcompact.AppendStop(got)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("got %x want %x", got, want)
+		}
+	})
+
+	t.Run("list", func(t *testing.T) {
+		in := thriftLists{
+			Ints:  []int32{1, -2, 3},
+			Bools: []bool{true, false, true},
+			Empty: []int32{},
+			Long:  []int8{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+		}
+		want := mustMarshalCompact(t, &in)
+		var got []byte
+		got = thriftcompact.AppendFieldHeader(got, 0, 1, thrift.LIST)
+		got = thriftcompact.AppendListHeader(got, len(in.Ints), thrift.I32)
+		for _, v := range in.Ints {
+			got = binary.AppendVarint(got, int64(v))
+		}
+		got = thriftcompact.AppendFieldHeader(got, 1, 2, thrift.LIST)
+		got = thriftcompact.AppendListHeader(got, len(in.Bools), thrift.BOOL)
+		for _, v := range in.Bools {
+			if v {
+				got = append(got, 1)
+			} else {
+				got = append(got, 0)
+			}
+		}
+		got = thriftcompact.AppendFieldHeader(got, 2, 3, thrift.LIST)
+		got = thriftcompact.AppendListHeader(got, len(in.Empty), thrift.I32)
+		got = thriftcompact.AppendFieldHeader(got, 3, 4, thrift.LIST)
+		got = thriftcompact.AppendListHeader(got, len(in.Long), thrift.I8)
+		for _, v := range in.Long {
+			// Compact protocol encodes i8 as a raw byte, not a zigzag varint.
+			got = append(got, byte(v))
+		}
+		got = thriftcompact.AppendStop(got)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("got %x want %x", got, want)
+		}
+	})
+
+	t.Run("map", func(t *testing.T) {
+		in := thriftMaps{
+			One:   map[int32]int64{10: 100},
+			Empty: map[string][]byte{},
+		}
+		want := mustMarshalCompact(t, &in)
+		var got []byte
+		got = thriftcompact.AppendFieldHeader(got, 0, 1, thrift.MAP)
+		got = thriftcompact.AppendMapHeader(got, 1, thrift.I32, thrift.I64)
+		got = binary.AppendVarint(got, 10)
+		got = binary.AppendVarint(got, 100)
+		got = thriftcompact.AppendFieldHeader(got, 1, 2, thrift.MAP)
+		got = thriftcompact.AppendMapHeader(got, 0, thrift.BINARY, thrift.BINARY)
+		got = thriftcompact.AppendStop(got)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("got %x want %x", got, want)
+		}
+	})
+}
+
+type thriftBools struct {
+	Yes bool `thrift:"1,required"`
+	No  bool `thrift:"2,required"`
+}
+
+type thriftBinary struct {
+	Nil   []byte `thrift:"1,required"`
+	Empty []byte `thrift:"2,required"`
+	Word  []byte `thrift:"3,required"`
+	Text  string `thrift:"4,required"`
+}
+
+type thriftLists struct {
+	Ints  []int32 `thrift:"1,required"`
+	Bools []bool  `thrift:"2,required"`
+	Empty []int32 `thrift:"3,required"`
+	Long  []int8  `thrift:"4,required"`
+}
+
+type thriftMaps struct {
+	One   map[int32]int64   `thrift:"1,required"`
+	Empty map[string][]byte `thrift:"2,required"`
+}
+
+func mustMarshalCompact(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := thrift.Marshal(&thrift.CompactProtocol{}, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
 
 func TestRoundTripScalars(t *testing.T) {

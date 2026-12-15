@@ -16,6 +16,7 @@ type BytesReader struct {
 	I int
 }
 
+// ReadByte reads the next raw byte. It returns io.EOF at the end of the buffer.
 func (s *BytesReader) ReadByte() (byte, error) {
 	if s.I >= len(s.B) {
 		return 0, io.EOF
@@ -55,21 +56,31 @@ func (s *BytesReader) readVarint(typ string, min, max int64) (int64, error) {
 	return v, nil
 }
 
+// ReadInt16 reads a zigzag-encoded int16. A value outside the int16 range
+// returns an error.
 func (s *BytesReader) ReadInt16() (int16, error) {
 	v, err := s.readVarint("int16", math.MinInt16, math.MaxInt16)
 	return int16(v), err
 }
 
+// ReadInt32 reads a zigzag-encoded int32. A value outside the int32 range
+// returns an error.
 func (s *BytesReader) ReadInt32() (int32, error) {
 	v, err := s.readVarint("int32", math.MinInt32, math.MaxInt32)
 	return int32(v), err
 }
 
+// ReadInt64 reads a zigzag-encoded int64. A value outside the int64 range
+// returns an error.
 func (s *BytesReader) ReadInt64() (int64, error) {
 	v, err := s.readVarint("int64", math.MinInt64, math.MaxInt64)
 	return v, err
 }
 
+// ReadLength reads an unsigned varint used as a byte length or a container
+// size. A value above math.MaxInt32 returns an error. A length larger than
+// the unread buffer returns io.ErrUnexpectedEOF so the caller cannot slice
+// past it.
 func (s *BytesReader) ReadLength() (int, error) {
 	u, err := s.readUvarint("length", math.MaxInt32)
 	if err != nil {
@@ -85,6 +96,8 @@ func (s *BytesReader) ReadLength() (int, error) {
 	return int(u), nil
 }
 
+// Discard advances the cursor by n bytes. When fewer than n bytes remain, the
+// cursor moves to the end of the buffer and Discard returns io.ErrUnexpectedEOF.
 func (s *BytesReader) Discard(n int) error {
 	if n > len(s.B)-s.I {
 		s.I = len(s.B)

@@ -1606,12 +1606,9 @@ func (f *FilePages) readDictionary() error {
 		if err != nil {
 			return err
 		}
-		var encHeader format.PageHeader
-		pr := (&thrift.CompactProtocol{}).NewReaderFromBytes(hdrPlain)
-		if err := thrift.NewDecoder(pr).Decode(&encHeader); err != nil {
+		if err := decodeEncryptedPageHeader(hdrPlain, &header); err != nil {
 			return fmt.Errorf("parquet decryption: decoding dict page header: %w", err)
 		}
-		header = encHeader
 		if err := validatePageHeader(&header); err != nil {
 			return err
 		}
@@ -2042,8 +2039,7 @@ func (f *FilePages) readEncryptedPage() (format.PageHeader, *buffer[byte], error
 	}
 
 	var header format.PageHeader
-	pr := (&thrift.CompactProtocol{}).NewReaderFromBytes(hdrPlain)
-	if err := thrift.NewDecoder(pr).Decode(&header); err != nil {
+	if err := decodeEncryptedPageHeader(hdrPlain, &header); err != nil {
 		return format.PageHeader{}, nil, fmt.Errorf("parquet decryption: decoding page header: %w", err)
 	}
 	if err := validatePageHeader(&header); err != nil {
