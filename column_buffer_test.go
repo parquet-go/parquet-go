@@ -2005,6 +2005,54 @@ func BenchmarkReadMapWithListValue(b *testing.B) {
 	}
 }
 
+func BenchmarkReadFileSchemaMap(b *testing.B) {
+	type row struct {
+		M map[string]int32 `parquet:"m"`
+	}
+	input := make([]row, 1024)
+	for i := range input {
+		input[i].M = map[string]int32{"a": int32(i), "b": int32(i + 1)}
+	}
+	var buf bytes.Buffer
+	w := NewGenericWriter[row](&buf)
+	if _, err := w.Write(input); err != nil {
+		b.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		b.Fatal(err)
+	}
+	data := bytes.NewReader(buf.Bytes())
+	f, err := OpenFile(data, int64(buf.Len()))
+	if err != nil {
+		b.Fatal(err)
+	}
+	r := NewGenericReader[row](data, f.Schema())
+	defer r.Close()
+	rows := make([]row, 128)
+	read := func() {
+		r.Reset()
+		count := 0
+		for {
+			n, err := r.Read(rows)
+			count += n
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+		if count != len(input) {
+			b.Fatalf("read %d rows, want %d", count, len(input))
+		}
+	}
+	read()
+	b.ReportAllocs()
+	for b.Loop() {
+		read()
+	}
+}
+
 func TestColumnBufferNumericStringConversion(t *testing.T) {
 	// These strings are accepted by strconv.ParseFloat. FLOAT and DOUBLE must
 	// store the bits of ParseFloat at the column precision, in plain and

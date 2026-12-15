@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -2009,6 +2010,231 @@ func assertPointerFixedKey(t *testing.T, group string, optional bool) {
 			t.Fatalf("key=%v value=%d", k, v)
 		}
 	}
+}
+
+// TestReadMapAssignableUnchanged locks reads that already succeed next to the
+// shapes that used to panic in reflect. File-schema reconstruction and a Go
+// schema read are both recorded, including where those two disagree.
+func TestReadMapAssignableUnchanged(t *testing.T) {
+	for _, group := range []string{"key_value", "entries"} {
+		t.Run(group, func(t *testing.T) {
+			type arrayRow struct {
+				M map[[4]byte]int32 `parquet:"m"`
+			}
+			for _, spec := range []struct {
+				name    string
+				key     Node
+				raw     []byte
+				fileKey [4]byte
+				goKey   [4]byte
+				goErr   string
+			}{
+				{name: "string4", key: String(), raw: []byte("abcd"), fileKey: [4]byte{'a', 'b', 'c', 'd'}, goKey: [4]byte{0xab, 0xcd}},
+				{name: "string5", key: String(), raw: []byte("abcde"), fileKey: [4]byte{'a', 'b', 'c', 'd'}, goErr: "odd length hex string"},
+				{name: "bytes4", key: Leaf(ByteArrayType), raw: []byte("abcd"), fileKey: [4]byte{'a', 'b', 'c', 'd'}, goKey: [4]byte{'a', 'b', 'c', 'd'}},
+				{name: "bytes2", key: Leaf(ByteArrayType), raw: []byte("ab"), goKey: [4]byte{'a', 'b'}},
+				{name: "bytes0", key: Leaf(ByteArrayType), raw: []byte{}, goKey: [4]byte{}},
+			} {
+				t.Run(spec.name, func(t *testing.T) {
+					root := Group{"m": readMapNode(group, spec.key, Int(32))}
+					schema := NewSchema("schema", root)
+					key := mustLeaf(t, schema, "m", group, "key")
+					value := mustLeaf(t, schema, "m", group, "value")
+					row := mapEntryRow(key, value, []Value{ByteArrayValue(spec.raw)}, []Value{Int32Value(7)})
+					f := writeTestFile(t, root, []Row{row})
+					data := fileBytes(t, f)
+					if spec.name != "bytes2" && spec.name != "bytes0" {
+						want := []arrayRow{{M: map[[4]byte]int32{spec.fileKey: 7}}}
+						assertTypedMaps(t, root, []Row{row}, want)
+					}
+					// A Go schema always names the repeated group key_value.
+					// An entries file does not match that schema, so the read
+					// is an empty map. key_value keeps the converted key.
+					wantGo := []arrayRow{{M: map[[4]byte]int32{}}}
+					wantErr := ""
+					if group == "key_value" {
+						wantGo = []arrayRow{{M: map[[4]byte]int32{spec.goKey: 7}}}
+						wantErr = spec.goErr
+					}
+					got, err := readGoRows[arrayRow](t, data)
+					if wantErr != "" {
+						if err == nil || !strings.Contains(err.Error(), wantErr) {
+							t.Fatalf("go schema err=%v, want %s", err, wantErr)
+						}
+					} else if err != nil || !reflect.DeepEqual(got, wantGo) {
+						t.Fatalf("go schema got %#v err=%v, want %#v", got, err, wantGo)
+					}
+					classic, err := readClassicAll[arrayRow](t, data)
+					if wantErr != "" {
+						if err == nil || !strings.Contains(err.Error(), wantErr) {
+							t.Fatalf("Reader.Read err=%v, want %s", err, wantErr)
+						}
+					} else if err != nil || !reflect.DeepEqual(classic, wantGo) {
+						t.Fatalf("Reader.Read got %#v err=%v, want %#v", classic, err, wantGo)
+					}
+				})
+			}
+
+			root := Group{"m": readMapNode(group, Leaf(ByteArrayType), Int(32))}
+			schema := NewSchema("schema", root)
+			key := mustLeaf(t, schema, "m", group, "key")
+			value := mustLeaf(t, schema, "m", group, "value")
+			present := mapEntryRow(key, value, []Value{ByteArrayValue([]byte("ab"))}, []Value{Int32Value(7)})
+			type anyRow struct {
+				M map[any]int32 `parquet:"m"`
+			}
+			if group == "key_value" {
+				data := fileBytes(t, writeTestFile(t, root, []Row{present}))
+				if got, err := readGoRows[anyRow](t, data); err != nil || !reflect.DeepEqual(got, []anyRow{{M: map[any]int32{struct{}{}: 7}}}) {
+					t.Fatalf("map[any] byte array go schema %#v err=%v", got, err)
+				}
+				if got, err := readClassicAll[anyRow](t, data); err != nil || !reflect.DeepEqual(got, []anyRow{{M: map[any]int32{struct{}{}: 7}}}) {
+					t.Fatalf("map[any] byte array Reader.Read %#v err=%v", got, err)
+				}
+			}
+
+			gkey := Group{"a": Int(32), "b": Int(32)}
+			root = Group{"m": readMapNode(group, gkey, Int(32))}
+			schema = NewSchema("schema", root)
+			a := mustLeaf(t, schema, "m", group, "key", "a")
+			b := mustLeaf(t, schema, "m", group, "key", "b")
+			value = mustLeaf(t, schema, "m", group, "value")
+			present = Row{
+				Int32Value(1).Level(0, a.MaxDefinitionLevel, a.ColumnIndex),
+				Int32Value(2).Level(0, b.MaxDefinitionLevel, b.ColumnIndex),
+				Int32Value(7).Level(0, value.MaxDefinitionLevel, value.ColumnIndex),
+			}
+			f := writeTestFile(t, root, []Row{present})
+			raw := readMapShapeRows(t, fileBytes(t, f))
+			var gotAny anyRow
+			if err := f.Schema().Reconstruct(&gotAny, raw[0].Clone()); err != nil || len(gotAny.M) != 1 {
+				t.Fatalf("comparable group key %#v err=%v", gotAny, err)
+			}
+			for k, v := range gotAny.M {
+				rv := reflect.ValueOf(k)
+				if rv.Field(0).Int() != 1 || rv.Field(1).Int() != 2 || v != 7 {
+					t.Fatalf("key=%#v value=%d", k, v)
+				}
+			}
+			if group == "key_value" {
+				if got, err := readGoRows[anyRow](t, fileBytes(t, f)); err != nil || !reflect.DeepEqual(got, []anyRow{{M: map[any]int32{struct{}{}: 7}}}) {
+					t.Fatalf("comparable group go schema %#v err=%v", got, err)
+				}
+			}
+
+			root = Group{"m": readMapNode(group, String(), nil)}
+			schema = NewSchema("schema", root)
+			key = mustLeaf(t, schema, "m", group, "key")
+			type sliceRow struct {
+				M []int32 `parquet:"m"`
+			}
+			empty := writeTestFile(t, root, []Row{levelRow(schema, 0)})
+			if got := readWithFileSchema[sliceRow](t, empty); !reflect.DeepEqual(got, []sliceRow{{M: []int32{}}}) {
+				t.Fatalf("empty key-only slice %#v", got)
+			}
+			if group == "key_value" {
+				dataRow := Row{
+					ByteArrayValue([]byte("a")).Level(0, key.MaxDefinitionLevel, key.ColumnIndex),
+					ByteArrayValue([]byte("b")).Level(1, key.MaxDefinitionLevel, key.ColumnIndex),
+				}
+				data := fileBytes(t, writeTestFile(t, root, []Row{dataRow}))
+				if got, err := readGoRows[sliceRow](t, data); err != nil || !reflect.DeepEqual(got, []sliceRow{{M: []int32{}}}) {
+					t.Fatalf("key-only go schema %#v err=%v", got, err)
+				}
+				if got, err := readClassicAll[sliceRow](t, data); err != nil || !reflect.DeepEqual(got, []sliceRow{{M: []int32{}}}) {
+					t.Fatalf("key-only Reader.Read %#v err=%v", got, err)
+				}
+
+				root = Group{"m": readMapNode(group, String(), Int(32))}
+				schema = NewSchema("schema", root)
+				key = mustLeaf(t, schema, "m", group, "key")
+				value = mustLeaf(t, schema, "m", group, "value")
+				ptrRows := []Row{
+					levelRow(schema, 0),
+					mapEntryRow(key, value, []Value{ByteArrayValue([]byte("a"))}, []Value{Int32Value(9)}),
+				}
+				type ptrRow struct {
+					M *map[string]int32 `parquet:"m"`
+				}
+				data = fileBytes(t, writeTestFile(t, root, ptrRows))
+				wantPtr := []ptrRow{{M: &map[string]int32{}}, {M: &map[string]int32{"a": 9}}}
+				if got, err := readGoRows[ptrRow](t, data); err != nil || !reflect.DeepEqual(got, wantPtr) {
+					t.Fatalf("pointer go schema %#v err=%v", got, err)
+				}
+				if got, err := readClassicAll[ptrRow](t, data); err != nil || !reflect.DeepEqual(got, wantPtr) {
+					t.Fatalf("pointer Reader.Read %#v err=%v", got, err)
+				}
+
+				root = Group{"m": readMapNode(group, Timestamp(Nanosecond), Int(32))}
+				schema = NewSchema("schema", root)
+				key = mustLeaf(t, schema, "m", group, "key")
+				value = mustLeaf(t, schema, "m", group, "value")
+				present = mapEntryRow(key, value, []Value{Int64Value(0)}, []Value{Int32Value(4)})
+				type timeRow struct {
+					M map[time.Time]string `parquet:"m"`
+				}
+				data = fileBytes(t, writeTestFile(t, root, []Row{present}))
+				wantTime := []timeRow{{M: map[time.Time]string{time.Unix(0, 0).UTC(): "4"}}}
+				if got, err := readGoRows[timeRow](t, data); err != nil || !reflect.DeepEqual(got, wantTime) {
+					t.Fatalf("time key go schema %#v err=%v", got, err)
+				}
+				if got, err := readClassicAll[timeRow](t, data); err != nil || !reflect.DeepEqual(got, wantTime) {
+					t.Fatalf("time key Reader.Read %#v err=%v", got, err)
+				}
+			}
+		})
+	}
+}
+
+func readGoRows[T any](t *testing.T, data []byte) ([]T, error) {
+	t.Helper()
+	var got []T
+	var err error
+	assertNoPanic(t, func() {
+		r := NewGenericReader[T](bytes.NewReader(data))
+		t.Cleanup(func() { r.Close() })
+		buf := make([]T, 8)
+		var n int
+		n, err = r.Read(buf)
+		if errors.Is(err, io.EOF) {
+			err = nil
+		}
+		got = append([]T(nil), buf[:n]...)
+	})
+	return got, err
+}
+
+func readClassicAll[T any](t *testing.T, data []byte) ([]T, error) {
+	t.Helper()
+	var got []T
+	var err error
+	assertNoPanic(t, func() {
+		r := NewReader(bytes.NewReader(data))
+		t.Cleanup(func() { r.Close() })
+		for {
+			var row T
+			err = r.Read(&row)
+			if errors.Is(err, io.EOF) {
+				err = nil
+				return
+			}
+			if err != nil {
+				return
+			}
+			got = append(got, row)
+		}
+	})
+	return got, err
+}
+
+func assertNoPanic(t *testing.T, fn func()) {
+	t.Helper()
+	defer func() {
+		if rec := recover(); rec != nil {
+			t.Fatalf("panic: %v", rec)
+		}
+	}()
+	fn()
 }
 
 func writeTyped[T any](t *testing.T, rows []T) []byte {
