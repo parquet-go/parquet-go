@@ -499,9 +499,25 @@ func timeKeyRows(t *testing.T, group string, keyNode, valueNode Node, keyValue, 
 	return root, []Row{levelRow(schema, 0), one, many}
 }
 
+func TestColumnsMissingUsesMapColumnBase(t *testing.T) {
+	key := ByteArrayValue([]byte("a")).Level(0, 1, 3)
+	value := Int32Value(1).Level(0, 1, 4)
+	if columnsMissing([][]Value{{key}, {value}}) {
+		t.Fatal("a complete map that does not start at column zero was missing")
+	}
+	if !columnsMissing([][]Value{{key}, {}}) {
+		t.Fatal("an empty value column was present")
+	}
+	again := ByteArrayValue([]byte("b")).Level(0, 1, 3)
+	if !columnsMissing([][]Value{{key}, {again}}) {
+		t.Fatal("two columns with the same index were present")
+	}
+}
+
 // TestReconstructMapOmittedColumn is a concrete Go map, which uses the fast
 // reconstruct function. An omitted column is empty. Reconstruct must return
-// an error instead of panicking on columns[0][0] or column[:1].
+// an error instead of panicking on columns[0][0] or column[:1]. A map that
+// follows another field is the same path: its columns do not start at zero.
 func TestReconstructMapOmittedColumn(t *testing.T) {
 	type row struct {
 		M map[string]int32 `parquet:"m"`
@@ -542,4 +558,37 @@ func TestReconstructMapOmittedColumn(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestReconstructMapAfterField(t *testing.T) {
+	type row struct {
+		ID int32            `parquet:"id"`
+		M  map[string]int32 `parquet:"m"`
+	}
+	schema := SchemaOf(row{})
+	in := row{ID: 7, M: map[string]int32{"a": 1, "b": 2}}
+	full := schema.Deconstruct(nil, in)
+	var got row
+	if err := schema.Reconstruct(&got, full.Clone()); err != nil || !reflect.DeepEqual(got, in) {
+		t.Fatalf("got %#v err=%v", got, err)
+	}
+	valueCol := 0
+	for _, v := range full {
+		if v.Column() > valueCol {
+			valueCol = v.Column()
+		}
+	}
+	partial := make(Row, 0, len(full))
+	for _, v := range full {
+		if v.Column() != valueCol {
+			partial = append(partial, v)
+		}
+	}
+	assertNoPanic(t, func() {
+		var out row
+		err := schema.Reconstruct(&out, partial.Clone())
+		if !errors.Is(err, errAssign) && !errors.Is(err, errMapDest) {
+			t.Fatalf("omit value column err=%v out=%#v", err, out)
+		}
+	})
 }

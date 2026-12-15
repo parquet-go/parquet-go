@@ -1559,14 +1559,19 @@ func installMapRead(node Node, base reconstructFunc) reconstructFunc {
 }
 
 func columnsMissing(columns [][]Value) bool {
-	if len(columns) == 0 {
+	if len(columns) == 0 || len(columns[0]) == 0 {
+		return true
+	}
+	// columns is the map's own slice, so the first leaf is not schema column
+	// zero when the map follows another field. The leaves of one map are
+	// contiguous. An empty column, or a row split onto the wrong slots, is
+	// not.
+	base := columns[0][0].Column()
+	if base < 0 {
 		return true
 	}
 	for i, column := range columns {
-		// Row.Range numbers groups from zero. A row that starts at a later
-		// column is split across the wrong slots, and an omitted column is
-		// empty. Either one panics in the entry loop.
-		if len(column) == 0 || column[0].Column() != i {
+		if len(column) == 0 || column[0].Column() != base+i {
 			return true
 		}
 	}
