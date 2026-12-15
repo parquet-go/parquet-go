@@ -1666,7 +1666,9 @@ func rejectMapDest(node Node, dest reflect.Type) error {
 	if valueNode == nil {
 		return nil
 	}
-	return rejectStoredValue(valueNode, dest.Elem())
+	// A flat value drops a decimal annotation unless the entry keeps the
+	// schema node. A kept node still uses decimalType.AssignValue.
+	return rejectStored(valueNode, dest.Elem(), mapEntryKeepsSchema(keyValue))
 }
 
 func rejectKeyOnlyDest(key Node, dest reflect.Type) error {
@@ -1677,7 +1679,7 @@ func rejectKeyOnlyDest(key Node, dest reflect.Type) error {
 	if dest.Kind() != reflect.Slice {
 		return fmt.Errorf("%w (%s)", errRepeatedDest, dest)
 	}
-	if err := rejectStoredValue(key, dest.Elem()); err != nil {
+	if err := rejectStored(key, dest.Elem(), true); err != nil {
 		return fmt.Errorf("%w (%s)", errAssign, dest.Elem())
 	}
 	return nil
@@ -1687,6 +1689,10 @@ func rejectKeyOnlyDest(key Node, dest reflect.Type) error {
 // Lists and maps use the collection errors. A leaf uses the kinds AssignValue
 // accepts. Optional leaves read into the inner type.
 func rejectStoredValue(node Node, dest reflect.Type) error {
+	return rejectStored(node, dest, false)
+}
+
+func rejectStored(node Node, dest reflect.Type, strictDecimal bool) error {
 	if node == nil || dest == nil || dest.Kind() == reflect.Interface {
 		return nil
 	}
@@ -1703,7 +1709,7 @@ func rejectStoredValue(node Node, dest reflect.Type) error {
 		if !ok || elem == nil || !elem.Leaf() {
 			return nil
 		}
-		if err := rejectStoredValue(elem, dest.Elem()); err != nil {
+		if err := rejectStored(elem, dest.Elem(), true); err != nil {
 			return fmt.Errorf("%w (%s)", errAssign, dest)
 		}
 		return nil
@@ -1716,7 +1722,7 @@ func rejectStoredValue(node Node, dest reflect.Type) error {
 		if !ok {
 			return nil
 		}
-		if err := rejectStoredValue(fieldByName(keyValue, "value"), dest.Elem()); err != nil {
+		if err := rejectStored(fieldByName(keyValue, "value"), dest.Elem(), mapEntryKeepsSchema(keyValue)); err != nil {
 			return err
 		}
 		return nil
@@ -1740,18 +1746,25 @@ func rejectStoredValue(node Node, dest reflect.Type) error {
 		return nil
 	}
 	decimal := logicalTypeIs[*format.DecimalType](node.Type().LogicalType())
-	if decimal && decimalAssignsTo(node, dest) {
+	if decimal && decimalAssignsTo(node, dest, strictDecimal) {
 		return nil
 	}
 	if dest.Kind() == reflect.Pointer {
-		// Byte-array AssignValue fills one pointer itself. An optional column
-		// is unwrapped once, then assigned to the element. A required scalar
-		// stored into a pointer, or more than one pointer, panics.
+		// Byte-array AssignValue fills one pointer itself. DATE and TIMESTAMP
+		// AssignValue accept *time.Time. An optional column is unwrapped once,
+		// so **time.Time is that pointer after the unwrap. A required scalar
+		// stored into any other pointer panics.
 		if leafAssignsTo(node, dest) {
 			return nil
 		}
+		if temporalMapLeaf(node) && dest == reflect.TypeFor[*time.Time]() {
+			return nil
+		}
 		if node.Optional() && dest.Elem().Kind() != reflect.Pointer {
-			return rejectStoredValue(node, dest.Elem())
+			return rejectStored(node, dest.Elem(), strictDecimal)
+		}
+		if node.Optional() && temporalMapLeaf(node) && dest.Elem() == reflect.TypeFor[*time.Time]() {
+			return nil
 		}
 		return fmt.Errorf("%w (%s)", errAssign, dest)
 	}
@@ -1846,17 +1859,26 @@ func leafAssignsTo(node Node, dest reflect.Type) bool {
 // integer assignment and accepts a wider integer. A byte-array decimal accepts
 // a byte slice, a string, and floating point. A fixed-length decimal accepts a
 // byte slice, an array of the same length, and a UUID string.
-func decimalAssignsTo(node Node, dest reflect.Type) bool {
+func decimalAssignsTo(node Node, dest reflect.Type, strict bool) bool {
 	if dest == bigFloatType || dest == bigFloatPtrType {
 		return true
 	}
 	switch node.Type().Kind() {
 	case Int32, Int64:
+		// A flat map drops the annotation and the physical assignment accepts
+		// a wider integer. A list element, a key-only key, and an entry that
+		// keeps the schema node use decimalType.AssignValue, which accepts
+		// only the physical width.
 		switch dest.Kind() {
-		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
-			reflect.Float32, reflect.Float64:
+		case reflect.Float32, reflect.Float64:
 			return true
+		case reflect.Int32:
+			return node.Type().Kind() == Int32 || !strict
+		case reflect.Int64:
+			return node.Type().Kind() == Int64 || !strict
+		case reflect.Int, reflect.Int8, reflect.Int16,
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+			return !strict
 		default:
 			return false
 		}
