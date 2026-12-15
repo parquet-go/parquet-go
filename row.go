@@ -528,14 +528,16 @@ func deconstructFuncOfList(columnIndex uint16, node Node) (uint16, deconstructFu
 // string is decimal text, not a time.
 //
 // A value type that cannot convert to the schema value, such as an optional
-// column read into a non-pointer, still keeps the schema key. The key is
-// converted after it is read. time.Time stays the destination type so a DATE
-// or TIMESTAMP can be assigned.
-func makeKeyValueType(keyValueElem reflect.Type, actualKey, actualVal reflect.Type) reflect.Type {
+// column read into a non-pointer, normally keeps the destination key. JSON
+// decoding, time.Time assignment, and pointer assignment all write into that
+// type. A string destination that is not JSON keeps the schema key instead,
+// so a fixed-length array or INT96 is converted to a string after it is read
+// rather than assigned directly into the string.
+func makeKeyValueType(keyValueElem reflect.Type, actualKey, actualVal reflect.Type, schemaStringKey bool) reflect.Type {
 	schemaKey := keyValueElem.Field(0).Type
 	schemaVal := keyValueElem.Field(1).Type
 	if actualVal == schemaVal || actualVal.ConvertibleTo(schemaVal) {
-		if !mapKeyKeepsDestinationType(actualKey, schemaKey) {
+		if !temporalMapKeyDestination(actualKey, schemaKey) {
 			return keyValueElem
 		}
 		return reflect.StructOf([]reflect.StructField{
@@ -543,9 +545,9 @@ func makeKeyValueType(keyValueElem reflect.Type, actualKey, actualVal reflect.Ty
 			{Name: keyValueElem.Field(1).Name, Type: schemaVal, Tag: keyValueElem.Field(1).Tag},
 		})
 	}
-	keyType := schemaKey
-	if mapKeyKeepsDestinationType(actualKey, schemaKey) {
-		keyType = actualKey
+	keyType := actualKey
+	if schemaStringKey && actualKey.Kind() == reflect.String {
+		keyType = schemaKey
 	}
 	return reflect.StructOf([]reflect.StructField{
 		{Name: keyValueElem.Field(0).Name, Type: keyType, Tag: keyValueElem.Field(0).Tag},
@@ -553,10 +555,10 @@ func makeKeyValueType(keyValueElem reflect.Type, actualKey, actualVal reflect.Ty
 	})
 }
 
-// mapKeyKeepsDestinationType reports whether the reconstructed entry must use
-// the destination key type. time.Time is that case: the logical type converts
-// the stored integer only when the field is a time.Time.
-func mapKeyKeepsDestinationType(actualKey, schemaKey reflect.Type) bool {
+// temporalMapKeyDestination reports whether a value type that already matches
+// the schema must still use the destination key. time.Time is that case: the
+// logical type converts the stored integer only when the field is a time.Time.
+func temporalMapKeyDestination(actualKey, schemaKey reflect.Type) bool {
 	return actualKey == reflect.TypeFor[time.Time]() && !actualKey.ConvertibleTo(schemaKey)
 }
 
@@ -662,7 +664,7 @@ func deconstructFuncOfMap(columnIndex uint16, node Node) (uint16, deconstructFun
 		levels.repetitionDepth++
 		levels.definitionLevel++
 
-		elem := reflect.New(makeKeyValueType(keyValueElem, mapValue.Type().Key(), mapValue.Type().Elem())).Elem()
+		elem := reflect.New(makeKeyValueType(keyValueElem, mapValue.Type().Key(), mapValue.Type().Elem(), false)).Elem()
 		k := elem.Field(0)
 		v := elem.Field(1)
 
@@ -1109,7 +1111,7 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 	// Keep the original entry type for typed destinations and other values.
 	var untypedEntryType reflect.Type
 	if logicalTypeIs[*format.StringType](valueNode.Type().LogicalType()) && keyValueElem.Field(1).Type == reflect.TypeFor[[]byte]() {
-		untypedEntryType = makeKeyValueType(keyValueElem, keyValueElem.Field(0).Type, reflect.TypeFor[any]())
+		untypedEntryType = makeKeyValueType(keyValueElem, keyValueElem.Field(0).Type, reflect.TypeFor[any](), false)
 	}
 	// Same case as deconstruct. The synthetic int32 or int64 schema makes
 	// AssignValue call reflect.Set of that integer into a time.Time.
@@ -1122,6 +1124,7 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 			keyInteger:       keyInteger,
 			keyUnsigned:      keyUnsigned,
 			keyBits:          keyBits,
+			keyJSON:          jsonLeaf(fieldByName(keyValue, "key")),
 			valueUint64:      valueUint64,
 		})
 	}
@@ -1149,6 +1152,7 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 			keyInteger:       keyInteger,
 			keyUnsigned:      keyUnsigned,
 			keyBits:          keyBits,
+			keyJSON:          jsonLeaf(fieldByName(keyValue, "key")),
 			valueUint64:      valueUint64,
 		})
 	}
@@ -1266,6 +1270,9 @@ type mapReconstructor struct {
 	keyInteger       bool
 	keyUnsigned      bool
 	keyBits          uint
+	// keyJSON is set when the key column is JSON. A mismatched value still
+	// assigns that key into the destination type so numbers and bools decode.
+	keyJSON bool
 	// valueUint64 is set when the value column is UINT_64. Untyped map
 	// values otherwise use the physical int64 Go type.
 	valueUint64 bool
@@ -1322,7 +1329,7 @@ func (r *mapReconstructor) reconstruct(value reflect.Value, levels columnLevels,
 		}
 		actualVal = entryType.Field(1).Type
 	}
-	elemType := makeKeyValueType(entryType, k, actualVal)
+	elemType := makeKeyValueType(entryType, k, actualVal, !r.keyJSON)
 	elem := b.mapEntry
 	if !elem.IsValid() || elem.Type() != elemType {
 		elem = reflect.New(elemType).Elem()
