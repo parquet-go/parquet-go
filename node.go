@@ -575,7 +575,7 @@ func mapEntryByPosition(repeated Node) (keyValue Node, keyOnly bool, ok bool) {
 		if children[0].Name() == "key" {
 			return repeated, true, true
 		}
-		return &mapEntryView{Node: repeated, fields: []Field{asField("key", children[0])}}, true, true
+		return &mapEntryView{Node: repeated, fields: []Field{mapEntryField("key", children[0])}}, true, true
 	case 2:
 		key, value := children[0], children[1]
 		if fieldByName(repeated, "key") != nil && fieldByName(repeated, "value") != nil {
@@ -589,7 +589,7 @@ func mapEntryByPosition(repeated Node) (keyValue Node, keyOnly bool, ok bool) {
 		}
 		return &mapEntryView{
 			Node:   repeated,
-			fields: []Field{asField("key", key), asField("value", value)},
+			fields: []Field{mapEntryField("key", key), mapEntryField("value", value)},
 		}, false, true
 	default:
 		return nil, false, false
@@ -607,6 +607,28 @@ type mapEntryView struct {
 func (n *mapEntryView) Fields() []Field { return n.fields }
 
 func (n *mapEntryView) GoType() reflect.Type { return goTypeOf(n) }
+
+// mapEntryField renames one map entry field. A DATE, TIMESTAMP, or JSON leaf
+// is reconstructed from the schema node, which looks the field up in the
+// entry struct. namedNode.Value cannot do that lookup.
+func mapEntryField(name string, node Node) Field {
+	if field, ok := node.(Field); ok && field.Name() == name {
+		return field
+	}
+	return renamedField{Node: node, name: name}
+}
+
+type renamedField struct {
+	Node
+	name string
+}
+
+func (f renamedField) Name() string { return f.name }
+
+func (f renamedField) Value(base reflect.Value) reflect.Value {
+	field := groupField{Node: f.Node, name: f.name}
+	return field.Value(base)
+}
 
 func mapKeyValueOf(node Node) (keyValue Node, keyOnly bool) {
 	keyValue, keyOnly, ok := mapKeyValue(node)

@@ -373,6 +373,80 @@ func TestReadGroupSchemaIntoMap(t *testing.T) {
 	read([]map[string]any{{"keep": "no"}})
 }
 
+func TestReadRenamedTemporalAndJSONMap(t *testing.T) {
+	day := Int32Value(20000)
+	millis := Int64Value(1_700_000_000_000)
+	payload := ByteArrayValue([]byte(`{"a":1}`))
+	for _, test := range []struct {
+		name  string
+		value Node
+		cell  Value
+		null  bool
+	}{
+		{name: "date", value: Date(), cell: day},
+		{name: "timestamp", value: Timestamp(Millisecond), cell: millis},
+		{name: "json", value: JSON(), cell: payload},
+		{name: "optional date", value: Optional(Date()), cell: day, null: true},
+		{name: "optional timestamp", value: Optional(Timestamp(Millisecond)), cell: millis, null: true},
+		{name: "optional json", value: Optional(JSON()), cell: payload, null: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			standard := Group{"m": Map(String(), test.value)}
+			root := Group{"m": mapNode{Group{"entries": Repeated(orderedGroup{
+				Group: Group{"m_key": String(), "a_val": test.value},
+				order: []string{"m_key", "a_val"},
+			})}}}
+			schema := NewSchema("schema", root)
+			key := mustLeaf(t, schema, "m", "entries", "m_key")
+			value := mustLeaf(t, schema, "m", "entries", "a_val")
+			std := NewSchema("schema", standard)
+			stdKey := mustLeaf(t, std, "m", "key_value", "key")
+			stdValue := mustLeaf(t, std, "m", "key_value", "value")
+			if key.ColumnIndex != stdKey.ColumnIndex || value.ColumnIndex != stdValue.ColumnIndex ||
+				key.MaxDefinitionLevel != stdKey.MaxDefinitionLevel || value.MaxDefinitionLevel != stdValue.MaxDefinitionLevel {
+				t.Fatalf("levels differ from key_value")
+			}
+			rows := []Row{{
+				ByteArrayValue([]byte("a")).Level(0, key.MaxDefinitionLevel, key.ColumnIndex),
+				test.cell.Level(0, value.MaxDefinitionLevel, value.ColumnIndex),
+			}}
+			if test.null {
+				rows = append(rows, Row{
+					ByteArrayValue([]byte("b")).Level(0, key.MaxDefinitionLevel, key.ColumnIndex),
+					NullValue().Level(0, key.MaxDefinitionLevel, value.ColumnIndex),
+				})
+			}
+			got := readMapAny(t, root, rows)
+			want := readMapAny(t, standard, rows)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("renamed %#v, standard %#v", got, want)
+			}
+		})
+	}
+
+	t.Run("date key", func(t *testing.T) {
+		root := Group{"m": mapNode{Group{"entries": Repeated(orderedGroup{
+			Group: Group{"day": Date(), "label": String()},
+			order: []string{"day", "label"},
+		})}}}
+		schema := NewSchema("schema", root)
+		key := mustLeaf(t, schema, "m", "entries", "day")
+		value := mustLeaf(t, schema, "m", "entries", "label")
+		if key.ColumnIndex != 0 || value.ColumnIndex != 1 {
+			t.Fatalf("column order = day %d label %d", key.ColumnIndex, value.ColumnIndex)
+		}
+		rows := []Row{{
+			Int32Value(20000).Level(0, key.MaxDefinitionLevel, key.ColumnIndex),
+			ByteArrayValue([]byte("late")).Level(0, value.MaxDefinitionLevel, value.ColumnIndex),
+		}}
+		got := readMapAny(t, root, rows)
+		want := readMapAny(t, Group{"m": Map(Date(), String())}, rows)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("renamed %#v, standard %#v", got, want)
+		}
+	})
+}
+
 func TestMapKeyValueStaysStrict(t *testing.T) {
 	for _, node := range []Node{
 		mapNode{Group{"entries": Repeated(Group{"key": String(), "value": Optional(Int(64))})}},
