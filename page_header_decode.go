@@ -2,120 +2,24 @@ package parquet
 
 import (
 	"bufio"
-	"encoding/binary"
-	"errors"
-	"fmt"
-	"io"
-	"math"
 
 	"github.com/parquet-go/parquet-go/encoding/thrift"
 	"github.com/parquet-go/parquet-go/format"
+	"github.com/parquet-go/parquet-go/internal/thriftcompact"
 )
 
-const maxPageHeaderSkipDepth = 64
+const maxPageHeaderSkipDepth = thriftcompact.MaxSkipDepth
 
-var errPageHeaderNestingTooDeep = errors.New("page header nesting depth exceeded")
+var errPageHeaderNestingTooDeep = thriftcompact.ErrNestingTooDeep
 
 // decodePageHeader decodes a Thrift Compact Protocol PageHeader directly into h
 // without reflection or heap allocations. Page-level Statistics are skipped
 // without allocating because FilePages never reads them.
 func decodePageHeader(r *bufio.Reader, h *format.PageHeader) error {
-	cr := compactPageHeaderReader{r: r}
-	return cr.decodePageHeader(h)
+	return decodePageHeaderFrom(thriftcompact.StreamReader{R: r}, h)
 }
 
-type compactPageHeaderReader struct {
-	r *bufio.Reader
-}
-
-func (c *compactPageHeaderReader) readByte(allowEOF bool) (byte, error) {
-	b, err := c.r.ReadByte()
-	if err == io.EOF && !allowEOF {
-		return 0, io.ErrUnexpectedEOF
-	}
-	return b, err
-}
-
-func (c *compactPageHeaderReader) discard(n int) error {
-	if n == 0 {
-		return nil
-	}
-	_, err := c.r.Discard(n)
-	if err == io.EOF {
-		return io.ErrUnexpectedEOF
-	}
-	return err
-}
-
-func (c *compactPageHeaderReader) readUvarint() (uint64, error) {
-	u, err := binary.ReadUvarint(c.r)
-	if err == io.EOF {
-		return 0, io.ErrUnexpectedEOF
-	}
-	return u, err
-}
-
-func (c *compactPageHeaderReader) readVarint() (int64, error) {
-	v, err := binary.ReadVarint(c.r)
-	if err == io.EOF {
-		return 0, io.ErrUnexpectedEOF
-	}
-	return v, err
-}
-
-func (c *compactPageHeaderReader) readInt16() (int16, error) {
-	v, err := c.readVarint()
-	if err != nil {
-		return 0, err
-	}
-	if v < math.MinInt16 || v > math.MaxInt16 {
-		return 0, fmt.Errorf("int16 varint out of range: %d", v)
-	}
-	return int16(v), nil
-}
-
-func (c *compactPageHeaderReader) readInt32() (int32, error) {
-	v, err := c.readVarint()
-	if err != nil {
-		return 0, err
-	}
-	if v < math.MinInt32 || v > math.MaxInt32 {
-		return 0, fmt.Errorf("int32 varint out of range: %d", v)
-	}
-	return int32(v), nil
-}
-
-func (c *compactPageHeaderReader) readLength(kind string) (int, error) {
-	u, err := c.readUvarint()
-	if err != nil {
-		return 0, err
-	}
-	if u > math.MaxInt32 {
-		return 0, fmt.Errorf("%s varint out of range: %d", kind, u)
-	}
-	return int(u), nil
-}
-
-func (c *compactPageHeaderReader) readField(lastFieldID int16, allowEOF bool) (int16, thrift.Type, error) {
-	b, err := c.readByte(allowEOF)
-	if err != nil {
-		return 0, 0, err
-	}
-	if b == 0 {
-		return 0, thrift.STOP, nil
-	}
-	typ := thrift.Type(b & 0x0f)
-	if delta := b >> 4; delta != 0 {
-		return lastFieldID + int16(delta), typ, nil
-	}
-	id, err := c.readInt16()
-	if err != nil {
-		return 0, 0, err
-	}
-	return id, typ, nil
-}
-
-func (c *compactPageHeaderReader) decodePageHeader(h *format.PageHeader) error {
+func decodePageHeaderFrom(c thriftcompact.StreamReader, h *format.PageHeader) error {
 	*h = format.PageHeader{}
 	var (
 		lastFieldID int16
@@ -123,7 +27,7 @@ func (c *compactPageHeaderReader) decodePageHeader(h *format.PageHeader) error {
 		numFields   int
 	)
 	for {
-		id, typ, err := c.readField(lastFieldID, numFields == 0)
+		id, typ, err := c.ReadField(lastFieldID, numFields == 0)
 		if err != nil {
 			return err
 		}
@@ -134,7 +38,7 @@ func (c *compactPageHeaderReader) decodePageHeader(h *format.PageHeader) error {
 		numFields++
 
 		if typ == thrift.I32 {
-			v, err := c.readInt32()
+			v, err := c.ReadInt32()
 			if err != nil {
 				return err
 			}
@@ -157,25 +61,25 @@ func (c *compactPageHeaderReader) decodePageHeader(h *format.PageHeader) error {
 		if typ == thrift.STRUCT {
 			switch id {
 			case 5:
-				if err := c.decodeDataPageHeader(&h.DataPageHeader.V); err != nil {
+				if err := decodeDataPageHeader(c, &h.DataPageHeader.V); err != nil {
 					return err
 				}
 				h.DataPageHeader.Valid = true
 				continue
 			case 6:
-				if err := c.skipStruct(1); err != nil {
+				if err := c.SkipStruct(1); err != nil {
 					return err
 				}
 				h.IndexPageHeader.Valid = true
 				continue
 			case 7:
-				if err := c.decodeDictionaryPageHeader(&h.DictionaryPageHeader.V); err != nil {
+				if err := decodeDictionaryPageHeader(c, &h.DictionaryPageHeader.V); err != nil {
 					return err
 				}
 				h.DictionaryPageHeader.Valid = true
 				continue
 			case 8:
-				if err := c.decodeDataPageHeaderV2(&h.DataPageHeaderV2.V); err != nil {
+				if err := decodeDataPageHeaderV2(c, &h.DataPageHeaderV2.V); err != nil {
 					return err
 				}
 				h.DataPageHeaderV2.Valid = true
@@ -183,7 +87,7 @@ func (c *compactPageHeaderReader) decodePageHeader(h *format.PageHeader) error {
 			}
 		}
 
-		if err := c.skip(typ, 1); err != nil {
+		if err := c.Skip(typ, 1); err != nil {
 			return err
 		}
 	}
@@ -195,13 +99,13 @@ func (c *compactPageHeaderReader) decodePageHeader(h *format.PageHeader) error {
 	return nil
 }
 
-func (c *compactPageHeaderReader) decodeDataPageHeader(h *format.DataPageHeader) error {
+func decodeDataPageHeader(c thriftcompact.StreamReader, h *format.DataPageHeader) error {
 	var (
 		lastFieldID int16
 		seen        uint8
 	)
 	for {
-		id, typ, err := c.readField(lastFieldID, false)
+		id, typ, err := c.ReadField(lastFieldID, false)
 		if err != nil {
 			return err
 		}
@@ -211,7 +115,7 @@ func (c *compactPageHeaderReader) decodeDataPageHeader(h *format.DataPageHeader)
 		lastFieldID = id
 
 		if typ == thrift.I32 {
-			v, err := c.readInt32()
+			v, err := c.ReadInt32()
 			if err != nil {
 				return err
 			}
@@ -233,7 +137,7 @@ func (c *compactPageHeaderReader) decodeDataPageHeader(h *format.DataPageHeader)
 		}
 
 		// Field 5 (Statistics) and any unknown or type-mismatched fields are skipped.
-		if err := c.skip(typ, 2); err != nil {
+		if err := c.Skip(typ, 2); err != nil {
 			return err
 		}
 	}
@@ -245,13 +149,13 @@ func (c *compactPageHeaderReader) decodeDataPageHeader(h *format.DataPageHeader)
 	return nil
 }
 
-func (c *compactPageHeaderReader) decodeDictionaryPageHeader(h *format.DictionaryPageHeader) error {
+func decodeDictionaryPageHeader(c thriftcompact.StreamReader, h *format.DictionaryPageHeader) error {
 	var (
 		lastFieldID int16
 		seen        uint8
 	)
 	for {
-		id, typ, err := c.readField(lastFieldID, false)
+		id, typ, err := c.ReadField(lastFieldID, false)
 		if err != nil {
 			return err
 		}
@@ -261,7 +165,7 @@ func (c *compactPageHeaderReader) decodeDictionaryPageHeader(h *format.Dictionar
 		lastFieldID = id
 
 		if typ == thrift.I32 {
-			v, err := c.readInt32()
+			v, err := c.ReadInt32()
 			if err != nil {
 				return err
 			}
@@ -276,12 +180,12 @@ func (c *compactPageHeaderReader) decodeDictionaryPageHeader(h *format.Dictionar
 			continue
 		}
 
-		if id == 3 && (typ == thrift.TRUE || typ == thrift.FALSE) {
+		if id == 3 && thriftcompact.IsBool(typ) {
 			h.IsSorted = typ == thrift.TRUE
 			continue
 		}
 
-		if err := c.skip(typ, 2); err != nil {
+		if err := c.Skip(typ, 2); err != nil {
 			return err
 		}
 	}
@@ -293,13 +197,13 @@ func (c *compactPageHeaderReader) decodeDictionaryPageHeader(h *format.Dictionar
 	return nil
 }
 
-func (c *compactPageHeaderReader) decodeDataPageHeaderV2(h *format.DataPageHeaderV2) error {
+func decodeDataPageHeaderV2(c thriftcompact.StreamReader, h *format.DataPageHeaderV2) error {
 	var (
 		lastFieldID int16
 		seen        uint8
 	)
 	for {
-		id, typ, err := c.readField(lastFieldID, false)
+		id, typ, err := c.ReadField(lastFieldID, false)
 		if err != nil {
 			return err
 		}
@@ -309,7 +213,7 @@ func (c *compactPageHeaderReader) decodeDataPageHeaderV2(h *format.DataPageHeade
 		lastFieldID = id
 
 		if typ == thrift.I32 {
-			v, err := c.readInt32()
+			v, err := c.ReadInt32()
 			if err != nil {
 				return err
 			}
@@ -336,13 +240,13 @@ func (c *compactPageHeaderReader) decodeDataPageHeaderV2(h *format.DataPageHeade
 			continue
 		}
 
-		if id == 7 && (typ == thrift.TRUE || typ == thrift.FALSE) {
+		if id == 7 && thriftcompact.IsBool(typ) {
 			h.IsCompressed = thrift.Null[bool]{V: typ == thrift.TRUE, Valid: true}
 			continue
 		}
 
 		// Field 8 (Statistics) and any unknown or type-mismatched fields are skipped.
-		if err := c.skip(typ, 2); err != nil {
+		if err := c.Skip(typ, 2); err != nil {
 			return err
 		}
 	}
@@ -362,125 +266,4 @@ func missingRequiredI32Field(seen, requiredMask uint8) error {
 		}
 	}
 	return nil
-}
-
-func (c *compactPageHeaderReader) skip(typ thrift.Type, depth int) error {
-	switch typ {
-	case thrift.TRUE, thrift.FALSE:
-		// Compact Protocol coalesces bool struct fields into the field header.
-		return nil
-	case thrift.I8:
-		_, err := c.readByte(false)
-		return err
-	case thrift.I16:
-		_, err := c.readInt16()
-		return err
-	case thrift.I32:
-		_, err := c.readInt32()
-		return err
-	case thrift.I64:
-		_, err := c.readVarint()
-		return err
-	case thrift.DOUBLE:
-		return c.discard(8)
-	case thrift.BINARY:
-		n, err := c.readLength("length")
-		if err != nil {
-			return err
-		}
-		return c.discard(n)
-	case thrift.LIST, thrift.SET:
-		return c.skipList(depth)
-	case thrift.MAP:
-		return c.skipMap(depth)
-	case thrift.STRUCT:
-		return c.skipStruct(depth)
-	case thrift.UUID:
-		return c.discard(16)
-	default:
-		return fmt.Errorf("skipping unsupported thrift type %d", typ)
-	}
-}
-
-func (c *compactPageHeaderReader) skipItem(typ thrift.Type, depth int) error {
-	switch typ {
-	case thrift.TRUE, thrift.FALSE:
-		// Bool elements inside containers occupy one byte even in Compact Protocol.
-		_, err := c.readByte(false)
-		return err
-	default:
-		return c.skip(typ, depth)
-	}
-}
-
-func (c *compactPageHeaderReader) skipList(depth int) error {
-	if depth >= maxPageHeaderSkipDepth {
-		return errPageHeaderNestingTooDeep
-	}
-	b, err := c.readByte(false)
-	if err != nil {
-		return err
-	}
-	size := int(b >> 4)
-	elemType := thrift.Type(b & 0x0f)
-	if size == 0x0f {
-		size, err = c.readLength("list size")
-		if err != nil {
-			return err
-		}
-	}
-	for range size {
-		if err := c.skipItem(elemType, depth+1); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (c *compactPageHeaderReader) skipMap(depth int) error {
-	if depth >= maxPageHeaderSkipDepth {
-		return errPageHeaderNestingTooDeep
-	}
-	size, err := c.readLength("map size")
-	if err != nil {
-		return err
-	}
-	if size == 0 {
-		return nil
-	}
-	b, err := c.readByte(false)
-	if err != nil {
-		return err
-	}
-	keyType := thrift.Type(b >> 4)
-	valType := thrift.Type(b & 0x0f)
-	for range size {
-		if err := c.skipItem(keyType, depth+1); err != nil {
-			return err
-		}
-		if err := c.skipItem(valType, depth+1); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (c *compactPageHeaderReader) skipStruct(depth int) error {
-	if depth >= maxPageHeaderSkipDepth {
-		return errPageHeaderNestingTooDeep
-	}
-	var lastFieldID int16
-	for {
-		id, typ, err := c.readField(lastFieldID, false)
-		if err != nil {
-			return err
-		}
-		if typ == thrift.STOP {
-			return nil
-		}
-		lastFieldID = id
-		if err := c.skip(typ, depth+1); err != nil {
-			return err
-		}
-	}
 }
