@@ -2,6 +2,7 @@ package thrift_test
 
 import (
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/parquet-go/parquet-go/encoding/thrift"
@@ -275,4 +276,363 @@ func TestUnmarshalSparseFieldIDs(t *testing.T) {
 			}
 		})
 	}
+}
+
+type reuseNested struct {
+	Ptr      *int64                   `thrift:"1,optional"`
+	Union    Union                    `thrift:"2,optional"`
+	Next     *reuseNested             `thrift:"3,optional"`
+	Count    int64                    `thrift:"4,optional"`
+	Embedded struct{ *ReuseEmbedded } `thrift:"5,optional"`
+	Private  struct{ *reuseInner }    `thrift:"6,optional"`
+	Untagged *int64
+}
+
+func TestUnmarshalReuseNested(t *testing.T) {
+	type middle struct {
+		Child reuseNested `thrift:"1,optional"`
+	}
+	type outer struct {
+		Child middle `thrift:"1,optional"`
+	}
+	for _, p := range protocols {
+		t.Run(p.name, func(t *testing.T) {
+			first := mustMarshal(t, p.proto, outer{Child: middle{Child: reuseNested{
+				Ptr:      new(int64(42)),
+				Union:    Union{Value: &UnionInt{V: 7}},
+				Next:     &reuseNested{Ptr: new(int64(9))},
+				Count:    12,
+				Embedded: struct{ *ReuseEmbedded }{&ReuseEmbedded{A: 9}},
+				Private:  struct{ *reuseInner }{&reuseInner{A: 3}},
+			}}})
+			for _, second := range []any{
+				struct{}{}, // outer Child absent
+				struct {
+					Child struct{} `thrift:"1"`
+				}{}, // inner Child absent
+				struct {
+					Child int64 `thrift:"1"`
+				}{Child: 1}, // mismatched outer Child
+			} {
+				untagged := new(int64(99))
+				dst := outer{Child: middle{Child: reuseNested{
+					Private:  struct{ *reuseInner }{new(reuseInner)},
+					Untagged: untagged,
+				}}}
+				mustUnmarshal(t, p.proto, first, &dst)
+				if err := thrift.Unmarshal(p.proto, first[:len(first)-1], &dst); err == nil {
+					t.Fatal("truncated struct decoded without error")
+				}
+				mustUnmarshal(t, p.proto, mustMarshal(t, p.proto, second), &dst)
+				if c := dst.Child.Child; c.Ptr != nil || c.Union.Value != nil || c.Next != nil || c.Embedded.ReuseEmbedded != nil || c.Private.reuseInner != nil {
+					t.Errorf("absent nested field retained pointer or union state: %+v", c)
+				}
+				if dst.Child.Child.Count != 12 {
+					t.Error("absent nested field changed non-pointer state")
+				}
+				if dst.Child.Child.Untagged != untagged {
+					t.Error("absent nested field cleared untagged pointer")
+				}
+			}
+
+			// A present nested field must retain in-place pointer and union
+			// reuse, including recursive pointer types.
+			dst := outer{Child: middle{Child: reuseNested{
+				Private: struct{ *reuseInner }{new(reuseInner)},
+			}}}
+			mustUnmarshal(t, p.proto, first, &dst)
+			ptr, member, next := dst.Child.Child.Ptr, dst.Child.Child.Union.Value, dst.Child.Child.Next
+			mustUnmarshal(t, p.proto, first, &dst)
+			if c := dst.Child.Child; c.Ptr != ptr || c.Union.Value != member || c.Next != next {
+				t.Error("present nested field did not reuse pointer or union allocations")
+			}
+
+			// Reused slice elements must also clear absent nested value structs.
+			type listHolder struct {
+				Items thrift.Slice[middle] `thrift:"1"`
+			}
+			var holder listHolder
+			listFirst := mustMarshal(t, p.proto, listHolder{Items: thrift.Slice[middle]{{Child: reuseNested{
+				Ptr:   new(int64(42)),
+				Union: Union{Value: &UnionInt{V: 7}},
+			}}}})
+			listSecond := mustMarshal(t, p.proto, struct {
+				Items thrift.Slice[struct{}] `thrift:"1"`
+			}{Items: thrift.Slice[struct{}]{{}}})
+			mustUnmarshal(t, p.proto, listFirst, &holder)
+			mustUnmarshal(t, p.proto, listSecond, &holder)
+			if len(holder.Items) != 1 || holder.Items[0].Child.Ptr != nil || holder.Items[0].Child.Union.Value != nil {
+				t.Errorf("absent nested field retained pointer or union state in reused slice element: %+v", holder.Items)
+			}
+
+			// Missing required field errors must not clear state prematurely,
+			// and a subsequent valid decode must still clear absent nested state.
+			type required struct {
+				Child middle `thrift:"1"`
+				Count int64  `thrift:"2,required"`
+			}
+			r := required{Child: dst.Child, Count: 1}
+			prev := r.Child.Child.Ptr
+			err := thrift.Unmarshal(p.proto, mustMarshal(t, p.proto, struct{}{}), &r)
+			if !errors.As(err, new(*thrift.MissingField)) {
+				t.Fatalf("missing required field: got %v", err)
+			}
+			if r.Child.Child.Ptr != prev {
+				t.Error("missing required field cleared state before returning the error")
+			}
+			mustUnmarshal(t, p.proto, mustMarshal(t, p.proto, struct {
+				Count int64 `thrift:"2"`
+			}{1}), &r)
+			if r.Child.Child.Ptr != nil || r.Child.Child.Union.Value != nil {
+				t.Error("absent nested field retained pointer or union state after error recovery")
+			}
+		})
+	}
+}
+
+type ReuseEmbedded struct {
+	A int64  `thrift:"1,optional"`
+	P *int64 `thrift:"100,optional"`
+}
+
+type ReuseEmbeddedOuter struct {
+	*ReuseEmbedded
+	B bool `thrift:"200,writezero"`
+}
+
+type reuseNestedEmbedded struct {
+	A int64  `thrift:"1,optional"`
+	P *int64 `thrift:"2,optional"`
+}
+
+type reuseTreeBody struct {
+	Branch reuseTreeNode `thrift:"1"`
+	N      *int64        `thrift:"2"`
+}
+
+type reuseTreeNode struct {
+	*reuseTreeBody
+}
+
+type reuseSharedLeaf struct {
+	P *int64 `thrift:"1"`
+}
+
+type ReuseSharedRecord struct {
+	Child reuseSharedLeaf `thrift:"1,optional"`
+	Tag   int64           `thrift:"3,optional"`
+}
+
+func TestUnmarshalReuseEmbedded(t *testing.T) {
+	type outer struct {
+		*ReuseEmbeddedOuter
+		After int64 `thrift:"256"`
+	}
+	for _, p := range protocols {
+		t.Run(p.name, func(t *testing.T) {
+			first := mustMarshal(t, p.proto, outer{
+				ReuseEmbeddedOuter: &ReuseEmbeddedOuter{
+					ReuseEmbedded: &ReuseEmbedded{A: 9, P: new(int64(42))},
+					B:             true,
+				},
+				After: 5,
+			})
+			for _, tc := range []struct {
+				name         string
+				in           any
+				outer, inner bool
+			}{
+				{"absent", struct{}{}, false, false},
+				{"unknown", struct {
+					X int64 `thrift:"2"`
+				}{X: 1}, false, false},
+				{"mismatched", struct {
+					A string `thrift:"1"`
+				}{A: "wrong"}, false, false},
+				{"bool", struct {
+					B bool `thrift:"200,writezero"`
+				}{}, true, false},
+				{"scalar", struct {
+					A int64 `thrift:"1"`
+				}{A: 3}, true, true},
+				{"pointer", struct {
+					P *int64 `thrift:"100"`
+				}{P: new(int64(4))}, true, true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					var dst outer
+					mustUnmarshal(t, p.proto, first, &dst)
+					prev, inner := dst.ReuseEmbeddedOuter, dst.ReuseEmbedded
+					ptr := inner.P
+					mustUnmarshal(t, p.proto, mustMarshal(t, p.proto, tc.in), &dst)
+					if (dst.ReuseEmbeddedOuter != nil) != tc.outer {
+						t.Fatalf("embedded outer pointer = %+v, want present %t", dst.ReuseEmbeddedOuter, tc.outer)
+					}
+					if tc.outer {
+						if dst.ReuseEmbeddedOuter != prev {
+							t.Error("present embedded outer pointer was reallocated")
+						}
+						if (dst.ReuseEmbedded != nil) != tc.inner {
+							t.Fatalf("embedded inner pointer = %+v, want present %t", dst.ReuseEmbedded, tc.inner)
+						}
+						if tc.inner && dst.ReuseEmbedded != inner {
+							t.Error("present embedded inner pointer was reallocated")
+						}
+						if tc.name == "pointer" && (dst.P != ptr || *ptr != 4) {
+							t.Error("present promoted pointer was not decoded in place")
+						}
+					}
+					if dst.After != 5 {
+						t.Error("absent scalar field was reset")
+					}
+					mustUnmarshal(t, p.proto, mustMarshal(t, p.proto, struct{}{}), &dst)
+					mustUnmarshal(t, p.proto, mustMarshal(t, p.proto, struct{}{}), &dst)
+					if dst.ReuseEmbeddedOuter != nil {
+						t.Error("absent embedded pointer was retained across repeated decodes")
+					}
+				})
+			}
+
+			t.Run("unexported", func(t *testing.T) {
+				edst := struct{ *reuseNestedEmbedded }{new(reuseNestedEmbedded)}
+				mustUnmarshal(t, p.proto, mustMarshal(t, p.proto, reuseNestedEmbedded{A: 9, P: new(int64(42))}), &edst)
+				if edst.A != 9 || edst.P == nil || *edst.P != 42 {
+					t.Fatalf("first decode did not populate unexported embedding: %+v", edst.reuseNestedEmbedded)
+				}
+				mustUnmarshal(t, p.proto, mustMarshal(t, p.proto, struct{}{}), &edst)
+				if edst.reuseNestedEmbedded != nil {
+					t.Errorf("absent embedded pointer was retained: %+v", edst.reuseNestedEmbedded)
+				}
+				// Reusing the target after the unexported embedding was nilled
+				// must re-allocate it when a promoted field reappears.
+				mustUnmarshal(t, p.proto, mustMarshal(t, p.proto, reuseNestedEmbedded{A: 11, P: new(int64(12))}), &edst)
+				if edst.reuseNestedEmbedded == nil || edst.A != 11 || edst.P == nil || *edst.P != 12 {
+					t.Fatalf("re-decode into nilled unexported embedding failed: %+v", edst.reuseNestedEmbedded)
+				}
+				prev := edst.reuseNestedEmbedded
+				mustUnmarshal(t, p.proto, mustMarshal(t, p.proto, reuseNestedEmbedded{A: 13}), &edst)
+				if edst.reuseNestedEmbedded != prev || edst.A != 13 || edst.P != nil {
+					t.Errorf("reused unexported embedding = %+v, want same allocation with A=13 P=nil", edst.reuseNestedEmbedded)
+				}
+			})
+
+			t.Run("recursive", func(t *testing.T) {
+				n := reuseTreeNode{&reuseTreeBody{N: new(int64(3))}}
+				mustUnmarshal(t, p.proto, mustMarshal(t, p.proto, struct{}{}), &n)
+				if n.reuseTreeBody != nil {
+					t.Errorf("absent embedded pointer was retained on recursive type: %+v", n.reuseTreeBody)
+				}
+				mustUnmarshal(t, p.proto, mustMarshal(t, p.proto, struct {
+					N *int64 `thrift:"2"`
+				}{new(int64(7))}), &n)
+				if n.reuseTreeBody == nil || n.N == nil || *n.N != 7 {
+					t.Fatalf("re-decode on recursive type failed: %+v", n.reuseTreeBody)
+				}
+				// Cyclic pointer graph in memory must terminate and preserve present fields.
+				b := &reuseTreeBody{N: new(int64(3))}
+				b.Branch.reuseTreeBody = b
+				cn := reuseTreeNode{b}
+				mustUnmarshal(t, p.proto, mustMarshal(t, p.proto, struct {
+					N *int64 `thrift:"2"`
+				}{new(int64(5))}), &cn)
+				if cn.reuseTreeBody != b || b.N == nil || *b.N != 5 || b.Branch.reuseTreeBody != nil {
+					t.Errorf("absent embedded pointer was retained on cyclic graph: body=%p N=%v branch=%p", cn.reuseTreeBody, b.N, b.Branch.reuseTreeBody)
+				}
+			})
+
+			t.Run("aliased", func(t *testing.T) {
+				type sharedDst struct {
+					*ReuseSharedRecord
+					Live *ReuseSharedRecord `thrift:"2,optional"`
+				}
+				x := new(ReuseSharedRecord)
+				d := sharedDst{ReuseSharedRecord: x, Live: x}
+				wire := mustMarshal(t, p.proto, struct {
+					Live *ReuseSharedRecord `thrift:"2,optional"`
+				}{&ReuseSharedRecord{Child: reuseSharedLeaf{P: new(int64(42))}}})
+				mustUnmarshal(t, p.proto, wire, &d)
+				if d.ReuseSharedRecord != nil {
+					t.Errorf("absent embedded pointer was retained when aliased: %+v", d.ReuseSharedRecord)
+				}
+				if d.Live != x || d.Live.Child.P == nil || *d.Live.Child.P != 42 {
+					t.Errorf("detaching absent embedding corrupted present alias: Live.Child.P=%v same=%v", d.Live.Child.P, d.Live == x)
+				}
+
+				// When another promoted field keeps the embedding alive, an absent
+				// promoted value-struct field must still clear its pointers.
+				presentEmb := sharedDst{ReuseSharedRecord: &ReuseSharedRecord{
+					Child: reuseSharedLeaf{P: new(int64(8))},
+					Tag:   1,
+				}}
+				prev := presentEmb.ReuseSharedRecord
+				mustUnmarshal(t, p.proto, mustMarshal(t, p.proto, struct {
+					Tag int64 `thrift:"3"`
+				}{Tag: 2}), &presentEmb)
+				if presentEmb.ReuseSharedRecord != prev || presentEmb.Tag != 2 || presentEmb.Child.P != nil {
+					t.Errorf("promoted absent nested field retained pointer: %+v", presentEmb.ReuseSharedRecord)
+				}
+			})
+		})
+	}
+}
+
+type reusePrivateID int64
+
+func TestUnmarshalReuseEdgeCases(t *testing.T) {
+	t.Run("customDecodeFuncCache", func(t *testing.T) {
+		type legacyRecord struct {
+			Local *int64 `thrift:"-"`
+		}
+		type envelope struct {
+			Record legacyRecord `thrift:"1"`
+			Child  reuseNested  `thrift:"2,optional"`
+		}
+		cache := thrift.DecodeFuncCache{
+			reflect.TypeFor[legacyRecord](): func(r thrift.Reader, v reflect.Value, f thrift.Flags) error {
+				_, err := r.ReadField()
+				return err
+			},
+		}
+		// Pre-populate a built-in struct decoder in the same cache to verify
+		// reused DecodeFuncCache entries still build clear plans.
+		_ = thrift.DecodeFuncFor[reuseNested](cache)
+		dec := thrift.DecodeFuncFor[envelope](cache)
+
+		for _, p := range protocols {
+			data := mustMarshal(t, p.proto, struct {
+				Record struct{} `thrift:"1,writezero"`
+			}{})
+			dst := envelope{Child: reuseNested{Ptr: new(int64(42))}}
+			if err := dec(p.proto.NewReaderFromBytes(data), reflect.ValueOf(&dst).Elem(), thrift.Flags(p.proto.Features()<<8)); err != nil {
+				t.Fatalf("%s: %v", p.name, err)
+			}
+			if dst.Child.Ptr != nil {
+				t.Errorf("%s: absent nested field retained pointer with reused cache: %+v", p.name, dst.Child)
+			}
+		}
+	})
+
+	t.Run("unexportedAnonymousScalarPointer", func(t *testing.T) {
+		type leafWithID struct {
+			*reusePrivateID `thrift:"1,optional"`
+			A               int64 `thrift:"2"`
+		}
+		type nestedLeaf struct {
+			Child leafWithID `thrift:"1,optional"`
+		}
+		for _, p := range protocols {
+			empty := mustMarshal(t, p.proto, struct{}{})
+			var direct leafWithID
+			mustUnmarshal(t, p.proto, empty, &direct)
+			var nested nestedLeaf
+			mustUnmarshal(t, p.proto, empty, &nested)
+
+			id := reusePrivateID(7)
+			populated := nestedLeaf{Child: leafWithID{reusePrivateID: &id}}
+			mustUnmarshal(t, p.proto, empty, &populated)
+			if populated.Child.reusePrivateID != nil {
+				t.Errorf("%s: absent nested unexported scalar pointer was retained", p.name)
+			}
+		}
+	})
 }
