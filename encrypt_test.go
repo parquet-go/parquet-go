@@ -2225,3 +2225,56 @@ func BenchmarkAESGCMV1Read(b *testing.B) {
 		r.Close()
 	}
 }
+
+// TestEncryptionEncryptedFooterColumnKeyMetadataPlacement verifies that with an
+// encrypted footer, a column encrypted with its own key carries its metadata in
+// encrypted_column_metadata and has no plaintext meta_data, while footer-key
+// columns keep meta_data and have no encrypted_column_metadata.
+func TestEncryptionEncryptedFooterColumnKeyMetadataPlacement(t *testing.T) {
+	footerKey := aes128Key(0xE1)
+	nameKey := aes128Key(0xE2)
+	cfg := &parquet.EncryptionConfig{
+		FooterKey:       footerKey,
+		ColumnKeys:      map[string][]byte{"name": nameKey},
+		EncryptedFooter: true,
+		FileIdentifier:  []byte{65, 66, 67, 68, 69, 70, 71, 72},
+	}
+	rows := []encryptionTestRow{{Name: "alice", Value: 1}, {Name: "bob", Value: 2}, {Name: "carol", Value: 3}}
+
+	for _, bloom := range []bool{false, true} {
+		var buf bytes.Buffer
+		opts := []parquet.WriterOption{parquet.WithEncryption(cfg)}
+		if bloom {
+			opts = append(opts, parquet.BloomFilters(parquet.SplitBlockFilter(10, "name")))
+		}
+		w := parquet.NewGenericWriter[encryptionTestRow](&buf, opts...)
+		if _, err := w.Write(rows); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		data := buf.Bytes()
+
+		keys := &staticKeyRetriever{footerKey: footerKey, columnKeys: map[string][]byte{"name": nameKey}}
+		f, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)), parquet.WithDecryption(keys))
+		if err != nil {
+			t.Fatalf("bloom=%v: open file: %v", bloom, err)
+		}
+		cols := f.Metadata().RowGroups[0].Columns
+		if len(cols) != 2 {
+			t.Fatalf("bloom=%v: got %d columns, want 2", bloom, len(cols))
+		}
+		for _, c := range cols {
+			isNameColumn := c.MetaData.PathInSchema[0] == "name"
+			hasEncrypted := len(c.EncryptedColumnMetadata) > 0
+			if hasEncrypted != isNameColumn {
+				t.Errorf("bloom=%v: column %v: encrypted_column_metadata present=%v, want %v",
+					bloom, c.MetaData.PathInSchema, hasEncrypted, isNameColumn)
+			}
+		}
+
+		got := readDecrypted(t, data, keys)
+		assertRowsEqual(t, rows, got)
+	}
+}
