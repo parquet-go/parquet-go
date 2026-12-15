@@ -555,11 +555,12 @@ func (o *rowOrder) observe(data sort.Interface) bool {
 }
 
 type buffer[T memory.Datum] struct {
-	data  memory.SliceBuffer[T]
-	refc  atomic.Int32
-	pool  *bufferPool[T]
-	stack []byte
-	id    uint64
+	data     memory.SliceBuffer[T]
+	refc     atomic.Int32
+	detached atomic.Bool
+	pool     *bufferPool[T]
+	stack    []byte
+	id       uint64
 }
 
 func newBuffer[T memory.Datum](data []T) *buffer[T] {
@@ -583,6 +584,9 @@ func (b *buffer[T]) unref() {
 	case refc < 0:
 		panic("BUG: buffer reference count underflow")
 	case refc == 0:
+		if b.detached.Load() {
+			return
+		}
 		b.data.Reset()
 		if b.pool != nil {
 			b.pool.put(b)
@@ -629,6 +633,9 @@ func (p *bufferPool[T]) put(b *buffer[T]) {
 	if b.pool != p {
 		panic("BUG: buffer returned to a different pool than the one it was allocated from")
 	}
+	if b.detached.Load() {
+		panic("BUG: detached buffer returned to pool")
+	}
 	if b.refc.Load() != 0 {
 		panic("BUG: buffer returned to pool with a non-zero reference count")
 	}
@@ -645,6 +652,8 @@ type bufferedPage struct {
 	Page
 	offsets          *buffer[uint32]
 	values           *buffer[byte]
+	dictOffsets      *buffer[uint32]
+	dictValues       *buffer[byte]
 	repetitionLevels *buffer[byte]
 	definitionLevels *buffer[byte]
 }
@@ -664,20 +673,62 @@ func newBufferedPage(page Page, offsets *buffer[uint32], values *buffer[byte], d
 	return p
 }
 
+func (p *bufferedPage) retainDictionary(offsets *buffer[uint32], values *buffer[byte]) {
+	p.dictOffsets = offsets
+	p.dictValues = values
+	bufferRef(offsets)
+	bufferRef(values)
+}
+
+func (p *bufferedPage) detachDictionaryValues() {
+	if p.dictValues != nil {
+		switch p.Page.Type().Kind() {
+		case ByteArray, FixedLenByteArray:
+			bufferDetach(p.dictValues)
+		}
+	}
+}
+
+func (p *bufferedPage) Type() Type {
+	bufferDetach(p.dictValues)
+	bufferDetach(p.dictOffsets)
+	return p.Page.Type()
+}
+
+func (p *bufferedPage) Dictionary() Dictionary {
+	bufferDetach(p.dictValues)
+	bufferDetach(p.dictOffsets)
+	return p.Page.Dictionary()
+}
+
+func (p *bufferedPage) Bounds() (min, max Value, ok bool) {
+	p.detachDictionaryValues()
+	return p.Page.Bounds()
+}
+
+func (p *bufferedPage) Values() ValueReader {
+	p.detachDictionaryValues()
+	return p.Page.Values()
+}
+
 func (p *bufferedPage) Slice(i, j int64) Page {
-	return newBufferedPage(
+	s := newBufferedPage(
 		p.Page.Slice(i, j),
 		p.offsets,
 		p.values,
 		p.definitionLevels,
 		p.repetitionLevels,
 	)
+	s.retainDictionary(p.dictOffsets, p.dictValues)
+	return s
 }
 
 func (p *bufferedPage) Retain() {
 	Retain(p.Page)
 	bufferRef(p.offsets)
 	bufferRef(p.values)
+	bufferRef(p.dictOffsets)
+	bufferRef(p.dictValues)
 	bufferRef(p.definitionLevels)
 	bufferRef(p.repetitionLevels)
 }
@@ -686,25 +737,30 @@ func (p *bufferedPage) Release() {
 	Release(p.Page)
 	bufferUnref(p.offsets)
 	bufferUnref(p.values)
+	bufferUnref(p.dictOffsets)
+	bufferUnref(p.dictValues)
 	bufferUnref(p.definitionLevels)
 	bufferUnref(p.repetitionLevels)
 }
 
-// ReleaseAndDetachValues releases all underlying buffers except the one backing byte-array contents. This
+// ReleaseAndDetachValues releases all underlying buffers except those backing byte-array contents. This
 // allows row and values read from the buffer to continue to be valid, instead relying
 // on the garbage collector after it is no longer needed.
 func (p *bufferedPage) ReleaseAndDetachValues() {
-	// We don't return the values buffer to the pool and allow
-	// standard GC to track it.  Remove debug finalizer.
-	if debug.TRACEBUF > 0 {
-		runtime.SetFinalizer(p.values, nil)
+	if p.Page.Dictionary() != nil {
+		// On dictionary-encoded pages, p.values holds only int32 indexes while
+		// returned byte-array values point into p.dictValues.
+		bufferDetach(p.dictValues)
+	} else {
+		bufferDetach(p.values)
 	}
+	p.Release()
+}
 
-	// Return everything else back to pools.
-	Release(p.Page)
-	bufferUnref(p.offsets)
-	bufferUnref(p.definitionLevels)
-	bufferUnref(p.repetitionLevels)
+func bufferDetach[T memory.Datum](buf *buffer[T]) {
+	if buf != nil && !buf.detached.Load() {
+		buf.detached.Store(true)
+	}
 }
 
 func bufferRef[T memory.Datum](buf *buffer[T]) {
@@ -776,6 +832,19 @@ func Release(page Page) {
 func releaseAndDetachValues(page Page) {
 	if p, _ := page.(detachable); p != nil {
 		p.ReleaseAndDetachValues()
+	}
+}
+
+func pageDictionary(page Page) Dictionary {
+	for {
+		switch p := page.(type) {
+		case *bufferedPage:
+			return p.Page.Dictionary()
+		case *convertedPage:
+			page = p.page
+		default:
+			return page.Dictionary()
+		}
 	}
 }
 

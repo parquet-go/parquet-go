@@ -1312,13 +1312,15 @@ type FilePages struct {
 	rbufpool *memory.Pool[bufio.Reader]
 	section  io.SectionReader
 
-	baseOffset int64
-	dataOffset int64
-	dictOffset int64
-	index      int
-	skip       int64
-	dictionary Dictionary
-	dictType   *indexedType
+	baseOffset  int64
+	dataOffset  int64
+	dictOffset  int64
+	index       int
+	skip        int64
+	dictionary  Dictionary
+	dictType    *indexedType
+	dictValues  *buffer[byte]
+	dictOffsets *buffer[uint32]
 
 	// track the last page to prevent re-reading the same page
 	lastPageIndex int
@@ -1363,8 +1365,7 @@ func (f *FilePages) init(c *FileColumnChunk, reader io.ReaderAt) {
 	f.lastPage = nil
 	f.lastPageIndex = -1
 	f.serveLastPage = false
-	f.dictionary = nil
-	f.dictType = nil
+	f.releaseDictionary()
 
 	// Populate decryption state from the column chunk (only when encrypted).
 	if c.decryptionKey != nil {
@@ -1429,6 +1430,7 @@ func (f *FilePages) ReadDictionary() (Dictionary, error) {
 			return nil, err
 		}
 	}
+	f.detachDictionary()
 	return f.dictionary, nil
 }
 
@@ -1531,6 +1533,10 @@ func (f *FilePages) ReadPage() (Page, error) {
 
 		if page == nil {
 			continue
+		}
+
+		if bp, ok := page.(*bufferedPage); ok && bp.Page.Dictionary() != nil {
+			bp.retainDictionary(f.dictOffsets, f.dictValues)
 		}
 
 		if f.lastPage != nil {
@@ -1636,15 +1642,36 @@ func (f *FilePages) readDictionary() error {
 	return f.readDictionaryPage(&header, page)
 }
 
+func (f *FilePages) releaseDictionary() {
+	bufferUnref(f.dictValues)
+	bufferUnref(f.dictOffsets)
+	f.dictValues = nil
+	f.dictOffsets = nil
+	f.dictionary = nil
+	f.dictType = nil
+}
+
+func (f *FilePages) detachDictionary() {
+	bufferDetach(f.dictValues)
+	bufferDetach(f.dictOffsets)
+	bufferUnref(f.dictValues)
+	bufferUnref(f.dictOffsets)
+	f.dictValues = nil
+	f.dictOffsets = nil
+}
+
 func (f *FilePages) readDictionaryPage(header *format.PageHeader, page *buffer[byte]) error {
 	if !header.DictionaryPageHeader.Valid {
 		return ErrMissingPageHeader
 	}
-	d, err := f.chunk.column.decodeDictionary(DictionaryPageHeader{&header.DictionaryPageHeader.V}, page, header.UncompressedPageSize)
+	d, dictValues, dictOffsets, err := f.chunk.column.decodeDictionaryBuffers(DictionaryPageHeader{&header.DictionaryPageHeader.V}, page, header.UncompressedPageSize, true)
 	if err != nil {
 		return err
 	}
+	f.releaseDictionary()
 	f.dictionary = d
+	f.dictValues = dictValues
+	f.dictOffsets = dictOffsets
 	if d != nil {
 		f.dictType = newIndexedType(f.chunk.column.Type(), d)
 	} else {
@@ -2221,8 +2248,7 @@ func (f *FilePages) Close() error {
 	f.lastPageIndex = -1
 	f.serveLastPage = false
 	f.skip = 0
-	f.dictionary = nil
-	f.dictType = nil
+	f.releaseDictionary()
 	return nil
 }
 

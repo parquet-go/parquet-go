@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 	"reflect"
+	"slices"
 
 	"github.com/parquet-go/bitpack/unsafecast"
 	"github.com/parquet-go/parquet-go/compress"
@@ -1108,12 +1109,17 @@ func (c *Column) DecodeDictionary(header DictionaryPageHeader, page []byte) (Dic
 }
 
 func (c *Column) decodeDictionary(header DictionaryPageHeader, page *buffer[byte], size int32) (Dictionary, error) {
+	dict, _, _, err := c.decodeDictionaryBuffers(header, page, size, false)
+	return dict, err
+}
+
+func (c *Column) decodeDictionaryBuffers(header DictionaryPageHeader, page *buffer[byte], size int32, pooled bool) (Dictionary, *buffer[byte], *buffer[uint32], error) {
 	pageData := page.data.Slice()
 
 	if isCompressed(c.compression) {
 		var err error
 		if page, err = c.decompress(pageData, size); err != nil {
-			return nil, fmt.Errorf("decompressing dictionary page: %w", err)
+			return nil, nil, nil, fmt.Errorf("decompressing dictionary page: %w", err)
 		}
 		defer page.unref()
 		pageData = page.data.Slice()
@@ -1128,22 +1134,55 @@ func (c *Column) decodeDictionary(header DictionaryPageHeader, page *buffer[byte
 	numValues := int(header.NumValues())
 	pageEnc := LookupEncoding(pageEncoding)
 	if err := rejectDictionaryPageRuns(pageEnc, pageType.Kind(), numValues, pageData); err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
-	dictBufferSize := pageType.EstimateDecodeSize(numValues, pageData, pageEnc)
-	var dictOffsets []uint32
-	if pageType.Kind() == ByteArray && numValues >= 0 && numValues < math.MaxInt {
-		dictOffsets = make([]uint32, 0, numValues+1)
+
+	var (
+		vbuf        *buffer[byte]
+		obuf        *buffer[uint32]
+		dictValues  []byte
+		dictOffsets []uint32
+		needOffsets = pageType.Kind() == ByteArray && numValues >= 0 && numValues < math.MaxInt
+	)
+
+	switch {
+	case !pooled:
+		dictValues = make([]byte, 0, pageType.EstimateDecodeSize(numValues, pageData, pageEnc))
+	case pageEnc.CanDecodeInPlace():
+		vbuf = page
+		dictValues = pageData
+	default:
+		vbuf = buffers.get(pageType.EstimateDecodeSize(numValues, pageData, pageEnc))
+		defer vbuf.unref()
+		dictValues = vbuf.data.Slice()
 	}
-	values := pageType.NewValues(make([]byte, 0, dictBufferSize), dictOffsets)
+	if needOffsets {
+		if pooled {
+			obuf = offsets.get(numValues + 1)
+			defer obuf.unref()
+			dictOffsets = obuf.data.Slice()
+		} else {
+			dictOffsets = make([]uint32, 0, numValues+1)
+		}
+	}
+
+	values := pageType.NewValues(dictValues, dictOffsets)
 	values, err := pageType.Decode(values, pageData, pageEnc)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	if err := checkPageDataCapacity(pageType.Kind(), pageType.Length(), numValues, values); err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
-	return pageType.NewDictionary(int(c.index), numValues, values), nil
+	if pooled {
+		data, offs := values.Data()
+		values = pageType.NewValues(slices.Clip(data), slices.Clip(offs))
+	}
+
+	dict := pageType.NewDictionary(int(c.index), numValues, values)
+	bufferRef(vbuf)
+	bufferRef(obuf)
+	return dict, vbuf, obuf, nil
 }
 
 // checkDictionaryIndexBounds reports an error when an index the page keeps is
