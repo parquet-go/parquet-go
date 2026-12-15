@@ -2,6 +2,7 @@ package parquet
 
 import (
 	"io"
+	"sort"
 	"testing"
 )
 
@@ -457,4 +458,31 @@ func makeNullValue(repetitionLevel, definitionLevel, columnIndex int) Value {
 	val := Value{}
 	val = val.Level(repetitionLevel, definitionLevel, columnIndex)
 	return val
+}
+
+func TestColumnBufferResetReordered(t *testing.T) {
+	type row struct {
+		Key      int32
+		Optional *int32
+		Repeated []int32
+	}
+	x, y := int32(10), int32(20)
+	buf := NewGenericBuffer[row](SortingRowGroupConfig(SortingColumns(Ascending("Key"))))
+	if _, err := buf.Write([]row{{2, &y, []int32{y}}, {1, &x, []int32{x}}}); err != nil {
+		t.Fatal(err)
+	}
+	sort.Sort(buf)
+	buf.Reset()
+	for _, col := range buf.ColumnBuffers() {
+		switch col := col.(type) {
+		case *optionalColumnBuffer:
+			if col.reordered {
+				t.Error("Reset left optional column reordered")
+			}
+		case *repeatedColumnBuffer:
+			if col.reordered {
+				t.Error("Reset left repeated column reordered")
+			}
+		}
+	}
 }

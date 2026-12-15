@@ -699,6 +699,112 @@ func TestFixedLenDecimalWriteFloat(t *testing.T) {
 	}
 }
 
+func TestBigFloatDecimalWrite(t *testing.T) {
+	const floatPrecision = 256
+	belowHalf := fmt.Sprintf("0x%sp-%d", strings.Repeat("f", floatPrecision/4), floatPrecision+1)
+	belowCentHalf := new(big.Float).SetPrec(floatPrecision).SetMode(big.ToZero).SetRat(big.NewRat(1, 200)).Text('p', 0)
+	for _, physical := range []struct {
+		typ       Type
+		precision int
+		limit     int64
+	}{
+		{Int32Type, 9, 1000000000}, {Int32Type, 3, 1000},
+		{Int64Type, 18, 1000000000000000000}, {Int64Type, 3, 1000},
+	} {
+		for _, form := range []string{"map", "struct"} {
+			for _, tt := range []struct {
+				value  string
+				scale  int
+				want   int64
+				mode   string
+				reject bool
+			}{
+				// Binary 48 and 57 are ASCII '0' and '9', not decimal text.
+				{"48", 0, 48, "", false}, {"57", 0, 57, "", false},
+				{"0.48", 2, 48, "", false}, {"0", 0, 0, "", false},
+				{"-1.125", 2, -113, "", false},
+				{"0.5", 0, 1, "", false}, {"-0.5", 0, -1, "", false},
+				{belowHalf, 0, 0, "", false}, {"-" + belowHalf, 0, 0, "", false},
+				{belowCentHalf, 2, 0, "", false}, {"-" + belowCentHalf, 2, 0, "", false},
+				{fmt.Sprint(physical.limit - 1), 0, physical.limit - 1, "", false},
+				{fmt.Sprint(1 - physical.limit), 0, 1 - physical.limit, "", false},
+				{fmt.Sprint(physical.limit), 0, 0, "", true},
+				{fmt.Sprint(-physical.limit), 0, 0, "", true},
+				{"18446744073709551616", 0, 0, "", true},
+				{"-18446744073709551616", 0, 0, "", true},
+				{fmt.Sprintf("%d.5", physical.limit-1), 0, 0, "", true},
+				{fmt.Sprintf("-%d.5", physical.limit-1), 0, 0, "", true},
+				{"0.48", 2, 48, "dictionary", false},
+				{"0", 2, 0, "optional", false}, {"", 2, 0, "optional", false},
+				{belowHalf, 0, 1, "fixed", false}, // Binary decimals retain their existing rounding.
+				{"Inf", 0, 0, "nonfinite", true}, {"-Inf", 0, 0, "nonfinite", true},
+			} {
+				t.Run(fmt.Sprintf("%s/precision=%d/%s/%s/scale=%d/%s", physical.typ, physical.precision, form, tt.value, tt.scale, tt.mode), func(t *testing.T) {
+					node := Decimal(tt.scale, physical.precision, physical.typ)
+					want := Int64Value(tt.want)
+					if physical.typ.Kind() == Int32 {
+						want = Int32Value(int32(tt.want))
+					}
+					if tt.mode == "fixed" {
+						node = Decimal(tt.scale, physical.precision, FixedLenByteArrayType(8))
+						want = FixedLenByteArrayValue(fixedBytesFromInt64(8, tt.want))
+					}
+					if tt.mode == "dictionary" {
+						node = Encoded(node, &RLEDictionary)
+					}
+					if tt.mode == "optional" {
+						node, want = Optional(node), want.Level(0, 1, 0)
+					}
+					var f *big.Float
+					if tt.value != "" {
+						var err error
+						f, _, err = big.ParseFloat(tt.value, 0, floatPrecision, big.ToNearestEven)
+						if err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						want = NullValue()
+					}
+					var row any = map[string]any{"amount": f}
+					if form == "struct" {
+						row = struct {
+							Amount *big.Float `parquet:"amount"`
+						}{f}
+					}
+					var buf bytes.Buffer
+					w := NewGenericWriter[any](&buf, NewSchema("row", Group{"amount": node}))
+					var p any
+					func() {
+						defer func() { p = recover() }()
+						if _, err := w.Write([]any{row}); err != nil {
+							t.Fatal(err)
+						}
+					}()
+					if tt.reject {
+						wantPanic := "writeBigFloat: decimal value exceeds precision"
+						if tt.mode == "nonfinite" {
+							wantPanic = "writeBigFloat: non-finite decimal value"
+						}
+						if p == nil || fmt.Sprint(p) != wantPanic {
+							t.Fatalf("decimal rejection: got panic %v, want %q", p, wantPanic)
+						}
+						return
+					}
+					if p != nil {
+						t.Fatalf("decimal write panicked: %v", p)
+					}
+					if err := w.Close(); err != nil {
+						t.Fatal(err)
+					}
+					if got := readRawRows(t, &buf, 1); len(got) != 1 || !got[0].Equal(Row{want.Level(0, want.DefinitionLevel(), 0)}) {
+						t.Fatalf("stored rows: got %v, want %v", got, want)
+					}
+				})
+			}
+		}
+	}
+}
+
 func convertDecimal(t *testing.T, from, to Node, v Value) (string, error) {
 	t.Helper()
 	conv, err := Convert(
@@ -979,4 +1085,155 @@ func TestNonDecimalSourceKeepsPhysicalConversion(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDecimalAssignBigFloatAndFloats(t *testing.T) {
+	t.Run("int32 and int64 into big.Float and float targets", func(t *testing.T) {
+		type bigPtrRow struct {
+			Amount *big.Float `parquet:"amount"`
+		}
+		type bigValRow struct {
+			Amount big.Float `parquet:"amount"`
+		}
+		type f64Row struct {
+			Amount float64 `parquet:"amount"`
+		}
+		type f32Row struct {
+			Amount float32 `parquet:"amount"`
+		}
+
+		cases := []struct {
+			name     string
+			node     Node
+			input    string
+			wantText string
+			scale    int
+			optional bool
+		}{
+			{
+				name:     "required int32",
+				node:     Decimal(2, 9, Int32Type),
+				input:    "-12345.67",
+				wantText: "-12345.67",
+				scale:    2,
+			},
+			{
+				name:     "optional int32",
+				node:     Optional(Decimal(2, 9, Int32Type)),
+				input:    "48.05",
+				wantText: "48.05",
+				scale:    2,
+				optional: true,
+			},
+			{
+				name:     "required int64 high precision",
+				node:     Decimal(2, 18, Int64Type),
+				input:    "1234567890123456.78",
+				wantText: "1234567890123456.78",
+				scale:    2,
+			},
+			{
+				name:     "optional int64",
+				node:     Optional(Decimal(2, 18, Int64Type)),
+				input:    "-98765432101234.56",
+				wantText: "-98765432101234.56",
+				scale:    2,
+				optional: true,
+			},
+			{
+				name:     "optional fixed len byte array",
+				node:     Optional(Decimal(2, 18, FixedLenByteArrayType(8))),
+				input:    "1234567890123456.78",
+				wantText: "1234567890123456.78",
+				scale:    2,
+				optional: true,
+			},
+			{
+				name:     "optional byte array",
+				node:     Optional(Decimal(2, 18, ByteArrayType)),
+				input:    "-42.75",
+				wantText: "-42.75",
+				scale:    2,
+				optional: true,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				val, _, err := big.ParseFloat(tc.input, 10, 256, big.ToNearestEven)
+				if err != nil {
+					t.Fatal(err)
+				}
+				schema := NewSchema("row", Group{"amount": tc.node})
+				var buf bytes.Buffer
+				w := NewGenericWriter[bigPtrRow](&buf, schema)
+				rowsToWrite := []bigPtrRow{{Amount: val}}
+				if tc.optional {
+					rowsToWrite = append(rowsToWrite, bigPtrRow{Amount: nil})
+				}
+				if _, err := w.Write(rowsToWrite); err != nil {
+					t.Fatal(err)
+				}
+				if err := w.Close(); err != nil {
+					t.Fatal(err)
+				}
+
+				data := buf.Bytes()
+
+				rPtr := NewGenericReader[bigPtrRow](bytes.NewReader(data), schema)
+				gotPtr := make([]bigPtrRow, len(rowsToWrite))
+				n, err := rPtr.Read(gotPtr)
+				rPtr.Close()
+				if err != nil && err != io.EOF {
+					t.Fatalf("read *big.Float: %v", err)
+				}
+				if n != len(rowsToWrite) {
+					t.Fatalf("read *big.Float: got %d rows, want %d", n, len(rowsToWrite))
+				}
+				if gotPtr[0].Amount == nil || gotPtr[0].Amount.Text('f', tc.scale) != tc.wantText {
+					t.Fatalf("*big.Float got %v, want %s", gotPtr[0].Amount, tc.wantText)
+				}
+				if tc.optional && gotPtr[1].Amount != nil {
+					t.Fatalf("optional null *big.Float got %v, want nil", gotPtr[1].Amount)
+				}
+
+				if !tc.optional {
+					rVal := NewGenericReader[bigValRow](bytes.NewReader(data), schema)
+					gotVal := make([]bigValRow, 1)
+					n, err := rVal.Read(gotVal)
+					rVal.Close()
+					if err != nil && err != io.EOF {
+						t.Fatalf("read big.Float: %v", err)
+					}
+					if n != 1 || gotVal[0].Amount.Text('f', tc.scale) != tc.wantText {
+						t.Fatalf("big.Float got %s, want %s", gotVal[0].Amount.Text('f', tc.scale), tc.wantText)
+					}
+
+					r64 := NewGenericReader[f64Row](bytes.NewReader(data), schema)
+					got64 := make([]f64Row, 1)
+					n, err = r64.Read(got64)
+					r64.Close()
+					if err != nil && err != io.EOF {
+						t.Fatalf("read float64: %v", err)
+					}
+					wantF64, _ := val.Float64()
+					if n != 1 || got64[0].Amount != wantF64 {
+						t.Fatalf("float64 got %v, want %v", got64[0].Amount, wantF64)
+					}
+
+					r32 := NewGenericReader[f32Row](bytes.NewReader(data), schema)
+					got32 := make([]f32Row, 1)
+					n, err = r32.Read(got32)
+					r32.Close()
+					if err != nil && err != io.EOF {
+						t.Fatalf("read float32: %v", err)
+					}
+					wantF32 := float32(wantF64)
+					if n != 1 || got32[0].Amount != wantF32 {
+						t.Fatalf("float32 got %v, want %v", got32[0].Amount, wantF32)
+					}
+				}
+			})
+		}
+	})
 }

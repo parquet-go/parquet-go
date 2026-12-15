@@ -1,7 +1,9 @@
 package parquet
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand"
 	"sync/atomic"
@@ -188,5 +190,52 @@ func expectInt(t *testing.T, expected int32, p Pages) {
 
 	if values[0].Int32() != int32(expected) {
 		t.Fatalf("expected page to have value %d, got %d", expected, values[0].Int32())
+	}
+}
+
+func BenchmarkByteArrayPageReadValues(b *testing.B) {
+	for _, size := range []int{1, 4096} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			data := make([]byte, 0, 16*size)
+			offsets := make([]uint32, size+1)
+			for i := range size {
+				data = append(data, bytes.Repeat([]byte{byte(i)}, (i%7+1)*4)...)
+				offsets[i+1] = uint32(len(data))
+			}
+			page := newByteArrayPage(ByteArrayType, 3, int32(size), encoding.ByteArrayValues(data, offsets))
+			reader := byteArrayPageValues{page: page}
+			values := make([]Value, defaultValueBufferSize)
+			b.ReportAllocs()
+			for b.Loop() {
+				reader.offset = 0
+				for {
+					_, err := reader.ReadValues(values)
+					if err == io.EOF {
+						break
+					}
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestByteArrayPageReadValuesAllocs(t *testing.T) {
+	page := newByteArrayPage(ByteArrayType, 0, 6, encoding.ByteArrayValues([]byte("ABCDEF"), []uint32{0, 1, 1, 3, 4, 5, 6}))
+	reader := byteArrayPageValues{page: page}
+	values := make([]Value, 6)
+	if allocs := testing.AllocsPerRun(100, func() {
+		reader.offset = 0
+		for {
+			if _, err := reader.ReadValues(values); err == io.EOF {
+				break
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}); allocs != 0 {
+		t.Fatalf("ReadValues allocated %g times per page, want 0", allocs)
 	}
 }

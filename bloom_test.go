@@ -1,12 +1,13 @@
 package parquet
 
 import (
+	"bytes"
 	"math/rand"
 	"testing"
 
-	"github.com/parquet-go/bitpack/unsafecast"
 	"github.com/parquet-go/parquet-go/bloom"
 	"github.com/parquet-go/parquet-go/deprecated"
+	"github.com/parquet-go/parquet-go/encoding/plain"
 	"github.com/parquet-go/parquet-go/internal/quick"
 )
 
@@ -29,7 +30,11 @@ func TestSplitBlockFilter(t *testing.T) {
 			scenario: "BOOLEAN",
 			function: func(values []bool) bool {
 				filter := newFilter(len(values))
-				enc.EncodeBoolean(filter.Bytes(), unsafecast.Slice[byte](values))
+				var bits []byte
+				for i, v := range values {
+					bits = plain.AppendBoolean(bits, i, v)
+				}
+				enc.EncodeBoolean(filter.Bytes(), bits)
 				for _, v := range values {
 					if !check(filter, ValueOf(v)) {
 						return false
@@ -151,6 +156,19 @@ func TestSplitBlockFilter(t *testing.T) {
 				t.Error(err)
 			}
 		})
+	}
+}
+
+func TestSplitBlockFilterBooleanInPlace(t *testing.T) {
+	filter := make(bloom.SplitBlockFilter, 1)
+	enc := SplitBlockFilter(10).Encoding()
+	if _, err := enc.EncodeBoolean(filter.Bytes(), filter.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	want := make(bloom.SplitBlockFilter, 1)
+	want.Insert(BooleanValue(false).hash(bloom.XXH64{}))
+	if !bytes.Equal(filter.Bytes(), want.Bytes()) {
+		t.Fatal("encoding in place changed the source bits before hashing them")
 	}
 }
 

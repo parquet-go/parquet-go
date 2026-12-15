@@ -530,3 +530,31 @@ func equalValue(a, b reflect.Value) bool {
 		return a.Interface() == b.Interface()
 	}
 }
+
+func TestFooterDecoderNaNCountReuse(t *testing.T) {
+	var d format.FooterDecoder
+	for _, want := range []thrift.Null[int64]{thrift.New(int64(4)), {}, thrift.New(int64(0))} {
+		metadata := format.FileMetaData{Version: 1, NumRows: 10, RowGroups: []format.RowGroup{{
+			NumRows: 10,
+			Columns: []format.ColumnChunk{{MetaData: format.ColumnMetaData{
+				Type:           format.Float,
+				Encoding:       []format.Encoding{format.Plain},
+				PathInSchema:   []string{"value"},
+				NumValues:      10,
+				DataPageOffset: 4,
+				Statistics:     format.Statistics{NaNCount: want},
+			}}},
+		}}}
+		wire, err := thrift.Marshal(&thrift.CompactProtocol{}, metadata)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, n, err := d.Decode(wire)
+		if err != nil || n != len(wire) {
+			t.Fatalf("decoded %d of %d bytes: %v", n, len(wire), err)
+		}
+		if count := got.RowGroups[0].Columns[0].MetaData.Statistics.NaNCount; count != want {
+			t.Fatalf("NaNCount = %+v, want %+v", count, want)
+		}
+	}
+}

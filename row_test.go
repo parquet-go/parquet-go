@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/parquet-go/parquet-go"
@@ -565,6 +567,90 @@ func TestDeconstructionReconstruction(t *testing.T) {
 	}
 }
 
+func TestDeconstructDate(t *testing.T) {
+	type row struct {
+		Required time.Time  `parquet:"required,date"`
+		Optional time.Time  `parquet:"optional,date,optional"`
+		Pointer  *time.Time `parquet:"pointer,date"`
+	}
+	schema := parquet.SchemaOf(row{})
+	for _, test := range []struct {
+		date time.Time
+		day  int32
+	}{
+		{time.Date(2025, 3, 15, 0, 0, 0, 0, time.UTC), 20162},
+		{time.Date(2025, 3, 15, 23, 59, 59, 999999999, time.UTC), 20162},
+		{time.Date(2025, 3, 16, 0, 0, 0, 0, time.UTC), 20163},
+		{time.Date(1960, 1, 1, 0, 0, 0, 0, time.UTC), -3653},
+		{time.Date(2500, 6, 15, 0, 0, 0, 0, time.UTC), 193744},
+		{time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC), 0},
+		{time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC), -719162},
+		{time.Unix((int64(math.MaxInt32)-1)*86400, 0).UTC(), math.MaxInt32 - 1},
+		{time.Unix(int64(math.MaxInt32)*86400, 0).UTC(), math.MaxInt32},
+		{time.Unix((int64(math.MaxInt32)+1)*86400-1, 999999999).UTC(), math.MaxInt32},
+		// Out-of-range writes keep the saturated-duration fallback.
+		{time.Unix((int64(math.MaxInt32)+1)*86400, 0).UTC(), 106751},
+	} {
+		t.Run(test.date.Format(time.RFC3339Nano), func(t *testing.T) {
+			when := test.date
+			input := row{Required: when, Optional: when, Pointer: &when}
+			want := parquet.Row{
+				parquet.Int32Value(test.day).Level(0, 0, 0),
+				parquet.Int32Value(test.day).Level(0, 1, 1),
+				parquet.Int32Value(test.day).Level(0, 1, 2),
+			}
+			if when.IsZero() {
+				want[1] = parquet.NullValue().Level(0, 0, 1)
+			}
+			got := schema.Deconstruct(nil, input)
+			if !got.Equal(want) {
+				t.Fatalf("date values: got %+v, want %+v", got, want)
+			}
+
+			input.Optional = time.Time{}
+			input.Pointer = nil
+			want[1] = parquet.NullValue().Level(0, 0, 1)
+			want[2] = parquet.NullValue().Level(0, 0, 2)
+			got = schema.Deconstruct(got[:0], input)
+			if !got.Equal(want) {
+				t.Fatalf("date values with nulls: got %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestReconstructUint64(t *testing.T) {
+	type record struct{ Value uint64 }
+	type untyped struct{ Value any }
+	schema := parquet.SchemaOf(record{})
+	for _, v := range []uint64{0, 1<<63 - 1, 1 << 63, 1<<64 - 1} {
+		row := schema.Deconstruct(nil, record{v})
+		for _, test := range []struct {
+			dst  any
+			want any
+		}{
+			{new(any), map[string]any{"Value": v}},
+			{&map[string]any{}, map[string]any{"Value": v}},
+			{new(untyped), untyped{v}},
+		} {
+			if err := schema.Reconstruct(test.dst, row); err != nil {
+				t.Fatal(err)
+			}
+			if got := reflect.ValueOf(test.dst).Elem().Interface(); !reflect.DeepEqual(got, test.want) {
+				t.Errorf("reconstruct %d into %T: got %#v, want %#v", v, test.dst, got, test.want)
+			}
+		}
+	}
+}
+
+type mapStringBytes []byte
+
+func (b mapStringBytes) String() string { return string(b) }
+
+type mapStringNode struct{ parquet.Node }
+
+func (n mapStringNode) Type() parquet.Type { return parquet.String().Type() }
+
 func TestReconstructMapInInterface(t *testing.T) {
 	type S struct {
 		M any
@@ -603,6 +689,66 @@ func TestReconstructMapInInterface(t *testing.T) {
 	if len(reconstructedMap) != 0 {
 		t.Errorf("expected empty map, got %#v", reconstructedMap)
 	}
+
+	t.Run("typed interface", func(t *testing.T) {
+		type record struct{ M map[string]fmt.Stringer }
+		byteNode := parquet.SchemaOf(new(struct{ Value mapStringBytes })).Fields()[0]
+		schema := parquet.NewSchema("record", parquet.Group{
+			"M": parquet.Map(parquet.String(), mapStringNode{byteNode}),
+		})
+		want := []record{
+			{M: map[string]fmt.Stringer{"first": mapStringBytes("hello"), "empty": mapStringBytes{}}},
+			{M: map[string]fmt.Stringer{"last": mapStringBytes("x")}},
+			{M: map[string]fmt.Stringer{}},
+		}
+		var buf bytes.Buffer
+		if err := parquet.Write(&buf, want, schema); err != nil {
+			t.Fatal(err)
+		}
+		testReconstructMapReuse(t, schema, buf.Bytes(), want)
+
+		// An explicit schema also preserves named byte slices in untyped reads.
+		untyped := make([]any, len(want))
+		for i, row := range want {
+			m := make(map[string]any, len(row.M))
+			for k, v := range row.M {
+				m[k] = v
+			}
+			untyped[i] = map[string]any{"M": m}
+		}
+		got, err := parquet.Read[any](bytes.NewReader(buf.Bytes()), int64(buf.Len()), schema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader := parquet.NewGenericReader[any](bytes.NewReader(buf.Bytes()), schema)
+		defer reader.Close()
+		batch := make([]any, len(want))
+		if n, err := reader.Read(batch); n != len(want) || (err != nil && err != io.EOF) {
+			t.Fatalf("Read: n=%d, err=%v", n, err)
+		}
+		for _, rows := range [][]any{got, batch} {
+			if !reflect.DeepEqual(rows, untyped) {
+				t.Errorf("untyped named byte slices: got %#v, want %#v", rows, untyped)
+			}
+		}
+	})
+
+	t.Run("nested Go value", func(t *testing.T) {
+		type mapValue struct {
+			Names []string `parquet:",list"`
+		}
+		value := mapValue{Names: []string{"first", "second"}}
+		type record struct{ M map[string]mapValue }
+		schema := parquet.SchemaOf(record{})
+		row := schema.Deconstruct(nil, record{M: map[string]mapValue{"key": value}})
+		var result S
+		if err := schema.Reconstruct(&result, row); err != nil {
+			t.Fatal(err)
+		}
+		if want := map[string]any{"key": value}; !reflect.DeepEqual(result.M, want) {
+			t.Errorf("got %#v, want %#v", result.M, want)
+		}
+	})
 }
 
 func TestReconstructMapReuse(t *testing.T) {

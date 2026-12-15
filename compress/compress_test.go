@@ -3,9 +3,12 @@ package compress_test
 import (
 	"bytes"
 	_ "embed"
+	"errors"
 	"fmt"
 	"io"
 	"testing"
+
+	kgzip "github.com/klauspost/compress/gzip"
 
 	"github.com/parquet-go/parquet-go/compress"
 	"github.com/parquet-go/parquet-go/compress/brotli"
@@ -110,6 +113,147 @@ func TestCompressionCodec(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Corrupt input must come back as an error. A successful decode leaves a
+// reader in the pool, so the first call below takes Reset. The same input
+// is decoded again so a reader put back after that failure is used again.
+func TestDecodeInvalidInput(t *testing.T) {
+	plain := []byte("hello parquet")
+	type input struct {
+		name string
+		src  []byte
+		want error
+	}
+	codecs := []struct {
+		name   string
+		codec  compress.Codec
+		inputs []input
+	}{
+		{
+			name:  "gzip",
+			codec: new(gzip.Codec),
+			inputs: []input{
+				{name: "empty", src: nil, want: io.EOF},
+				{name: "one-byte", src: []byte{0x1f}, want: io.ErrUnexpectedEOF},
+				{name: "garbage-header", src: []byte("not-a-valid-header"), want: kgzip.ErrHeader},
+			},
+		},
+		{
+			name:  "brotli",
+			codec: new(brotli.Codec),
+			inputs: []input{
+				{name: "empty", src: nil, want: io.ErrUnexpectedEOF},
+				{name: "one-byte", src: []byte{0x1f}, want: io.ErrUnexpectedEOF},
+				{name: "garbage-header", src: []byte("not-a-valid-header"), want: errors.New("brotli: PADDING_2")},
+			},
+		},
+	}
+
+	for _, codec := range codecs {
+		t.Run(codec.name, func(t *testing.T) {
+			valid, err := codec.codec.Encode(nil, plain)
+			if err != nil {
+				t.Fatal(err)
+			}
+			decodeValid := func() {
+				t.Helper()
+				out, err := codec.codec.Decode(nil, valid)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(out, plain) {
+					t.Fatalf("got %q, want %q", out, plain)
+				}
+			}
+			for _, test := range codec.inputs {
+				t.Run(test.name, func(t *testing.T) {
+					decodeValid()
+					for attempt := range 2 {
+						out, err := codec.codec.Decode(nil, test.src)
+						if !errorMatches(err, test.want) {
+							t.Fatalf("attempt %d: got %v, want %v", attempt+1, err, test.want)
+						}
+						if len(out) != 0 {
+							t.Fatalf("attempt %d: decoded %d bytes", attempt+1, len(out))
+						}
+					}
+					decodeValid()
+				})
+			}
+		})
+	}
+}
+
+func errorMatches(err, want error) bool {
+	if err == nil {
+		return false
+	}
+	// errors.Is covers sentinel errors. Brotli's decoder error is compared by text.
+	return errors.Is(err, want) || err.Error() == want.Error()
+}
+
+// A reader that fails Reset is not reusable. Decode must drop it instead of
+// putting it back in the pool for the next call.
+type flakyReader struct{ dead bool }
+
+func (f *flakyReader) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (f *flakyReader) Close() error { return nil }
+
+func (f *flakyReader) Reset(r io.Reader) error {
+	if f.dead {
+		panic("broken reader returned to the pool")
+	}
+	if r == nil {
+		return nil
+	}
+	var b [1]byte
+	n, err := r.Read(b[:])
+	if n == 1 && b[0] == 'x' {
+		f.dead = true
+		return errors.New("bad")
+	}
+	if err == io.EOF {
+		return nil
+	}
+	return err
+}
+
+func TestDecompressorDropsFailedReader(t *testing.T) {
+	newReader := func(r io.Reader) (compress.Reader, error) {
+		var b [1]byte
+		n, err := r.Read(b[:])
+		if n == 1 && b[0] == 'x' {
+			return nil, errors.New("bad")
+		}
+		if err != nil && err != io.EOF {
+			return nil, err
+		}
+		return &flakyReader{}, nil
+	}
+	var d compress.Decompressor
+	for attempt := range 2 {
+		out, err := d.Decode(nil, []byte{'x'}, newReader)
+		if err == nil || err.Error() != "bad" {
+			t.Fatalf("attempt %d: got %v, want bad", attempt+1, err)
+		}
+		if len(out) != 0 {
+			t.Fatalf("attempt %d: decoded %d bytes", attempt+1, len(out))
+		}
+	}
+	if _, err := d.Decode(nil, []byte{'y'}, newReader); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := range 2 {
+		_, err := d.Decode(nil, []byte{'x'}, newReader)
+		if err == nil || err.Error() != "bad" {
+			t.Fatalf("reset attempt %d: got %v, want bad", attempt+1, err)
+		}
+	}
+	if _, err := d.Decode(nil, []byte{'y'}, newReader); err != nil {
+		t.Fatal(err)
 	}
 }
 

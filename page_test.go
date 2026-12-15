@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"io"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/parquet-go/bitpack/unsafecast"
 	"github.com/parquet-go/parquet-go"
 	"github.com/parquet-go/parquet-go/deprecated"
+	"github.com/parquet-go/parquet-go/encoding"
 	"github.com/parquet-go/parquet-go/encoding/plain"
 )
 
@@ -268,6 +270,59 @@ func testPageByteArray(t *testing.T) {
 			},
 		})
 	})
+}
+
+func TestByteArrayPageSliceEncoding(t *testing.T) {
+	data := []byte("abcdef")
+	offsets := []uint32{0, 1, 1, 3, 3, 6}
+	originalData := slices.Clone(data)
+	originalOffsets := slices.Clone(offsets)
+	page := parquet.ByteArrayType.NewPage(0, len(offsets)-1, encoding.ByteArrayValues(data, offsets))
+
+	for _, enc := range []encoding.Encoding{&parquet.Plain, &parquet.DeltaLengthByteArray, &parquet.DeltaByteArray} {
+		t.Run(enc.String(), func(t *testing.T) {
+			var encoded []byte
+			decoded := parquet.ByteArrayType.NewValues(nil, nil)
+			// The second page also exercises slices of a slice with a nonzero start.
+			for _, start := range []int{0, 1} {
+				p := page.Slice(int64(start), page.NumRows())
+				for i := start; i < len(offsets); i++ {
+					for j := i; j < len(offsets); j++ {
+						view := p.Slice(int64(i-start), int64(j-start))
+						var err error
+						encoded, err = view.Type().Encode(encoded, view.Data(), enc)
+						if err != nil {
+							t.Fatal(err)
+						}
+						decoded, err = view.Type().Decode(decoded, encoded, enc)
+						if err != nil {
+							t.Fatal(err)
+						}
+						wantData := originalData[originalOffsets[i]:originalOffsets[j]]
+						wantOffsets := slices.Clone(originalOffsets[i : j+1])
+						for k := range wantOffsets {
+							wantOffsets[k] -= originalOffsets[i]
+						}
+						gotData, gotOffsets := decoded.ByteArray()
+						if !bytes.Equal(gotData, wantData) || !slices.Equal(gotOffsets, wantOffsets) {
+							t.Errorf("start=%d slice [%d:%d]: decoded %q %v, want %q %v", start, i, j, gotData, gotOffsets, wantData, wantOffsets)
+						}
+						// Unselected trailing bytes must not be written either.
+						wantEncoded, err := view.Type().Encode(nil, encoding.ByteArrayValues(wantData, wantOffsets), enc)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if !bytes.Equal(encoded, wantEncoded) {
+							t.Errorf("start=%d slice [%d:%d]: encoded %x, want %x", start, i, j, encoded, wantEncoded)
+						}
+						if !bytes.Equal(data, originalData) || !slices.Equal(offsets, originalOffsets) {
+							t.Fatal("encoding a page slice changed its source data or offsets")
+						}
+					}
+				}
+			}
+		})
+	}
 }
 
 func testPageFixedLenByteArray(t *testing.T) {
@@ -614,6 +669,58 @@ func TestReslicingBooleanPage(t *testing.T) {
 				t.Fatalf("unexpected value: %v at pos: %d", vs[n], n)
 			}
 			n++
+		}
+	}
+}
+
+func TestByteArrayPageReadValues(t *testing.T) {
+	data := []byte("abcdef")
+	offsets := []uint32{0, 0, 1, 3, 3, 6, 6}
+	const columnIndex = 65534
+	page := parquet.ByteArrayType.NewPage(columnIndex, len(offsets)-1, encoding.ByteArrayValues(data, offsets))
+	for start := range offsets {
+		for end := start; end < len(offsets); end++ {
+			// Slice twice so offsets need not start at zero, even in a view.
+			view := page.Slice(0, int64(end)).Slice(int64(start), int64(end))
+			for _, batch := range []int{1, 2, 3, 4, 5, 8} {
+				reader := view.Values()
+				values := make([]parquet.Value, batch)
+				for pos := start; ; {
+					wantErr := error(nil)
+					if pos == end {
+						wantErr = io.EOF
+					}
+					if n, err := reader.ReadValues(nil); n != 0 || err != wantErr {
+						t.Fatalf("slice [%d:%d] at %d: empty read = %d, %v; want 0, %v", start, end, pos, n, err, wantErr)
+					}
+					sentinel := parquet.Int64Value(-1).Level(1, 2, 3)
+					for i := range values {
+						values[i] = sentinel
+					}
+					n, err := reader.ReadValues(values)
+					wantN := min(batch, end-pos)
+					if pos+wantN == end {
+						wantErr = io.EOF
+					}
+					if n != wantN || err != wantErr {
+						t.Fatalf("slice [%d:%d] batch %d at %d: read = %d, %v; want %d, %v", start, end, batch, pos, n, err, wantN, wantErr)
+					}
+					for i, value := range values {
+						want := sentinel
+						if i < n {
+							j := pos + i
+							want = parquet.ByteArrayValue(data[offsets[j]:offsets[j+1]]).Level(0, 0, columnIndex)
+						}
+						if !parquet.DeepEqual(value, want) || (i >= n && value != sentinel) {
+							t.Fatalf("slice [%d:%d] batch %d at %d: value %d = %#v, want %#v", start, end, batch, pos, i, value, want)
+						}
+					}
+					pos += n
+					if n == 0 {
+						break
+					}
+				}
+			}
 		}
 	}
 }

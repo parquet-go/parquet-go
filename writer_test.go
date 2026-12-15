@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/hexops/gotextdiff"
@@ -63,6 +64,85 @@ func TestLZ4RoundTrip(t *testing.T) {
 			}
 			if len(got) != 1 || !bytes.Equal(got[0].Value, value) {
 				t.Fatal("rows differ after LZ4 round trip")
+			}
+		})
+	}
+}
+
+func TestWriterDate(t *testing.T) {
+	type row struct {
+		Required time.Time  `parquet:"required,date"`
+		Optional time.Time  `parquet:"optional,date,optional"`
+		Pointer  *time.Time `parquet:"pointer,date"`
+	}
+	var rows []row
+	for _, date := range []string{"2025-03-15", "1960-01-01", "2500-06-15"} {
+		when, err := time.Parse("2006-01-02", date)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows = append(rows, row{Required: when, Optional: when, Pointer: &when})
+	}
+	rows = append(rows, row{})
+	want := append([]row(nil), rows...)
+	late := rows[0].Required.Add(24*time.Hour - time.Nanosecond)
+	rows = append(rows, row{Required: late, Optional: late, Pointer: &late})
+	want = append(want, want[0])
+
+	for _, day := range []int64{math.MaxInt32 - 1, math.MaxInt32, math.MaxInt32 + 1} {
+		when := time.Unix((day+1)*86400-1, 999999999).UTC()
+		rows = append(rows, row{Required: when, Optional: when, Pointer: &when})
+		if day > math.MaxInt32 {
+			// Out-of-range writes keep the saturated-duration fallback.
+			day = 106751
+		}
+		midnight := time.Unix(day*86400, 0).UTC()
+		want = append(want, row{Required: midnight, Optional: midnight, Pointer: &midnight})
+	}
+
+	for _, method := range []string{"classic", "generic", "reflection"} {
+		t.Run(method, func(t *testing.T) {
+			file, err := os.CreateTemp(t.TempDir(), "dates-*.parquet")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			switch method {
+			case "classic":
+				writer := parquet.NewWriter(file)
+				for _, row := range rows {
+					if err := writer.Write(row); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := writer.Close(); err != nil {
+					t.Fatal(err)
+				}
+			case "generic":
+				writer := parquet.NewGenericWriter[row](file)
+				if _, err := writer.Write(rows); err != nil {
+					t.Fatal(err)
+				}
+				if err := writer.Close(); err != nil {
+					t.Fatal(err)
+				}
+			case "reflection":
+				writer := parquet.NewGenericWriter[any](file, parquet.SchemaOf(row{}))
+				for _, row := range rows {
+					if _, err := writer.Write([]any{row}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := writer.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := parquet.ReadFile[row](file.Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("date round trip: got %+v, want %+v", got, want)
 			}
 		})
 	}
@@ -1220,11 +1300,11 @@ message firstAndLastName {
 }
 
 
-Row group 0:  count: 3  109.67 B records  start: 4  total(compressed): 329 B total(uncompressed):305 B
+Row group 0:  count: 3  111.67 B records  start: 4  total(compressed): 335 B total(uncompressed):311 B
 --------------------------------------------------------------------------------
             type      encodings count     avg size   nulls   min / max
-first_name  BINARY    Z _ R     3         38.67 B    0       "Han" / "Luke"
-last_name   BINARY    Z   D     3         71.00 B    0       "Skywalker" / "Solo"
+first_name  BINARY    Z _ R     3         39.33 B    0       "Han" / "Luke"
+last_name   BINARY    Z   D     3         72.33 B    0       "Skywalker" / "Solo"
 
 
 Column: first_name
@@ -1262,11 +1342,11 @@ message firstAndLastName {
 }
 
 
-Row group 0:  count: 3  114.67 B records  start: 4  total(compressed): 344 B total(uncompressed):320 B
+Row group 0:  count: 3  116.67 B records  start: 4  total(compressed): 350 B total(uncompressed):326 B
 --------------------------------------------------------------------------------
             type      encodings count     avg size   nulls   min / max
-first_name  BINARY    Z _ R     3         40.33 B    0       "Han" / "Luke"
-last_name   BINARY    Z   D     3         74.33 B    0       "Skywalker" / "Solo"
+first_name  BINARY    Z _ R     3         41.00 B    0       "Han" / "Luke"
+last_name   BINARY    Z   D     3         75.67 B    0       "Skywalker" / "Solo"
 
 
 Column: first_name
@@ -1313,12 +1393,12 @@ message timeseries {
 }
 
 
-Row group 0:  count: 10  128.70 B records  start: 4  total(compressed): 1.257 kB total(uncompressed):1.331 kB
+Row group 0:  count: 10  130.70 B records  start: 4  total(compressed): 1.276 kB total(uncompressed):1.351 kB
 --------------------------------------------------------------------------------
            type      encodings count     avg size   nulls   min / max
-name       BINARY    G _ R     10        34.40 B    0       "http_request_total" / "http_request_total"
-timestamp  INT64     G   D     10        47.50 B    0       "1639444033" / "1639444144"
-value      DOUBLE    G   _     10        46.80 B    0       "-0.0" / "100.0"
+name       BINARY    G _ R     10        34.80 B    0       "http_request_total" / "http_request_total"
+timestamp  INT64     G   D     10        48.30 B    0       "1639444033" / "1639444144"
+value      DOUBLE    G   _     10        47.60 B    0       "-0.0" / "100.0"
 
 
 Column: name
@@ -1389,13 +1469,13 @@ message AddressBook {
 }
 
 
-Row group 0:  count: 2  387.00 B records  start: 4  total(compressed): 774 B total(uncompressed):697 B
+Row group 0:  count: 2  390.50 B records  start: 4  total(compressed): 781 B total(uncompressed):705 B
 --------------------------------------------------------------------------------
                       type      encodings count     avg size   nulls   min / max
-owner                 BINARY    Z         2         71.00 B    0       "A. Nonymous" / "Julien Le Dem"
-ownerPhoneNumbers     BINARY    G         3         81.00 B    1       "555 123 4567" / "555 666 1337"
-contacts.name         BINARY    _         3         70.67 B    1       "Chris Aniszczyk" / "Dmitriy Ryaboy"
-contacts.phoneNumber  BINARY    Z         3         59.00 B    2       "555 987 6543" / "555 987 6543"
+owner                 BINARY    Z         2         71.50 B    0       "A. Nonymous" / "Julien Le Dem"
+ownerPhoneNumbers     BINARY    G         3         81.67 B    1       "555 123 4567" / "555 666 1337"
+contacts.name         BINARY    _         3         71.33 B    1       "Chris Aniszczyk" / "Dmitriy Ryaboy"
+contacts.phoneNumber  BINARY    Z         3         59.67 B    2       "555 987 6543" / "555 987 6543"
 
 
 Column: owner
@@ -1468,13 +1548,13 @@ message AddressBook {
 }
 
 
-Row group 0:  count: 2  380.50 B records  start: 4  total(compressed): 761 B total(uncompressed):684 B
+Row group 0:  count: 2  384.00 B records  start: 4  total(compressed): 768 B total(uncompressed):692 B
 --------------------------------------------------------------------------------
                       type      encodings count     avg size   nulls   min / max
-owner                 BINARY    Z         2         73.50 B    0       "A. Nonymous" / "Julien Le Dem"
-ownerPhoneNumbers     BINARY    G         3         78.67 B    1       "555 123 4567" / "555 666 1337"
-contacts.name         BINARY    _         3         68.67 B    1       "Chris Aniszczyk" / "Dmitriy Ryaboy"
-contacts.phoneNumber  BINARY    Z         3         57.33 B    2       "555 987 6543" / "555 987 6543"
+owner                 BINARY    Z         2         74.00 B    0       "A. Nonymous" / "Julien Le Dem"
+ownerPhoneNumbers     BINARY    G         3         79.33 B    1       "555 123 4567" / "555 666 1337"
+contacts.name         BINARY    _         3         69.33 B    1       "Chris Aniszczyk" / "Dmitriy Ryaboy"
+contacts.phoneNumber  BINARY    Z         3         58.00 B    2       "555 987 6543" / "555 987 6543"
 
 
 Column: owner
@@ -1523,11 +1603,11 @@ message event {
 }
 
 
-Row group 0:  count: 2  102.00 B records  start: 4  total(compressed): 204 B total(uncompressed):204 B
+Row group 0:  count: 2  104.00 B records  start: 4  total(compressed): 208 B total(uncompressed):208 B
 --------------------------------------------------------------------------------
        type      encodings count     avg size   nulls   min / max
-name   BINARY    _ _ R     2         60.50 B    0       "customer1" / "customer2"
-value  DOUBLE    _   _     2         41.50 B    0       "1.0" / "42.0"
+name   BINARY    _ _ R     2         61.50 B    0       "customer1" / "customer2"
+value  DOUBLE    _   _     2         42.50 B    0       "1.0" / "42.0"
 
 
 Column: name
@@ -1563,12 +1643,12 @@ message timeseriesNoEncoding {
 }
 
 
-Row group 0:  count: 1  295.00 B records  start: 4  total(compressed): 295 B total(uncompressed):295 B
+Row group 0:  count: 1  301.00 B records  start: 4  total(compressed): 301 B total(uncompressed):301 B
 --------------------------------------------------------------------------------
            type      encodings count     avg size   nulls   min / max
-name       BINARY    _         1         135.00 B   0       "http_request_total" / "http_request_total"
-timestamp  INT64     _   _     1         80.00 B    0       "1639444033" / "1639444033"
-value      DOUBLE    _   _     1         80.00 B    0       "100.0" / "100.0"
+name       BINARY    _         1         137.00 B   0       "http_request_total" / "http_request_total"
+timestamp  INT64     _   _     1         82.00 B    0       "1639444033" / "1639444033"
+value      DOUBLE    _   _     1         82.00 B    0       "100.0" / "100.0"
 
 
 Column: name
@@ -1610,12 +1690,12 @@ message timeseriesNoEncoding {
 }
 
 
-Row group 0:  count: 1  294.00 B records  start: 4  total(compressed): 294 B total(uncompressed):294 B
+Row group 0:  count: 1  300.00 B records  start: 4  total(compressed): 300 B total(uncompressed):300 B
 --------------------------------------------------------------------------------
            type      encodings count     avg size   nulls   min / max
-name       BINARY    _   _     1         134.00 B   0       "http_request_total" / "http_request_total"
-timestamp  INT64     _   _     1         80.00 B    0       "1639444033" / "1639444033"
-value      DOUBLE    _   _     1         80.00 B    0       "100.0" / "100.0"
+name       BINARY    _   _     1         136.00 B   0       "http_request_total" / "http_request_total"
+timestamp  INT64     _   _     1         82.00 B    0       "1639444033" / "1639444033"
+value      DOUBLE    _   _     1         82.00 B    0       "100.0" / "100.0"
 
 
 Column: name
@@ -1661,12 +1741,12 @@ message timeseriesNoEncoding {
 }
 
 
-Row group 0:  count: 1  322.00 B records  start: 4  total(compressed): 322 B total(uncompressed):322 B
+Row group 0:  count: 1  328.00 B records  start: 4  total(compressed): 328 B total(uncompressed):328 B
 --------------------------------------------------------------------------------
            type      encodings count     avg size   nulls   min / max
-name       BINARY    _   D     1         140.00 B   0       "http_request_total" / "http_request_total"
-timestamp  INT64     _   D     1         81.00 B    0       "1639444033" / "1639444033"
-value      DOUBLE    _ _ R     1         101.00 B   0       "100.0" / "100.0"
+name       BINARY    _   D     1         142.00 B   0       "http_request_total" / "http_request_total"
+timestamp  INT64     _   D     1         83.00 B    0       "1639444033" / "1639444033"
+value      DOUBLE    _ _ R     1         103.00 B   0       "100.0" / "100.0"
 
 
 Column: name
@@ -1863,6 +1943,86 @@ func TestWriterGenerateBloomFilters(t *testing.T) {
 	})
 	if err != nil {
 		t.Error(err)
+	}
+}
+
+func TestWriterBooleanBloomFilter(t *testing.T) {
+	type Row struct {
+		Value bool `parquet:"value"`
+	}
+
+	for _, version := range []int{v1, v2} {
+		for _, codec := range []compress.Codec{&parquet.Uncompressed, &parquet.Gzip} {
+			t.Run(fmt.Sprintf("v%d/%s", version, codec), func(t *testing.T) {
+				check := func(rows []Row) {
+					t.Helper()
+					var buf bytes.Buffer
+					w := parquet.NewGenericWriter[Row](&buf,
+						parquet.BloomFilters(parquet.SplitBlockFilter(10, "value")),
+						parquet.BloomFilterCompression(codec),
+						parquet.Compression(codec),
+						parquet.DataPageVersion(version),
+						parquet.PageBufferSize(8),
+					)
+					if _, err := w.Write(rows); err != nil {
+						t.Fatal(err)
+					}
+					if err := w.Close(); err != nil {
+						t.Fatal(err)
+					}
+					f, err := parquet.OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+					if err != nil {
+						t.Fatal(err)
+					}
+					filter := f.RowGroups()[0].ColumnChunks()[0].BloomFilter()
+					if filter == nil {
+						t.Fatal("missing boolean bloom filter")
+					}
+					for i, row := range rows {
+						if ok, err := filter.Check(parquet.BooleanValue(row.Value)); err != nil {
+							t.Fatal(err)
+						} else if !ok {
+							t.Fatalf("bloom filter does not contain %t at row %d of %d", row.Value, i, len(rows))
+						}
+					}
+					got, err := parquet.Read[Row](bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !slices.Equal(got, rows) {
+						t.Fatal("boolean rows differ after round trip")
+					}
+				}
+
+				// Cover every packed byte and every partially filled final byte.
+				for n := 1; n <= 8; n++ {
+					rows := make([]Row, n)
+					for pattern := range 1 << n {
+						for i := range rows {
+							rows[i].Value = pattern&(1<<i) != 0
+						}
+						check(rows)
+					}
+				}
+
+				// Exercise multiple bytes and pages, including a change only at the end.
+				for _, n := range []int{9, 16, 17, 1023, 1024, 1025} {
+					for _, pattern := range []func(int) bool{
+						func(int) bool { return false },
+						func(int) bool { return true },
+						func(i int) bool { return i%2 != 0 },
+						func(i int) bool { return i == n-1 },
+						func(i int) bool { return i != n-1 },
+					} {
+						rows := make([]Row, n)
+						for i := range rows {
+							rows[i].Value = pattern(i)
+						}
+						check(rows)
+					}
+				}
+			})
+		}
 	}
 }
 

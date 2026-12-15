@@ -1,10 +1,58 @@
 package thrift_test
 
 import (
+	"bytes"
+	"fmt"
 	"testing"
 
 	"github.com/parquet-go/parquet-go/encoding/thrift"
 )
+
+func TestDecodeBytesAppend(t *testing.T) {
+	type record struct {
+		Data []byte `thrift:"1,required"`
+		Name string `thrift:"2,required"`
+	}
+
+	for _, p := range protocols {
+		t.Run(p.name, func(t *testing.T) {
+			for _, data := range [][]byte{{}, {'a'}} {
+				t.Run(fmt.Sprint(len(data)), func(t *testing.T) {
+					in := record{Data: data, Name: "sibling"}
+					encoded := mustMarshal(t, p.proto, in)
+					for _, mode := range []string{"unmarshal", "bytes"} {
+						t.Run(mode, func(t *testing.T) {
+							input := bytes.Clone(encoded)
+							var out record
+							if mode == "unmarshal" {
+								mustUnmarshal(t, p.proto, input, &out)
+							} else if err := thrift.NewDecoder(p.proto.NewReaderFromBytes(input)).Decode(&out); err != nil {
+								t.Fatal(err)
+							}
+							if out.Data == nil || !bytes.Equal(out.Data, in.Data) || out.Name != in.Name {
+								t.Fatalf("decoded %+v, want %+v with non-nil Data", out, in)
+							}
+							if cap(out.Data) != len(out.Data) {
+								t.Errorf("decoded byte capacity = %d, want %d", cap(out.Data), len(out.Data))
+							}
+
+							out.Data = append(out.Data, "xxxxxxxx"...)
+							if string(out.Data) != string(in.Data)+"xxxxxxxx" {
+								t.Errorf("appended bytes = %q, want %q", out.Data, string(in.Data)+"xxxxxxxx")
+							}
+							if out.Name != in.Name {
+								t.Errorf("append changed sibling string: got %q, want %q", out.Name, in.Name)
+							}
+							if !bytes.Equal(input, encoded) {
+								t.Error("append changed the encoded input")
+							}
+						})
+					}
+				})
+			}
+		})
+	}
+}
 
 type bytesReaderStruct struct {
 	Name string `thrift:"1,required"`

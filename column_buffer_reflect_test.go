@@ -2,13 +2,18 @@ package parquet
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"io"
+	"math/rand/v2"
 	"reflect"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/parquet-go/jsonlite"
+	"github.com/parquet-go/parquet-go/deprecated"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 // TestWriteValueFuncOfPrimitives tests writing primitive types
@@ -77,6 +82,86 @@ func TestWriteValueFuncOfPrimitives(t *testing.T) {
 
 			checkValue(t, values[0], tt.expected)
 		})
+	}
+}
+
+func TestGenericWriterUint32Conversions(t *testing.T) {
+	values := []uint32{0, 1, 1<<24 - 1, 1 << 24, 1<<24 + 1, 1<<31 - 1, 1 << 31, 1<<31 + 1, 1<<32 - 1}
+	rng := rand.New(rand.NewPCG(1, 2))
+	for range 100 {
+		values = append(values, rng.Uint32())
+	}
+	forms := []struct {
+		name string
+		row  func(uint32) any
+	}{
+		{"map", func(v uint32) any { return map[string]any{"value": v} }},
+		{"pointer", func(v uint32) any { return map[string]any{"value": new(v)} }},
+		{"wrapper", func(v uint32) any { return map[string]any{"value": wrapperspb.UInt32(v)} }},
+		{"struct", func(v uint32) any {
+			return struct {
+				Value uint32 `parquet:"value"`
+			}{v}
+		}},
+	}
+	type target struct {
+		name string
+		node Node
+		want func(uint32) Value
+	}
+	targets := []target{
+		{"int32", Int(32), func(v uint32) Value { return Int32Value(int32(v)) }},
+		{"uint32", Uint(32), func(v uint32) Value { return Int32Value(int32(v)) }},
+		{"int64", Int(64), func(v uint32) Value { return Int64Value(int64(v)) }},
+		{"uint64", Uint(64), func(v uint32) Value { return Int64Value(int64(v)) }},
+		{"float", Leaf(FloatType), func(v uint32) Value { return FloatValue(float32(v)) }},
+		{"double", Leaf(DoubleType), func(v uint32) Value { return DoubleValue(float64(v)) }},
+		{"string", String(), func(v uint32) Value { return ByteArrayValue([]byte(strconv.FormatUint(uint64(v), 10))) }},
+		{"int96", Leaf(Int96Type), func(v uint32) Value { return Int96Value(deprecated.Int96{v, 0, 0}) }},
+	}
+	// A fixed-length target keeps the four-byte unsigned representation,
+	// including when the target is too short for an eight-byte integer.
+	for _, size := range []int{4, 5, 6, 7, 8, 16} {
+		targets = append(targets, target{
+			"fixed" + strconv.Itoa(size), Leaf(FixedLenByteArrayType(size)),
+			func(v uint32) Value {
+				b := make([]byte, size)
+				binary.BigEndian.PutUint32(b[size-4:], v)
+				return FixedLenByteArrayValue(b)
+			},
+		})
+	}
+	for _, target := range targets {
+		for _, form := range forms {
+			for _, encoding := range []string{"plain", "dict"} {
+				t.Run(target.name+"/"+form.name+"/"+encoding, func(t *testing.T) {
+					node := target.node
+					if encoding == "dict" {
+						node = Encoded(node, &RLEDictionary)
+					}
+					var buf bytes.Buffer
+					writer := NewGenericWriter[any](&buf, NewSchema("row", Group{"value": node}))
+					for _, v := range values {
+						if n, err := writer.Write([]any{form.row(v)}); n != 1 || err != nil {
+							t.Fatalf("write: got (%d, %v), want (1, nil)", n, err)
+						}
+					}
+					if err := writer.Close(); err != nil {
+						t.Fatal(err)
+					}
+					rows := readRawRows(t, &buf, len(values))
+					if len(rows) != len(values) {
+						t.Fatalf("row count: got %d, want %d", len(rows), len(values))
+					}
+					for i, v := range values {
+						want := Row{target.want(v).Level(0, 0, 0)}
+						if !rows[i].Equal(want) {
+							t.Fatalf("row %d (uint32 %d): got %v, want %v", i, v, rows[i], want)
+						}
+					}
+				})
+			}
+		}
 	}
 }
 
@@ -1910,6 +1995,99 @@ func TestIssue316WriteValueFuncOfMapWithInvalidValue(t *testing.T) {
 	// Verify that a null was written (empty map representation)
 	if columns[0].Len() != 1 {
 		t.Errorf("expected 1 row, got %d", columns[0].Len())
+	}
+}
+
+func TestGenericWriterNilEmbeddedStructPointer(t *testing.T) {
+	type Point struct {
+		X int64 `parquet:"x"`
+	}
+	type Fields struct {
+		Count    *int64           `parquet:"count,optional"`
+		Name     *string          `parquet:"name,optional"`
+		Point    *Point           `parquet:"point,optional"`
+		List     []int64          `parquet:"list,list,optional"`
+		Map      map[string]int64 `parquet:"map,optional"`
+		Repeated []int64          `parquet:"repeated"`
+		Required int64            `parquet:"required"`
+	}
+	type Embedded struct{ *Fields }
+	type Record struct {
+		ID int64 `parquet:"id"`
+		*Embedded
+	}
+	type Direct struct {
+		ID int64 `parquet:"id"`
+		*Fields
+	}
+	type Result struct {
+		ID int64 `parquet:"id"`
+		Fields
+	}
+
+	full := Fields{
+		Count: new(int64(42)), Name: new("hello"), Point: &Point{X: 3},
+		List: []int64{1, 2}, Map: map[string]int64{"a": 4},
+		Repeated: []int64{5, 6}, Required: 7,
+	}
+	zero := Fields{Count: new(int64(0)), Name: new(""), Point: &Point{}}
+	rows := []any{
+		Record{ID: 1, Embedded: &Embedded{Fields: &full}},
+		Record{ID: 2},
+		&Record{ID: 3, Embedded: &Embedded{}},
+		Record{ID: 4, Embedded: &Embedded{Fields: &zero}},
+		Record{ID: 5, Embedded: &Embedded{Fields: &Fields{Name: new("next")}}},
+		Record{ID: 6},
+		map[string]any{"id": int64(7)},
+		Direct{ID: 8},
+		Direct{ID: 9, Fields: &full},
+	}
+	want := []Result{
+		{ID: 1, Fields: full},
+		{ID: 2},
+		{ID: 3},
+		{ID: 4, Fields: zero},
+		{ID: 5, Fields: Fields{Name: new("next")}},
+		{ID: 6},
+		{ID: 7},
+		{ID: 8},
+		{ID: 9, Fields: full},
+	}
+	// A repeated column has no null/empty distinction on readback.
+	for i := range want {
+		if want[i].Repeated == nil {
+			want[i].Repeated = []int64{}
+		}
+	}
+
+	var buf bytes.Buffer
+	writer := NewGenericWriter[any](&buf, SchemaOf(Result{}))
+	// A nil embedded pointer is a missing field group, not a reflection panic.
+	defer func() {
+		if p := recover(); p != nil {
+			t.Errorf("writing embedded struct pointers panicked: %v", p)
+		}
+	}()
+	for _, row := range rows {
+		if n, err := writer.Write([]any{row}); err != nil || n != 1 {
+			t.Fatalf("Write: got (%d, %v), want (1, nil)", n, err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Read[Result](bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("round trip: got %#v, want %#v", got, want)
+	}
+	if rows[1].(Record).Embedded != nil || rows[2].(*Record).Fields != nil {
+		t.Error("writing allocated a nil embedded pointer")
+	}
+	if full.Count == nil || *full.Count != 42 || zero.Count == nil || *zero.Count != 0 {
+		t.Error("writing changed a promoted pointer field")
 	}
 }
 

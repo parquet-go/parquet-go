@@ -1,8 +1,10 @@
 package memory
 
 import (
+	"slices"
 	"strconv"
 	"testing"
+	"unsafe"
 )
 
 func TestSliceBufferEmpty(t *testing.T) {
@@ -70,6 +72,130 @@ func TestSliceBufferAppendValueGrowth(t *testing.T) {
 		if slice[i] != float64(i) {
 			t.Errorf("index %d: expected %f, got %f", i, float64(i), slice[i])
 		}
+	}
+}
+
+func assertPooled[T Datum](t *testing.T, buf *SliceBuffer[T], minCap int) {
+	t.Helper()
+	if buf.slice == nil {
+		t.Fatal("expected pooled slice, got nil")
+	}
+	if buf.Cap() < minCap {
+		t.Errorf("expected capacity >= %d, got %d", minCap, buf.Cap())
+	}
+	if unsafe.SliceData(buf.data) != unsafe.SliceData(buf.slice.data) {
+		t.Error("expected buf.data and buf.slice.data to share backing array")
+	}
+}
+
+func TestSliceBufferAppendValueZeroCap(t *testing.T) {
+	t.Run("int32", func(t *testing.T) {
+		var buf SliceBuffer[int32]
+		defer buf.Reset()
+
+		buf.AppendValue(7)
+		assertPooled(t, &buf, minBucketSize/int(unsafe.Sizeof(int32(0))))
+		if !slices.Equal(buf.Slice(), []int32{7}) {
+			t.Errorf("got %v, want [7]", buf.Slice())
+		}
+	})
+
+	t.Run("int64", func(t *testing.T) {
+		var buf SliceBuffer[int64]
+		defer buf.Reset()
+
+		buf.AppendValue(7)
+		assertPooled(t, &buf, minBucketSize/int(unsafe.Sizeof(int64(0))))
+		if !slices.Equal(buf.Slice(), []int64{7}) {
+			t.Errorf("got %v, want [7]", buf.Slice())
+		}
+	})
+}
+
+func TestSliceBufferAppendValueBucketBoundaries(t *testing.T) {
+	buf := SliceBufferFor[int32](1)
+	defer buf.Reset()
+
+	minFirstCap := minBucketSize / int(unsafe.Sizeof(int32(0)))
+	assertPooled(t, &buf, minFirstCap)
+	cap0 := buf.Cap()
+	ptr0 := unsafe.SliceData(buf.data)
+
+	for i := range cap0 - 1 {
+		buf.AppendValue(int32(i))
+	}
+	if unsafe.SliceData(buf.data) != ptr0 {
+		t.Fatalf("unexpected reallocation before len == %d", cap0-1)
+	}
+
+	buf.AppendValue(int32(cap0 - 1))
+	if unsafe.SliceData(buf.data) != ptr0 {
+		t.Fatalf("unexpected reallocation at len == %d (cap)", cap0)
+	}
+
+	buf.AppendValue(int32(cap0))
+	assertPooled(t, &buf, cap0+1)
+	cap1 := buf.Cap()
+	ptr1 := unsafe.SliceData(buf.data)
+
+	for i := cap0 + 1; i < cap1; i++ {
+		buf.AppendValue(int32(i))
+	}
+	if unsafe.SliceData(buf.data) != ptr1 {
+		t.Fatalf("unexpected reallocation through len == %d", cap1)
+	}
+
+	buf.AppendValue(int32(cap1))
+	assertPooled(t, &buf, cap1+1)
+
+	got := buf.Slice()
+	if len(got) != cap1+1 {
+		t.Fatalf("expected length %d, got %d", cap1+1, len(got))
+	}
+	for i, v := range got {
+		if v != int32(i) {
+			t.Fatalf("index %d: expected %d, got %d", i, i, v)
+		}
+	}
+}
+
+func TestSliceBufferAppendValueFromExternalFull(t *testing.T) {
+	buf := SliceBufferFrom([]int32{10, 20})
+	defer buf.Reset()
+
+	buf.AppendValue(30)
+	assertPooled(t, &buf, minBucketSize/int(unsafe.Sizeof(int32(0))))
+	want := []int32{10, 20, 30}
+	if !slices.Equal(buf.Slice(), want) {
+		t.Errorf("got %v, want %v", buf.Slice(), want)
+	}
+}
+
+func TestSliceBufferAppendValueAfterExactResize(t *testing.T) {
+	buf := SliceBufferFor[int32](1)
+	defer buf.Reset()
+
+	cap0 := buf.Cap()
+	buf.Resize(cap0)
+	if buf.Len() != cap0 || buf.Cap() != cap0 {
+		t.Fatalf("expected len == cap == %d, got len=%d cap=%d", cap0, buf.Len(), buf.Cap())
+	}
+	buf.Slice()[0] = 11
+	buf.Slice()[cap0-1] = 22
+
+	buf.AppendValue(42)
+	assertPooled(t, &buf, cap0+1)
+	if buf.Len() != cap0+1 {
+		t.Fatalf("expected length %d, got %d", cap0+1, buf.Len())
+	}
+	got := buf.Slice()
+	if got[0] != 11 || got[cap0-1] != 22 || got[cap0] != 42 {
+		t.Errorf("got [0]=%d [%d]=%d [%d]=%d, want 11, 22, 42", got[0], cap0-1, got[cap0-1], cap0, got[cap0])
+	}
+
+	buf.Reset()
+	if buf.slice != nil || buf.data != nil {
+		t.Errorf("expected nil slice and data after Reset, got slice=%v data=%v", buf.slice, buf.data)
 	}
 }
 
@@ -372,6 +498,28 @@ func BenchmarkSliceBufferGrowth(b *testing.B) {
 		var buf SliceBuffer[int32]
 		for j := range 10000 {
 			buf.Append(int32(j))
+		}
+		buf.Reset()
+	}
+}
+
+func BenchmarkSliceBufferAppendValue(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		var buf SliceBuffer[int32]
+		for j := range 10000 {
+			buf.AppendValue(int32(j))
+		}
+		buf.Reset()
+	}
+}
+
+func BenchmarkSliceBufferAppendValueSmall(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		var buf SliceBuffer[int64]
+		for j := range 64 {
+			buf.AppendValue(int64(j))
 		}
 		buf.Reset()
 	}

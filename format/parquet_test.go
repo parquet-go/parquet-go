@@ -41,6 +41,84 @@ func TestMarshalUnmarshalSchemaMetadata(t *testing.T) {
 	}
 }
 
+func TestStatisticsExactFlagsRoundTrip(t *testing.T) {
+	protocol := &thrift.CompactProtocol{}
+	states := []struct {
+		name string
+		flag thrift.Null[bool]
+	}{
+		{name: "unset", flag: thrift.Null[bool]{}},
+		{name: "false", flag: thrift.New(false)},
+		{name: "true", flag: thrift.New(true)},
+	}
+
+	unset, err := thrift.Marshal(protocol, &format.Statistics{NullCount: 1, MinValue: []byte{1}, MaxValue: []byte{2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, min := range states {
+		for _, max := range states {
+			t.Run("min="+min.name+"/max="+max.name, func(t *testing.T) {
+				in := &format.Statistics{
+					NullCount:       1,
+					MinValue:        []byte{1},
+					MaxValue:        []byte{2},
+					IsMinValueExact: min.flag,
+					IsMaxValueExact: max.flag,
+				}
+				b, err := thrift.Marshal(protocol, in)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if min.name == "unset" && max.name == "unset" {
+					if !bytes.Equal(b, unset) {
+						t.Fatalf("unset flags changed the encoding\nunset %v\ngot   %v", unset, b)
+					}
+				} else if bytes.Equal(b, unset) {
+					t.Fatal("set flag was omitted from the encoding")
+				}
+
+				var out format.Statistics
+				if err := thrift.Unmarshal(protocol, b, &out); err != nil {
+					t.Fatal(err)
+				}
+				if out.IsMinValueExact != min.flag || out.IsMaxValueExact != max.flag {
+					t.Fatalf("round trip min=%+v max=%+v, want min=%+v max=%+v",
+						out.IsMinValueExact, out.IsMaxValueExact, min.flag, max.flag)
+				}
+				if !bytes.Equal(out.MinValue, in.MinValue) || !bytes.Equal(out.MaxValue, in.MaxValue) || out.NullCount != in.NullCount {
+					t.Fatalf("round trip changed other statistics: %+v", out)
+				}
+			})
+		}
+	}
+
+	// A false flag with no min/max still has to round-trip. Absent and false
+	// are different claims.
+	t.Run("false without values", func(t *testing.T) {
+		in := &format.Statistics{IsMinValueExact: thrift.New(false), IsMaxValueExact: thrift.New(false)}
+		b, err := thrift.Marshal(protocol, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bare, err := thrift.Marshal(protocol, &format.Statistics{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Equal(b, bare) {
+			t.Fatal("false flags were encoded the same as unset")
+		}
+		var out format.Statistics
+		if err := thrift.Unmarshal(protocol, b, &out); err != nil {
+			t.Fatal(err)
+		}
+		if out.IsMinValueExact != in.IsMinValueExact || out.IsMaxValueExact != in.IsMaxValueExact {
+			t.Fatalf("got min=%+v max=%+v", out.IsMinValueExact, out.IsMaxValueExact)
+		}
+	})
+}
+
 func TestMarshalStatisticsIncludeZeroNullCount(t *testing.T) {
 	protocol := &thrift.CompactProtocol{}
 	statistics := &format.Statistics{
@@ -489,4 +567,37 @@ func TestKeyValueAbsentValue(t *testing.T) {
 			t.Fatalf("reused decoder kept %+v", got.KeyValueMetadata)
 		}
 	})
+}
+
+func TestStatisticsNaNCountWire(t *testing.T) {
+	protocol := &thrift.CompactProtocol{}
+	for _, tc := range []struct {
+		name string
+		wire []byte
+		want thrift.Null[int64]
+	}{
+		{"absent", []byte{0x36, 0, 0}, thrift.Null[int64]{}},
+		{"zero", []byte{0x36, 0, 0x66, 0, 0}, thrift.New(int64(0))},
+		{"mixed", []byte{0x36, 0, 0x66, 8, 0}, thrift.New(int64(4))},
+		{"allNaN", []byte{0x36, 0, 0x66, 20, 0}, thrift.New(int64(10))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Field 3 (null_count) is always written; field 9 (nan_count)
+			// uses an i64 delta header followed by a zigzag varint.
+			var stats format.Statistics
+			if err := thrift.Unmarshal(protocol, tc.wire, &stats); err != nil {
+				t.Fatal(err)
+			}
+			if got := stats.NaNCount; got != tc.want {
+				t.Fatalf("NaNCount = %+v, want %+v", got, tc.want)
+			}
+			wire, err := thrift.Marshal(protocol, stats)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(wire, tc.wire) {
+				t.Fatalf("encoded %x, want %x", wire, tc.wire)
+			}
+		})
+	}
 }

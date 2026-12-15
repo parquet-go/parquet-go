@@ -349,7 +349,7 @@ func TestReadDeprecatedLZ4Files(t *testing.T) {
 }
 
 func TestFileCompressionCodecsEncryptedBloomFilter(t *testing.T) {
-	if !withTracebufLeakCheck(t) {
+	if !withTracebufLeakCheck(t, "flushFilterPages") {
 		return
 	}
 	footerKey := aes128Key(0xC2)

@@ -384,6 +384,43 @@ func TestEqualTypes(t *testing.T) {
 	}
 }
 
+func TestUint64AssignValue(t *testing.T) {
+	typ := parquet.Uint(64).Type()
+	for _, dstType := range []reflect.Type{
+		reflect.TypeFor[int](),
+		reflect.TypeFor[int8](),
+		reflect.TypeFor[int16](),
+		reflect.TypeFor[int32](),
+		reflect.TypeFor[int64](),
+		reflect.TypeFor[uint](),
+		reflect.TypeFor[uint8](),
+		reflect.TypeFor[uint16](),
+		reflect.TypeFor[uint32](),
+		reflect.TypeFor[uint64](),
+		reflect.TypeFor[uintptr](),
+		reflect.TypeFor[any](),
+	} {
+		t.Run(dstType.String(), func(t *testing.T) {
+			dst := reflect.New(dstType).Elem()
+			for _, v := range []uint64{
+				0, 1, math.MaxUint8, math.MaxUint8 + 1,
+				math.MaxUint16, math.MaxUint16 + 1,
+				math.MaxUint32, math.MaxUint32 + 1,
+				math.MaxInt64 - 1, math.MaxInt64, math.MaxInt64 + 1,
+				math.MaxInt64 + 2, math.MaxUint64 - 1, math.MaxUint64,
+			} {
+				if err := typ.AssignValue(dst, parquet.ValueOf(v)); err != nil {
+					t.Fatal(err)
+				}
+				want := reflect.ValueOf(v).Convert(dstType).Interface()
+				if got := dst.Interface(); !reflect.DeepEqual(got, want) {
+					t.Errorf("assign %d to %s: got %T(%v), want %T(%v)", v, dstType, got, got, want, want)
+				}
+			}
+		})
+	}
+}
+
 func TestTimestampAssignValueRange(t *testing.T) {
 	for _, test := range []struct {
 		unit  parquet.TimeUnit
@@ -982,4 +1019,51 @@ type logicalType struct {
 
 func (l logicalType) LogicalType() *format.LogicalType {
 	return &l.lt
+}
+
+func TestReadFloat32Bits(t *testing.T) {
+	type namedFloat float32
+	type row struct {
+		F     float32
+		Named namedFloat
+	}
+	const bits uint32 = 0x7fa9263b // signaling NaN with a payload
+	value := math.Float32frombits(bits)
+	var file bytes.Buffer
+	if err := parquet.Write(&file, []row{{value, namedFloat(value)}}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := parquet.Read[row](bytes.NewReader(file.Bytes()), int64(file.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("got %d rows, want 1", len(got))
+	}
+	if f, n := math.Float32bits(got[0].F), math.Float32bits(float32(got[0].Named)); f != bits || n != bits {
+		t.Fatalf("read %#08x, %#08x; want %#08x for both fields", f, n, bits)
+	}
+}
+
+func BenchmarkAssignFloat32(b *testing.B) {
+	type namedFloat float32
+	var f float32
+	var named namedFloat
+	for _, tc := range []struct {
+		name string
+		dst  reflect.Value
+	}{
+		{"float32", reflect.ValueOf(&f).Elem()},
+		{"named", reflect.ValueOf(&named).Elem()},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			src := parquet.FloatValue(1.25)
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := parquet.FloatType.AssignValue(tc.dst, src); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

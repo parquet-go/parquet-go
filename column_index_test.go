@@ -544,3 +544,109 @@ func TestFixedLenByteArrayColumnIndexResetMissingBounds(t *testing.T) {
 		})
 	}
 }
+
+// Null pages occupy a slot in each bounds list but do not take part in the
+// boundary order, including when an entire row group is null.
+func TestColumnIndexNullPages(t *testing.T) {
+	for _, kind := range skipPageBoundsKinds {
+		if !kind.optional {
+			continue
+		}
+		t.Run(kind.name, func(t *testing.T) {
+			for _, test := range []struct {
+				name  string
+				pages []int // 0: null, 1: zero, 2: nonzero
+				order format.BoundaryOrder
+			}{
+				{"leading", []int{0, 0, 1, 2}, format.Ascending},
+				{"middle", []int{1, 0, 2}, format.Ascending},
+				{"trailing", []int{1, 2, 0, 0}, format.Ascending},
+				{"descending", []int{2, 0, 1}, format.Descending},
+				{"equal", []int{2, 0, 2}, format.Ascending},
+				{"unordered", []int{2, 0, 1, 2}, format.Unordered},
+				{"one value", []int{0, 2, 0}, format.Unordered},
+				{"all null", []int{0, 0, 0}, format.Unordered},
+			} {
+				if kind.nullOnly && test.name != "all null" {
+					continue
+				}
+				t.Run(test.name, func(t *testing.T) {
+					schema := parquet.NewSchema("row", parquet.Group{"v": parquet.Optional(kind.node)})
+					var output bytes.Buffer
+					w := parquet.NewWriter(&output, schema)
+					var want []parquet.Value
+					for _, page := range test.pages {
+						v := parquet.NullValue()
+						if page == 1 {
+							v = kind.zero
+						} else if page == 2 {
+							v = kind.nonzero
+						}
+						want = append(want, v)
+					}
+					// Reusing the same writer exercises indexer Reset at commit.
+					for range 2 {
+						for _, v := range want {
+							def := 1
+							if v.IsNull() {
+								def = 0
+							}
+							if _, err := w.WriteRows([]parquet.Row{{v.Level(0, def, 0)}}); err != nil {
+								t.Fatal(err)
+							}
+							if err := w.ColumnWriters()[0].Flush(); err != nil {
+								t.Fatal(err)
+							}
+						}
+						if err := w.Flush(); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := w.Close(); err != nil {
+						t.Fatal(err)
+					}
+					f := openParquet(t, output.Bytes())
+					if len(f.ColumnIndexes()) != 2 {
+						t.Fatalf("column indexes = %d, want 2", len(f.ColumnIndexes()))
+					}
+					for g, index := range f.ColumnIndexes() {
+						if len(index.MinValues) != len(want) || len(index.MaxValues) != len(want) || len(index.NullPages) != len(want) {
+							t.Fatalf("bounds lengths min=%d max=%d null=%d, want %d", len(index.MinValues), len(index.MaxValues), len(index.NullPages), len(want))
+						}
+						if index.BoundaryOrder != test.order {
+							t.Errorf("boundary order = %v, want %v", index.BoundaryOrder, test.order)
+						}
+						fileIndex, err := f.RowGroups()[g].ColumnChunks()[0].ColumnIndex()
+						if err != nil {
+							t.Fatal(err)
+						}
+						for i, v := range want {
+							if index.NullPages[i] != v.IsNull() {
+								t.Errorf("page %d null=%v, want %v", i, index.NullPages[i], v.IsNull())
+							}
+							if v.IsNull() {
+								if len(index.MinValues[i]) != 0 || len(index.MaxValues[i]) != 0 {
+									t.Errorf("null page %d bounds = %x/%x, want empty", i, index.MinValues[i], index.MaxValues[i])
+								}
+							} else if !bytes.Equal(index.MinValues[i], v.Bytes()) || !bytes.Equal(index.MaxValues[i], v.Bytes()) {
+								t.Errorf("page %d bounds = %x/%x, want %x", i, index.MinValues[i], index.MaxValues[i], v.Bytes())
+							}
+							for _, ci := range []parquet.ColumnIndex{fileIndex, parquet.NewColumnIndex(kind.node.Type().Kind(), &index)} {
+								first := slices.IndexFunc(want, func(w parquet.Value) bool { return parquet.Equal(v, w) })
+								if got := parquet.Search(ci, v, kind.node.Type()); got != first {
+									t.Errorf("Search(%v) = %d, want %d", v, got, first)
+								}
+								if !parquet.Equal(ci.MinValue(i), v) || !parquet.Equal(ci.MaxValue(i), v) {
+									t.Errorf("page %d decoded bounds = %v/%v, want %v", i, ci.MinValue(i), ci.MaxValue(i), v)
+								}
+							}
+						}
+					}
+					if got := readFileColumn(t, f, 0); !slices.EqualFunc(got, append(slices.Clone(want), want...), parquet.Equal) {
+						t.Fatalf("read values = %v, want %v twice", got, want)
+					}
+				})
+			}
+		})
+	}
+}
