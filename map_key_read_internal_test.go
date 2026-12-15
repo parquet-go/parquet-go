@@ -579,7 +579,8 @@ func mapEntryRow(key, value LeafColumn, keys, vals []Value) Row {
 	return row
 }
 
-func i32ptr(v int32) *int32 { return &v }
+//go:fix inline
+func i32ptr(v int32) *int32 { return new(v) }
 
 func int32Map(m map[string]any) map[string]int32 {
 	out := make(map[string]int32, len(m))
