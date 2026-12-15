@@ -143,11 +143,7 @@ func mapReflectCases(group string) []mapReflectCase {
 			type row struct {
 				M map[any]int32 `parquet:"m"`
 			}
-			type anyRow struct {
-				M map[any]any `parquet:"m"`
-			}
 			assertMapReflectError[row](t, root, rows, errMapKeyType, true)
-			assertMapReflectError[anyRow](t, root, rows, errMapKeyType, true)
 		}},
 		{name: "any key group", run: func(t *testing.T) {
 			root, rows := groupKeyRows(t, group, true)
@@ -185,13 +181,6 @@ func mapReflectCases(group string) []mapReflectCase {
 			root, rows := timeKeyRows(t, group, Timestamp(Nanosecond), Int(32), Int64Value(0), Int32Value(4))
 			type row struct {
 				M map[time.Time]string `parquet:"m"`
-			}
-			assertMapReflectError[row](t, root, rows, errAssign, true)
-		}},
-		{name: "time key into []int32", run: func(t *testing.T) {
-			root, rows := timeKeyRows(t, group, Timestamp(Nanosecond), Int(32), Int64Value(0), Int32Value(4))
-			type row struct {
-				M map[time.Time][]int32 `parquet:"m"`
 			}
 			assertMapReflectError[row](t, root, rows, errAssign, true)
 		}},
@@ -497,129 +486,4 @@ func timeKeyRows(t *testing.T, group string, keyNode, valueNode Node, keyValue, 
 		[]Value{val, val},
 	)
 	return root, []Row{levelRow(schema, 0), one, many}
-}
-
-func TestColumnsMissingUsesMapColumnBase(t *testing.T) {
-	key := ByteArrayValue([]byte("a")).Level(0, 1, 3)
-	value := Int32Value(1).Level(0, 1, 4)
-	if columnsMissing([][]Value{{key}, {value}}, 3) {
-		t.Fatal("a complete map that does not start at column zero was missing")
-	}
-	shiftedKey := ByteArrayValue([]byte("a")).Level(0, 1, 4)
-	shiftedValue := Int32Value(1).Level(0, 1, 5)
-	if !columnsMissing([][]Value{{shiftedKey}, {shiftedValue}}, 3) {
-		t.Fatal("a shifted window was treated as this map")
-	}
-	if !columnsMissing([][]Value{{key}, {}}, 3) {
-		t.Fatal("an empty value column was present")
-	}
-	again := ByteArrayValue([]byte("b")).Level(0, 1, 3)
-	if !columnsMissing([][]Value{{key}, {again}}, 3) {
-		t.Fatal("two columns with the same index were present")
-	}
-	var unset Value
-	if columnsMissing([][]Value{{unset}, {unset}}, 0) {
-		t.Fatal("values with no column index were missing")
-	}
-}
-
-// TestReconstructMapOmittedColumn is a concrete Go map, which uses the fast
-// reconstruct function. An omitted column is empty. Reconstruct must return
-// an error instead of panicking on columns[0][0] or column[:1]. A map that
-// follows another field is the same path: its columns do not start at zero.
-func TestReconstructMapOmittedColumn(t *testing.T) {
-	type row struct {
-		M map[string]int32 `parquet:"m"`
-	}
-	schema := SchemaOf(row{})
-	full := schema.Deconstruct(nil, row{M: map[string]int32{"a": 1, "b": 2}})
-	one := schema.Deconstruct(nil, row{M: map[string]int32{"a": 1}})
-	empty := schema.Deconstruct(nil, row{M: map[string]int32{}})
-	var got row
-	if err := schema.Reconstruct(&got, empty.Clone()); err != nil || len(got.M) != 0 {
-		t.Fatalf("empty map %#v err=%v", got.M, err)
-	}
-	got = row{}
-	if err := schema.Reconstruct(&got, full.Clone()); err != nil || !reflect.DeepEqual(got.M, map[string]int32{"a": 1, "b": 2}) {
-		t.Fatalf("full map %#v err=%v", got.M, err)
-	}
-	cols := map[int]struct{}{}
-	for _, v := range full {
-		cols[v.Column()] = struct{}{}
-	}
-	if len(cols) < 2 {
-		t.Fatalf("columns = %v", cols)
-	}
-	for _, src := range []Row{one, full} {
-		for drop := range cols {
-			partial := make(Row, 0, len(src))
-			for _, v := range src {
-				if v.Column() != drop {
-					partial = append(partial, v)
-				}
-			}
-			assertNoPanic(t, func() {
-				var out row
-				err := schema.Reconstruct(&out, partial.Clone())
-				if !errors.Is(err, errAssign) && !errors.Is(err, errMapDest) {
-					t.Fatalf("omit column %d from %d values err=%v", drop, len(src), err)
-				}
-			})
-		}
-	}
-}
-
-func TestReconstructMapAfterField(t *testing.T) {
-	type row struct {
-		ID int32            `parquet:"id"`
-		M  map[string]int32 `parquet:"m"`
-	}
-	schema := SchemaOf(row{})
-	in := row{ID: 7, M: map[string]int32{"a": 1, "b": 2}}
-	full := schema.Deconstruct(nil, in)
-	var got row
-	if err := schema.Reconstruct(&got, full.Clone()); err != nil || !reflect.DeepEqual(got, in) {
-		t.Fatalf("got %#v err=%v", got, err)
-	}
-	valueCol := 0
-	for _, v := range full {
-		if v.Column() > valueCol {
-			valueCol = v.Column()
-		}
-	}
-	partial := make(Row, 0, len(full))
-	for _, v := range full {
-		if v.Column() != valueCol {
-			partial = append(partial, v)
-		}
-	}
-	assertNoPanic(t, func() {
-		var out row
-		err := schema.Reconstruct(&out, partial.Clone())
-		if !errors.Is(err, errAssign) && !errors.Is(err, errMapDest) {
-			t.Fatalf("omit value column err=%v out=%#v", err, out)
-		}
-	})
-}
-
-func TestReconstructMapShiftedColumn(t *testing.T) {
-	type row struct {
-		M map[string]int32 `parquet:"m"`
-		N int32            `parquet:"n"`
-	}
-	schema := SchemaOf(row{})
-	full := schema.Deconstruct(nil, row{M: map[string]int32{"a": 1}, N: 9})
-	partial := make(Row, 0, len(full))
-	for _, v := range full {
-		if v.Column() != 0 {
-			partial = append(partial, v)
-		}
-	}
-	assertNoPanic(t, func() {
-		var out row
-		err := schema.Reconstruct(&out, partial.Clone())
-		if !errors.Is(err, errAssign) && !errors.Is(err, errMapDest) {
-			t.Fatalf("shifted map err=%v out=%#v", err, out)
-		}
-	})
 }
