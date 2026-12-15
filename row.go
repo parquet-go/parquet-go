@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/parquet-go/parquet-go/deprecated"
 	"github.com/parquet-go/parquet-go/format"
 )
 
@@ -1466,9 +1467,14 @@ func mapKeyIntegerFormat(key Node) (integer, unsigned bool, bits uint) {
 }
 
 // errMapKeyString is returned when a reconstructed map key has no string form.
-// Boolean, floating-point, integer, and byte-array keys do. A group does not:
-// reflect.Value.Convert panics, and a lossy formatting would drop entries.
+// Boolean, floating-point, integer, byte-array, fixed-length byte-array, and
+// INT96 keys do. A group does not: reflect.Value.Convert panics, and a lossy
+// formatting would drop entries.
 var errMapKeyString = errors.New("cannot convert map key to a string")
+
+// errMapKeyType is returned when the destination Go type cannot hold the
+// reconstructed map key. reflect.Value.Convert panics on that conversion.
+var errMapKeyType = errors.New("cannot convert map key")
 
 // errKeyOnlyMap is returned when a key-only MAP is read into a Go map.
 // The column is a list of keys. reflect.MakeSlice panics on a map type.
@@ -1478,8 +1484,12 @@ var errKeyOnlyMap = errors.New("cannot read a key-only map into a Go map")
 // Integer keys destined for a string are decimal text. Go's conversion of an
 // integer to a string yields a rune, so 1114112 and 1114113 would both become
 // "\uFFFD" and one map entry would be lost. Boolean and floating-point keys
-// use the same text as Value.String. Other convertible keys, including byte
-// arrays and DATE, keep reflect.Value.Convert.
+// use the same text as Value.String. INT96 keys use that decimal text too.
+// Fixed-length byte arrays, including UUID, FLOAT16, INTERVAL, and DECIMAL
+// stored as FIXED_LEN_BYTE_ARRAY, use the raw bytes as a string, the same
+// conversion BYTE_ARRAY keys already get. Other convertible keys, including
+// byte arrays and DATE, keep reflect.Value.Convert. A key the destination
+// cannot hold returns an error instead of panicking.
 func convertReconstructedMapKey(key reflect.Value, dst reflect.Type, integer, unsigned bool, bits uint) (reflect.Value, error) {
 	if dst.Kind() == reflect.String {
 		if integer {
@@ -1494,11 +1504,42 @@ func convertReconstructedMapKey(key reflect.Value, dst reflect.Type, integer, un
 			return stringMapKey(strconv.FormatFloat(key.Float(), 'g', -1, 32), dst), nil
 		case reflect.Float64:
 			return stringMapKey(strconv.FormatFloat(key.Float(), 'g', -1, 64), dst), nil
+		case reflect.Array:
+			if text, ok := formatArrayMapKey(key); ok {
+				return stringMapKey(text, dst), nil
+			}
 		case reflect.Struct:
 			return reflect.Value{}, fmt.Errorf("%w (%s)", errMapKeyString, key.Type())
 		}
 	}
+	if !key.Type().ConvertibleTo(dst) {
+		return reflect.Value{}, mapKeyConvertError(key, dst)
+	}
 	return key.Convert(dst), nil
+}
+
+func mapKeyConvertError(key reflect.Value, dst reflect.Type) error {
+	if dst.Kind() == reflect.String {
+		return fmt.Errorf("%w (%s)", errMapKeyString, key.Type())
+	}
+	return fmt.Errorf("%w (%s to %s)", errMapKeyType, key.Type(), dst)
+}
+
+// formatArrayMapKey returns the string form of an array key.
+// INT96 uses the decimal text of Value.String. A byte array uses its raw
+// bytes, matching []byte keys. Any other array has no string form.
+func formatArrayMapKey(key reflect.Value) (string, bool) {
+	if key.Type() == reflect.TypeFor[deprecated.Int96]() {
+		return key.Interface().(deprecated.Int96).String(), true
+	}
+	if key.Type().Elem().Kind() != reflect.Uint8 {
+		return "", false
+	}
+	buf := make([]byte, key.Len())
+	for i := range buf {
+		buf[i] = byte(key.Index(i).Uint())
+	}
+	return string(buf), true
 }
 
 func stringMapKey(text string, dst reflect.Type) reflect.Value {
