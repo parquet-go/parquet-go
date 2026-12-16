@@ -1517,9 +1517,10 @@ func (w *writer) writeDeferredBloomFilters() error {
 // Encryption.md section 5.4: an encrypted footer keeps meta_data for columns
 // that use the footer key, and leaves it unset for columns that have their
 // own key. Section 5.5: a plaintext footer sets meta_data on every column and
-// strips statistics, encoding stats, and geospatial statistics from columns
-// whose data is encrypted. parquet-mr and arrow omit the first two.
-// GeospatialStatistics is bounds on the values, so it is stripped as well.
+// strips statistics, encoding stats, size statistics, and geospatial
+// statistics from columns whose data is encrypted. parquet-mr and arrow omit
+// the first two. Size statistics carry null counts and byte sizes, and
+// geospatial statistics are a bounding box, so those are stripped as well.
 // Section 5.3: those columns also carry the
 // full ColumnMetaData in encrypted_column_metadata. A plaintext footer is not
 // encrypted, so this includes columns that use the footer key.
@@ -1546,6 +1547,55 @@ func (w *writer) columnMetadataLayout(crypto *format.ColumnCryptoMetaData) colum
 
 func (l columnMetadataLayout) sealsColumnMetadata() bool {
 	return l == columnMetaRedacted || l == columnMetaOmitted
+}
+
+// plaintextFooterKeptFields are the ColumnMetaData fields written into the
+// plaintext footer. plaintextFooterStrippedFields are left zero there.
+// TestPlaintextFooterRedactionClassifiesFields fails when a new field is
+// added to format.ColumnMetaData and not named in one of these lists.
+// redactPlaintextColumnMeta copies only the kept fields, so an unclassified
+// field is omitted until that test is updated and the copy is added.
+var plaintextFooterKeptFields = []string{
+	"Type",
+	"Encoding",
+	"PathInSchema",
+	"Codec",
+	"NumValues",
+	"TotalUncompressedSize",
+	"TotalCompressedSize",
+	"KeyValueMetadata",
+	"DataPageOffset",
+	"IndexPageOffset",
+	"DictionaryPageOffset",
+	"BloomFilterOffset",
+	"BloomFilterLength",
+}
+
+var plaintextFooterStrippedFields = []string{
+	"Statistics",
+	"EncodingStats",
+	"SizeStatistics",
+	"GeospatialStatistics",
+}
+
+// redactPlaintextColumnMeta returns the ColumnMetaData stored in a plaintext
+// footer. Slice fields are copied so the column writer can reuse its buffers.
+func redactPlaintextColumnMeta(m format.ColumnMetaData) format.ColumnMetaData {
+	return format.ColumnMetaData{
+		Type:                  m.Type,
+		Encoding:              slices.Clone(m.Encoding),
+		PathInSchema:          slices.Clone(m.PathInSchema),
+		Codec:                 m.Codec,
+		NumValues:             m.NumValues,
+		TotalUncompressedSize: m.TotalUncompressedSize,
+		TotalCompressedSize:   m.TotalCompressedSize,
+		KeyValueMetadata:      slices.Clone(m.KeyValueMetadata),
+		DataPageOffset:        m.DataPageOffset,
+		IndexPageOffset:       m.IndexPageOffset,
+		DictionaryPageOffset:  m.DictionaryPageOffset,
+		BloomFilterOffset:     m.BloomFilterOffset,
+		BloomFilterLength:     m.BloomFilterLength,
+	}
 }
 
 // encryptColumnMetadata seals meta with the column-metadata module AAD for the
@@ -2180,15 +2230,9 @@ func (w *writer) writeRowGroup(rg *ConcurrentRowGroupWriter, rowGroupSchema *Sch
 			c.MetaData = format.ColumnMetaData{}
 			continue
 		case columnMetaRedacted:
-			// Detach slices the column writer will reuse, then drop the fields
-			// Encryption.md section 5.5 strips from the plaintext footer.
-			// parquet-mr and arrow also omit encoding stats. Geospatial
-			// statistics are a bounding box, so they are omitted too.
-			meta := cloneColumnMetaData(c.MetaData)
-			meta.Statistics = format.Statistics{}
-			meta.EncodingStats = nil
-			meta.GeospatialStatistics = format.GeospatialStatistics{}
-			c.MetaData = meta
+			// Copy only the fields a legacy reader needs. Statistics-like
+			// fields stay in the sealed blob, which is snapshotted above.
+			c.MetaData = redactPlaintextColumnMeta(c.MetaData)
 			continue
 		}
 		// Encoding and PathInSchema alias the column writer's encodings and

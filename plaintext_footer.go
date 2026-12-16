@@ -8,8 +8,9 @@ import (
 // The plaintext-footer view of FileMetaData matches format.FileMetaData except
 // that ColumnMetaData.Statistics does not use the writezero tag. A zero
 // Statistics value is then omitted, which is how Encryption.md section 5.5
-// strips statistics. The writer clears Statistics, EncodingStats, and
-// GeospatialStatistics on the stored metadata before encoding. Every other
+// strips statistics. The writer keeps only the fields in
+// plaintextFooterKeptFields. Statistics, EncodingStats, SizeStatistics, and
+// GeospatialStatistics are left zero. Every other
 // field keeps the format type's tag so a plaintext footer still carries
 // offsets, sizes, and encodings.
 //

@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/parquet-go/parquet-go/encoding/thrift"
@@ -442,7 +443,7 @@ type plainFooterProbeMeta struct {
 	EncodingStats         thrift.Slice[format.PageEncodingStats] `thrift:"13,optional"`
 	BloomFilterOffset     int64                                  `thrift:"14,optional"`
 	BloomFilterLength     int32                                  `thrift:"15,optional"`
-	SizeStatistics        format.SizeStatistics                  `thrift:"16,optional"`
+	SizeStatistics        *format.SizeStatistics                 `thrift:"16,optional"`
 	GeospatialStatistics  *format.GeospatialStatistics           `thrift:"17,optional"`
 }
 
@@ -535,6 +536,9 @@ func assertPlaintextFooterChunk(t *testing.T, footer []byte, chunk plainFooterPr
 	if meta.GeospatialStatistics != nil {
 		t.Errorf("row group %d column %s: plaintext geospatial statistics are set (%+v)", rowGroup, spec.path, meta.GeospatialStatistics)
 	}
+	if meta.SizeStatistics != nil {
+		t.Errorf("row group %d column %s: plaintext size statistics are set (%+v)", rowGroup, spec.path, meta.SizeStatistics)
+	}
 	if columnPathString(meta.PathInSchema) != spec.path || meta.Type != spec.typ {
 		t.Errorf("row group %d column %s: path=%v type=%v", rowGroup, spec.path, meta.PathInSchema, meta.Type)
 	}
@@ -567,13 +571,15 @@ func assertPlaintextFooterChunk(t *testing.T, footer []byte, chunk plainFooterPr
 		full.DataPageOffset != meta.DataPageOffset || full.DictionaryPageOffset != meta.DictionaryPageOffset ||
 		full.TotalCompressedSize != meta.TotalCompressedSize || full.TotalUncompressedSize != meta.TotalUncompressedSize ||
 		!reflect.DeepEqual([]string(full.PathInSchema), []string(meta.PathInSchema)) ||
-		!reflect.DeepEqual([]format.Encoding(full.Encoding), []format.Encoding(meta.Encoding)) ||
-		!reflect.DeepEqual(full.SizeStatistics, meta.SizeStatistics) {
-		t.Errorf("row group %d column %s: plaintext meta does not match the sealed metadata (plain type=%v codec=%v values=%d enc=%v size=%+v; full type=%v codec=%v values=%d enc=%v size=%+v dict=%d/%d data=%d/%d)",
+		!reflect.DeepEqual([]format.Encoding(full.Encoding), []format.Encoding(meta.Encoding)) {
+		t.Errorf("row group %d column %s: plaintext meta does not match the sealed metadata (plain type=%v codec=%v values=%d enc=%v; full type=%v codec=%v values=%d enc=%v dict=%d/%d data=%d/%d)",
 			rowGroup, spec.path,
-			meta.Type, meta.Codec, meta.NumValues, meta.Encoding, meta.SizeStatistics,
-			full.Type, full.Codec, full.NumValues, full.Encoding, full.SizeStatistics,
+			meta.Type, meta.Codec, meta.NumValues, meta.Encoding,
+			full.Type, full.Codec, full.NumValues, full.Encoding,
 			meta.DictionaryPageOffset, full.DictionaryPageOffset, meta.DataPageOffset, full.DataPageOffset)
+	}
+	if !reflect.DeepEqual(restored.SizeStatistics, full.SizeStatistics) {
+		t.Errorf("row group %d column %s: reader size statistics %+v, sealed %+v", rowGroup, spec.path, restored.SizeStatistics, full.SizeStatistics)
 	}
 	if len(full.EncodingStats) == 0 {
 		t.Errorf("row group %d column %s: sealed metadata has no encoding stats", rowGroup, spec.path)
@@ -689,8 +695,7 @@ type thriftFieldInfo struct {
 
 func thriftFields(t reflect.Type) map[string]thriftFieldInfo {
 	out := make(map[string]thriftFieldInfo, t.NumField())
-	for i := range t.NumField() {
-		f := t.Field(i)
+	for f := range t.Fields() {
 		tag := f.Tag.Get("thrift")
 		if tag == "" {
 			continue
@@ -907,7 +912,7 @@ func assertGeoPlainFooter(t *testing.T, data []byte, cfg *EncryptionConfig, keys
 			if column.MetaData == nil {
 				t.Fatalf("row group %d column %d: meta_data is unset", i, j)
 			}
-			if column.MetaData.GeospatialStatistics != nil || column.MetaData.Statistics != nil {
+			if column.MetaData.GeospatialStatistics != nil || column.MetaData.Statistics != nil || column.MetaData.SizeStatistics != nil {
 				t.Errorf("row group %d column %d: plaintext sensitive stats geo=%+v stats=%+v", i, j, column.MetaData.GeospatialStatistics, column.MetaData.Statistics)
 			}
 			key := cfg.FooterKey
@@ -1028,4 +1033,328 @@ func decryptPlainColumnMetadata(t *testing.T, blob, key, prefix, fileID []byte, 
 		t.Fatalf("decode column metadata rg %d col %d: %v", rowGroup, column, err)
 	}
 	return meta
+}
+
+// TestPlaintextFooterRedactionClassifiesFields fails when a field is added to
+// format.ColumnMetaData and not named as kept or stripped. A kept field that
+// redactPlaintextColumnMeta does not copy, or a stripped field that it copies,
+// fails the second half.
+func TestPlaintextFooterRedactionClassifiesFields(t *testing.T) {
+	typ := reflect.TypeFor[format.ColumnMetaData]()
+	var names []string
+	for f := range typ.Fields() {
+		if f.Tag.Get("thrift") == "" {
+			continue
+		}
+		names = append(names, f.Name)
+	}
+	class := map[string]bool{}
+	for _, name := range plaintextFooterKeptFields {
+		if _, ok := class[name]; ok {
+			t.Fatalf("duplicate classification of %s", name)
+		}
+		class[name] = true
+	}
+	for _, name := range plaintextFooterStrippedFields {
+		if _, ok := class[name]; ok {
+			t.Fatalf("%s is both kept and stripped", name)
+		}
+		class[name] = false
+	}
+	for _, name := range names {
+		if _, ok := class[name]; !ok {
+			t.Errorf("ColumnMetaData.%s is not classified as kept or stripped", name)
+		}
+	}
+	for name := range class {
+		found := slices.Contains(names, name)
+		if !found {
+			t.Errorf("classified field %s is not a thrift field of ColumnMetaData", name)
+		}
+	}
+
+	in := format.ColumnMetaData{
+		Type:                  format.ByteArray,
+		Encoding:              thrift.Slice[format.Encoding]{format.Plain, format.RLE},
+		PathInSchema:          thrift.Slice[string]{"note"},
+		Codec:                 format.Snappy,
+		NumValues:             4,
+		TotalUncompressedSize: 40,
+		TotalCompressedSize:   20,
+		KeyValueMetadata:      thrift.Slice[format.KeyValue]{{Key: "k", Value: "v"}},
+		DataPageOffset:        12,
+		IndexPageOffset:       8,
+		DictionaryPageOffset:  4,
+		Statistics:            format.Statistics{NullCount: 1, MinValue: []byte("a"), MaxValue: []byte("z")},
+		EncodingStats: thrift.Slice[format.PageEncodingStats]{{
+			PageType: format.DataPage, Encoding: format.Plain, Count: 1,
+		}},
+		BloomFilterOffset: 100,
+		BloomFilterLength: 32,
+		SizeStatistics: format.SizeStatistics{
+			UnencodedByteArrayDataBytes: 9,
+			DefinitionLevelHistogram:    thrift.Slice[int64]{1, 3},
+		},
+		GeospatialStatistics: format.GeospatialStatistics{
+			BBox:            format.BoundingBox{XMin: 1, XMax: 2, YMin: 3, YMax: 4},
+			GeoSpatialTypes: thrift.Slice[int32]{1},
+		},
+	}
+	out := redactPlaintextColumnMeta(in)
+	inV := reflect.ValueOf(in)
+	outV := reflect.ValueOf(out)
+	for _, name := range names {
+		got := outV.FieldByName(name)
+		want := inV.FieldByName(name)
+		if class[name] {
+			if !reflect.DeepEqual(got.Interface(), want.Interface()) {
+				t.Errorf("kept field %s = %#v, want %#v", name, got.Interface(), want.Interface())
+			}
+			continue
+		}
+		if !got.IsZero() {
+			t.Errorf("stripped field %s leaked %#v", name, got.Interface())
+		}
+	}
+}
+
+// sizeStatsRow mixes the column shapes whose size statistics leak null counts
+// or value sizes: an optional byte array, a required byte array, and two lists.
+// note and tags use column keys. blob and items use the footer key.
+type sizeStatsRow struct {
+	ID    int64    `parquet:"id"`
+	Note  *string  `parquet:"note,optional"`
+	Blob  string   `parquet:"blob"`
+	Tags  []string `parquet:"tags,list"`
+	Items []int32  `parquet:"items,list"`
+}
+
+func TestPlaintextFooterOmitsSizeStatistics(t *testing.T) {
+	note := "secret-note"
+	cases := []struct {
+		name     string
+		groups   [][]sizeStatsRow
+		deferred bool
+	}{
+		{name: "zero rows"},
+		{name: "nil group", groups: [][]sizeStatsRow{nil}},
+		{name: "empty group", groups: [][]sizeStatsRow{{}}},
+		{name: "one empty row", groups: [][]sizeStatsRow{{{ID: 1, Tags: []string{}, Items: []int32{}}}}},
+		{name: "one present row", groups: [][]sizeStatsRow{{{
+			ID: 1, Note: &note, Blob: "blob-bytes", Tags: []string{"a", "bb"}, Items: []int32{7, 8, 9},
+		}}}},
+		{
+			name:     "many groups deferred bloom",
+			deferred: true,
+			groups: [][]sizeStatsRow{
+				{
+					{ID: 1, Note: &note, Blob: "one", Tags: []string{"a"}, Items: []int32{1}},
+					{ID: 2, Blob: "two", Tags: nil, Items: []int32{}},
+				},
+				{
+					{ID: 3, Note: &note, Blob: "three", Tags: []string{"c", "d", "e"}, Items: []int32{2, 3}},
+					{ID: 4},
+				},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data := writeSizeStatsFile(t, tc.groups, tc.deferred)
+			assertSizeStatsFooter(t, data, tc.groups)
+		})
+	}
+}
+
+func writeSizeStatsFile(t *testing.T, groups [][]sizeStatsRow, deferred bool) []byte {
+	t.Helper()
+	cfg := &EncryptionConfig{
+		FooterKey: bytes.Repeat([]byte{0x61}, 16),
+		ColumnKeys: map[string][]byte{
+			"note":              bytes.Repeat([]byte{0x62}, 16),
+			"tags.list.element": bytes.Repeat([]byte{0x63}, 16),
+		},
+		EncryptedFooter: false,
+		FileIdentifier:  []byte{0xC0, 0x1A, 0xE7, 0xA1, 0xD0, 0xF0, 0x07, 0x04},
+		AadPrefix:       []byte("plain-size"),
+	}
+	var buf bytes.Buffer
+	opts := []WriterOption{WithEncryption(cfg)}
+	if deferred {
+		opts = append(opts,
+			BloomFilters(
+				SplitBlockFilter(10, "id"),
+				SplitBlockFilter(10, "note"),
+				SplitBlockFilter(10, "blob"),
+				SplitBlockFilter(10, "tags", "list", "element"),
+				SplitBlockFilter(10, "items", "list", "element"),
+			),
+			DeferBloomFiltersWithBuffers(NewBufferPool()),
+		)
+	}
+	w := NewGenericWriter[sizeStatsRow](&buf, opts...)
+	for i, rows := range groups {
+		if _, err := w.Write(rows); err != nil {
+			t.Fatal(err)
+		}
+		if i+1 < len(groups) {
+			if err := w.Flush(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func assertSizeStatsFooter(t *testing.T, data []byte, groups [][]sizeStatsRow) {
+	t.Helper()
+	keys := sizeStatsKeys()
+	f, err := OpenFile(bytes.NewReader(data), int64(len(data)), WithDecryption(keys))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	var want []sizeStatsRow
+	var nonEmpty [][]sizeStatsRow
+	for _, g := range groups {
+		if len(g) == 0 {
+			continue
+		}
+		nonEmpty = append(nonEmpty, g)
+		want = append(want, g...)
+	}
+	if f.NumRows() != int64(len(want)) {
+		t.Fatalf("rows = %d, want %d", f.NumRows(), len(want))
+	}
+	got := readSizeStatsRows(t, f)
+	if len(got) != len(want) {
+		t.Fatalf("read %d rows, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i].ID != want[i].ID || !sameStringPtr(got[i].Note, want[i].Note) || got[i].Blob != want[i].Blob ||
+			!sameSlice(got[i].Tags, want[i].Tags) || !sameSlice(got[i].Items, want[i].Items) {
+			t.Fatalf("row %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+	probe := decodePlaintextFooterProbe(t, data)
+	if len(probe.RowGroups) != len(nonEmpty) {
+		t.Fatalf("row groups = %d, want %d", len(probe.RowGroups), len(nonEmpty))
+	}
+	cfg := sizeStatsConfig()
+	for i, rg := range probe.RowGroups {
+		if len(rg.Columns) != 5 {
+			t.Fatalf("row group %d columns = %d, want 5", i, len(rg.Columns))
+		}
+		for j, column := range rg.Columns {
+			if column.MetaData == nil {
+				t.Fatalf("row group %d column %d: meta_data is unset", i, j)
+			}
+			path := columnPathString(column.MetaData.PathInSchema)
+			if column.MetaData.SizeStatistics != nil {
+				t.Errorf("row group %d column %s: plaintext size_statistics is set (%+v)", i, path, column.MetaData.SizeStatistics)
+			}
+			key := cfg.FooterKey
+			if crypto, ok := column.CryptoMetadata.Value.(*format.EncryptionWithColumnKey); ok {
+				var found bool
+				key, found = cfg.ColumnKeys[columnPathString(crypto.PathInSchema)]
+				if !found {
+					t.Fatalf("row group %d column %s: no column key", i, path)
+				}
+			} else if _, ok := column.CryptoMetadata.Value.(*format.EncryptionWithFooterKey); !ok {
+				t.Fatalf("row group %d column %s: crypto = %T", i, path, column.CryptoMetadata.Value)
+			}
+			full := decryptPlainColumnMetadata(t, column.EncryptedColumnMetadata, key, cfg.AadPrefix, cfg.FileIdentifier, int16(i), int16(j))
+			restored := f.Metadata().RowGroups[i].Columns[j].MetaData.SizeStatistics
+			if !reflect.DeepEqual(restored, full.SizeStatistics) {
+				t.Errorf("row group %d column %s: reader size statistics %+v, sealed %+v", i, path, restored, full.SizeStatistics)
+			}
+			if sizeStatsExpectPlaintextLeak(path, nonEmpty[i]) && !sizeStatisticsPresent(full.SizeStatistics) {
+				t.Errorf("row group %d column %s: sealed size statistics are empty (%+v)", i, path, full.SizeStatistics)
+			}
+		}
+	}
+}
+
+func sizeStatsExpectPlaintextLeak(path string, rows []sizeStatsRow) bool {
+	switch path {
+	case "note", "blob", "tags.list.element", "items.list.element":
+		for _, row := range rows {
+			switch path {
+			case "note":
+				if row.Note != nil && *row.Note != "" {
+					return true
+				}
+			case "blob":
+				if row.Blob != "" {
+					return true
+				}
+			case "tags.list.element":
+				if len(row.Tags) > 0 {
+					return true
+				}
+			case "items.list.element":
+				if len(row.Items) > 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func sizeStatisticsPresent(s format.SizeStatistics) bool {
+	return s.UnencodedByteArrayDataBytes != 0 || len(s.DefinitionLevelHistogram) != 0 || len(s.RepetitionLevelHistogram) != 0
+}
+
+func sizeStatsConfig() *EncryptionConfig {
+	return &EncryptionConfig{
+		FooterKey: bytes.Repeat([]byte{0x61}, 16),
+		ColumnKeys: map[string][]byte{
+			"note":              bytes.Repeat([]byte{0x62}, 16),
+			"tags.list.element": bytes.Repeat([]byte{0x63}, 16),
+		},
+		EncryptedFooter: false,
+		FileIdentifier:  []byte{0xC0, 0x1A, 0xE7, 0xA1, 0xD0, 0xF0, 0x07, 0x04},
+		AadPrefix:       []byte("plain-size"),
+	}
+}
+
+func sizeStatsKeys() geoPlainKeys {
+	cfg := sizeStatsConfig()
+	return geoPlainKeys{footer: cfg.FooterKey, columns: cfg.ColumnKeys}
+}
+
+func sameSlice[T comparable](a, b []T) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+func readSizeStatsRows(t *testing.T, f *File) []sizeStatsRow {
+	t.Helper()
+	r := NewGenericReader[sizeStatsRow](f)
+	defer r.Close()
+	var out []sizeStatsRow
+	buf := make([]sizeStatsRow, 4)
+	for {
+		n, err := r.Read(buf)
+		for _, row := range buf[:n] {
+			if row.Note != nil {
+				s := *row.Note
+				row.Note = &s
+			}
+			row.Tags = append([]string(nil), row.Tags...)
+			row.Items = append([]int32(nil), row.Items...)
+			out = append(out, row)
+		}
+		if errors.Is(err, io.EOF) {
+			return out
+		}
+		if err != nil {
+			t.Fatalf("read rows: %v", err)
+		}
+	}
 }
