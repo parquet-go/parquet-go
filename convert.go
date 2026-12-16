@@ -1844,23 +1844,43 @@ func (c *convertedRowGroup) Rows() Rows {
 		Closer: rows,
 		rows:   rows,
 		conv:   c.conv,
+		pooled: canPoolConversion(c.conv),
 	}
 }
 
 // ConvertRowReader constructs a wrapper of the given row reader which applies
 // the given schema conversion to the rows.
 func ConvertRowReader(rows RowReader, conv Conversion) RowReaderWithSchema {
-	return &convertedRows{rows: &forwardRowSeeker{rows: rows}, conv: conv}
+	return &convertedRows{
+		rows:   &forwardRowSeeker{rows: rows},
+		conv:   conv,
+		pooled: canPoolConversion(conv),
+	}
 }
 
 type convertedRows struct {
 	io.Closer
-	rows RowReadSeeker
-	conv Conversion
+	rows   RowReadSeeker
+	conv   Conversion
+	pooled bool
 }
 
 func (c *convertedRows) ReadRows(rows []Row) (int, error) {
-	n, err := c.rows.ReadRows(rows)
+	return c.readRows(rows, false)
+}
+
+func (c *convertedRows) readRowsPooled(rows []Row) (int, error) {
+	return c.readRows(rows, c.pooled)
+}
+
+func (c *convertedRows) readRows(rows []Row, pooled bool) (int, error) {
+	var n int
+	var err error
+	if pr, ok := c.rows.(pooledRows); pooled && ok {
+		n, err = pr.readRowsPooled(rows)
+	} else {
+		n, err = c.rows.ReadRows(rows)
+	}
 	if n > 0 {
 		var convErr error
 		n, convErr = c.conv.Convert(rows[:n])
@@ -1869,6 +1889,23 @@ func (c *convertedRows) ReadRows(rows []Row) (int, error) {
 		}
 	}
 	return n, err
+}
+
+func (c *convertedRows) finishPooledBatch() {
+	if c.pooled {
+		if pr, ok := c.rows.(pooledRows); ok {
+			pr.finishPooledBatch()
+		}
+	}
+}
+
+func canPoolConversion(conv Conversion) bool {
+	switch conv.(type) {
+	case *conversion, identity:
+		return nodeCopiesAssignedValues(conv.Schema())
+	default:
+		return false
+	}
 }
 
 func (c *convertedRows) Schema() *Schema {

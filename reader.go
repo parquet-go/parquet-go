@@ -14,8 +14,9 @@ import (
 //
 // See GenericWriter for details about the benefits over the classic Reader API.
 type GenericReader[T any] struct {
-	base Reader
-	read readFunc[T]
+	base   Reader
+	read   readFunc[T]
+	pooled bool
 	// iterHold retains rows Iter has already pulled and not yet yielded.
 	// It is nil unless an iteration stopped in the middle of a batch.
 	iterHold *iterHold[T]
@@ -69,6 +70,7 @@ func NewGenericReader[T any](input io.ReaderAt, options ...ReaderOption) *Generi
 
 	r.base.read.init(r.base.file.schema, r.base.file.rowGroup)
 	r.read = readFuncOf[T](t, r.base.file.schema)
+	r.pooled = canPoolReader(r.base.file.schema, r.base.file.rowGroup)
 	return r
 }
 
@@ -102,6 +104,7 @@ func NewGenericRowGroupReader[T any](rowGroup RowGroup, options ...ReaderOption)
 
 	r.base.read.init(r.base.file.schema, r.base.file.rowGroup)
 	r.read = readFuncOf[T](t, r.base.file.schema)
+	r.pooled = canPoolReader(r.base.file.schema, r.base.file.rowGroup)
 	return r
 }
 
@@ -195,15 +198,30 @@ func (r *GenericReader[T]) readRows(rows []T) (int, error) {
 		// In that case, ReadRows will read the number of rows equal to the length of the
 		// given slice argument. We limit that length to never be more than requested
 		// because sequential reads can cross page boundaries.
-		n, err = r.base.ReadRows(r.base.rowbuf[:nRequest-nTotal])
+		batch := r.base.rowbuf[:nRequest-nTotal]
+		if err = r.base.file.SeekToRow(r.base.rowIndex); err != nil {
+			return nTotal, err
+		}
+		n, err = r.base.file.readRows(batch, r.pooled)
+		r.base.rowIndex += int64(n)
 		if n > 0 {
 			schema := r.base.Schema()
 
-			for i, row := range r.base.rowbuf[:n] {
+			for i, row := range batch[:n] {
 				if err2 := schema.Reconstruct(&rows[nTotal+i], row); err2 != nil {
+					clearRows(batch)
+					if r.pooled {
+						r.base.file.finishPooledBatch()
+					}
 					return nTotal + i, err2
 				}
 			}
+		}
+		if err != nil {
+			clearRows(batch)
+		}
+		if r.pooled {
+			r.base.file.finishPooledBatch()
 		}
 		nTotal += n
 		if n == 0 || nTotal == nRequest || err != nil {
@@ -270,11 +288,12 @@ func readFuncOf[T any](t reflect.Type, schema *Schema) readFunc[T] {
 // For programs building with Go 1.18 or later, the GenericReader[T] type
 // supersedes this one.
 type Reader struct {
-	seen     reflect.Type
-	file     reader
-	read     reader
-	rowIndex int64
-	rowbuf   []Row
+	seen       reflect.Type
+	file       reader
+	read       reader
+	rowIndex   int64
+	rowbuf     []Row
+	readPooled bool
 	// We don't error when creating a reader on malformed input,
 	// but carry the error here so the first read call can fail instead
 	openErr error
@@ -327,6 +346,7 @@ func NewReader(input io.ReaderAt, options ...ReaderOption) *Reader {
 	}
 
 	r.read.init(r.file.schema, r.file.rowGroup)
+	r.readPooled = canPoolReader(r.read.schema, r.read.rowGroup)
 	return r
 }
 
@@ -375,6 +395,7 @@ func NewRowGroupReader(rowGroup RowGroup, options ...ReaderOption) *Reader {
 	}
 
 	r.read.init(r.file.schema, r.file.rowGroup)
+	r.readPooled = canPoolReader(r.read.schema, r.read.rowGroup)
 	return r
 }
 
@@ -449,13 +470,24 @@ func (r *Reader) Read(row any) error {
 		r.rowbuf = r.rowbuf[:1]
 	}
 
-	n, err := r.read.ReadRows(r.rowbuf[:])
+	n, err := r.read.readRows(r.rowbuf[:], r.readPooled)
 	if n == 0 {
+		clearRows(r.rowbuf[:1])
+		if r.readPooled {
+			r.read.finishPooledBatch()
+		}
 		return err
 	}
 
 	r.rowIndex++
-	return r.read.schema.Reconstruct(row, r.rowbuf[0])
+	err = r.read.schema.Reconstruct(row, r.rowbuf[0])
+	if err != nil {
+		clearRows(r.rowbuf[:1])
+	}
+	if r.readPooled {
+		r.read.finishPooledBatch()
+	}
+	return err
 }
 
 func (r *Reader) updateReadSchema(rowType reflect.Type) error {
@@ -472,6 +504,7 @@ func (r *Reader) updateReadSchema(rowType reflect.Type) error {
 	}
 
 	r.seen = rowType
+	r.readPooled = canPoolReader(r.read.schema, r.read.rowGroup)
 	return nil
 }
 
@@ -527,6 +560,7 @@ func (r *Reader) SeekToRow(rowIndex int64) error {
 
 // Close closes the reader, preventing more rows from being read.
 func (r *Reader) Close() error {
+	clearRows(r.rowbuf)
 	if err := r.read.Close(); err != nil {
 		return err
 	}
@@ -578,20 +612,83 @@ func (r *reader) Reset() {
 }
 
 func (r *reader) ReadRows(rows []Row) (int, error) {
+	return r.readRows(rows, false)
+}
+
+func (r *reader) readRows(rows []Row, pooled bool) (int, error) {
 	if r.rowGroup == nil {
 		return 0, io.EOF
 	}
 	if r.rows == nil {
-		r.rows = r.rowGroup.Rows()
+		rr := r.rowGroup.Rows()
 		if r.rowIndex > 0 {
-			if err := r.rows.SeekToRow(r.rowIndex); err != nil {
+			if err := rr.SeekToRow(r.rowIndex); err != nil {
+				_ = rr.Close()
 				return 0, err
 			}
 		}
+		r.rows = rr
 	}
-	n, err := r.rows.ReadRows(rows)
+	var n int
+	var err error
+	if pr, ok := r.rows.(pooledRows); pooled && ok {
+		n, err = pr.readRowsPooled(rows)
+	} else {
+		n, err = r.rows.ReadRows(rows)
+	}
 	r.rowIndex += int64(n)
 	return n, err
+}
+
+func (r *reader) finishPooledBatch() {
+	if pr, ok := r.rows.(pooledRows); ok {
+		pr.finishPooledBatch()
+	}
+}
+
+func canPoolReader(schema *Schema, rowGroup RowGroup) bool {
+	return nodeCopiesAssignedValues(schema) && (rowGroup == nil || nodeCopiesAssignedValues(rowGroup.Schema()))
+}
+
+// nodeCopiesAssignedValues reports whether reconstructing and converting rows
+// with node uses only built-in types that copy ByteArray and FixedLenByteArray
+// values out of page buffers. Any custom Type keeps detachment enabled.
+func nodeCopiesAssignedValues(node Node) bool {
+	if node == nil {
+		return false
+	}
+	if node.Leaf() {
+		return typeCopiesAssignedValues(node.Type())
+	}
+	if isVariant(node) {
+		return true
+	}
+	for _, field := range node.Fields() {
+		if !nodeCopiesAssignedValues(field) {
+			return false
+		}
+	}
+	return true
+}
+
+func typeCopiesAssignedValues(t Type) bool {
+	switch t := t.(type) {
+	case booleanType,
+		int32Type, uint32Type,
+		int64Type, uint64Type,
+		int96Type,
+		floatType, doubleType,
+		*dateType, *timeType, *timestampType, *intType, *nullType,
+		byteArrayType,
+		*stringType, *enumType, *bsonType, *jsonType,
+		*geometryType, *geographyType,
+		fixedLenByteArrayType, be128Type, *uuidType, *intervalType, float16Type:
+		return true
+	case *decimalType:
+		return typeCopiesAssignedValues(t.Type)
+	default:
+		return false
+	}
 }
 
 func (r *reader) SeekToRow(rowIndex int64) error {

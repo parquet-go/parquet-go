@@ -182,18 +182,20 @@ func AsyncRowGroup(base RowGroup) RowGroup {
 }
 
 type rowGroupRows struct {
-	schema   *Schema
-	bufsize  int
-	buffers  []Value
-	columns  []columnChunkRows
-	closed   bool
-	rowIndex int64
+	schema    *Schema
+	bufsize   int
+	buffers   []Value
+	columns   []columnChunkRows
+	closed    bool
+	seekDirty bool
+	rowIndex  int64
 }
 
 type columnChunkRows struct {
-	offset int32
-	length int32
-	reader columnChunkValueReader
+	offset          int32
+	length          int32
+	hasBytePointers bool
+	reader          columnChunkValueReader
 }
 
 func (r *rowGroupRows) buffer(i int) []Value {
@@ -222,6 +224,7 @@ func newRowGroupRows(schema *Schema, columns []ColumnChunk, bufferSize int) *row
 			// the underlying values buffer because the rows returned to the caller
 			// reference slices within it.  Detaching the entire values buffer is more
 			// efficient than cloning individual values.
+			r.columns[i].hasBytePointers = true
 			r.columns[i].reader.detach = true
 		}
 		r.columns[i].reader.pages = column.Pages()
@@ -234,8 +237,9 @@ func newRowGroupRows(schema *Schema, columns []ColumnChunk, bufferSize int) *row
 }
 
 func (r *rowGroupRows) clear() {
-	for i, c := range r.columns {
-		r.columns[i] = columnChunkRows{reader: c.reader}
+	for i := range r.columns {
+		r.columns[i].offset = 0
+		r.columns[i].length = 0
 	}
 	clear(r.buffers)
 }
@@ -243,6 +247,10 @@ func (r *rowGroupRows) clear() {
 func (r *rowGroupRows) Reset() {
 	for i := range r.columns {
 		r.columns[i].reader.Reset()
+	}
+	r.seekDirty = false
+	if r.rowIndex >= 0 {
+		r.rowIndex = 0
 	}
 	r.clear()
 }
@@ -266,19 +274,47 @@ func (r *rowGroupRows) SeekToRow(rowIndex int64) error {
 	if r.closed {
 		return io.ErrClosedPipe
 	}
-	if rowIndex != r.rowIndex {
+	if rowIndex != r.rowIndex || r.seekDirty {
 		for i := range r.columns {
 			if err := r.columns[i].reader.SeekToRow(rowIndex); err != nil {
+				if i > 0 {
+					r.seekDirty = true
+				}
 				return err
 			}
+			r.columns[i].offset = 0
+			r.columns[i].length = 0
+			clear(r.buffer(i))
 		}
-		r.clear()
+		r.seekDirty = false
 		r.rowIndex = rowIndex
 	}
 	return nil
 }
 
+// pooledRows is implemented by row readers that can keep byte-array and
+// dictionary page buffers pooled during a batch read, deferring page releases
+// until the caller finishes copying values out of the returned rows.
+type pooledRows interface {
+	readRowsPooled(rows []Row) (int, error)
+	finishPooledBatch()
+}
+
+func (r *rowGroupRows) readRowsPooled(rows []Row) (int, error) {
+	return r.readRows(rows, true)
+}
+
+func (r *rowGroupRows) finishPooledBatch() {
+	for i := range r.columns {
+		r.columns[i].reader.releaseDeferred()
+	}
+}
+
 func (r *rowGroupRows) ReadRows(rows []Row) (int, error) {
+	return r.readRows(rows, false)
+}
+
+func (r *rowGroupRows) readRows(rows []Row, pooled bool) (int, error) {
 	if r.closed || len(r.columns) == 0 {
 		return 0, io.EOF
 	}
@@ -291,6 +327,24 @@ func (r *rowGroupRows) ReadRows(rows []Row) (int, error) {
 	if r.rowIndex < 0 {
 		if err := r.SeekToRow(0); err != nil {
 			return 0, err
+		}
+	} else if r.seekDirty {
+		if err := r.SeekToRow(r.rowIndex); err != nil {
+			return 0, err
+		}
+	}
+
+	for i := range r.columns {
+		c := &r.columns[i]
+		if pooled {
+			c.reader.detach = false
+			c.reader.deferRelease = c.hasBytePointers
+		} else {
+			c.reader.detach = c.hasBytePointers
+			c.reader.deferRelease = false
+			if c.hasBytePointers && c.reader.page != nil && len(rows) > 0 {
+				c.reader.pageExposed = true
+			}
 		}
 	}
 
@@ -311,9 +365,13 @@ readColumnValues:
 
 			for {
 				if c.offset == c.length {
+					prevLength := c.length
 					n, err := c.reader.ReadValues(b)
 					c.offset = 0
 					c.length = int32(n)
+					if c.length < prevLength {
+						clear(b[c.length:prevLength])
+					}
 
 					if n == 0 {
 						if err == io.EOF {
