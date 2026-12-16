@@ -576,11 +576,12 @@ func (r *Reader) Close() error {
 // read rows into Go values, potentially doing partial reads on a subset of the
 // columns due to using a converted row group view.
 type reader struct {
-	file     *File
-	schema   *Schema
-	rowGroup RowGroup
-	rows     Rows
-	rowIndex int64
+	file       *File
+	schema     *Schema
+	rowGroup   RowGroup
+	rows       Rows
+	pooledRows pooledRows
+	rowIndex   int64
 }
 
 func (r *reader) init(schema *Schema, rowGroup RowGroup) {
@@ -608,6 +609,7 @@ func (r *reader) Reset() {
 	if r.rows != nil {
 		r.rows.Close()
 		r.rows = nil
+		r.pooledRows = nil
 	}
 }
 
@@ -620,19 +622,18 @@ func (r *reader) readRows(rows []Row, pooled bool) (int, error) {
 		return 0, io.EOF
 	}
 	if r.rows == nil {
-		rr := r.rowGroup.Rows()
+		r.rows = r.rowGroup.Rows()
+		r.pooledRows, _ = r.rows.(pooledRows)
 		if r.rowIndex > 0 {
-			if err := rr.SeekToRow(r.rowIndex); err != nil {
-				_ = rr.Close()
+			if err := r.rows.SeekToRow(r.rowIndex); err != nil {
 				return 0, err
 			}
 		}
-		r.rows = rr
 	}
 	var n int
 	var err error
-	if pr, ok := r.rows.(pooledRows); pooled && ok {
-		n, err = pr.readRowsPooled(rows)
+	if pooled && r.pooledRows != nil {
+		n, err = r.pooledRows.readRowsPooled(rows)
 	} else {
 		n, err = r.rows.ReadRows(rows)
 	}
@@ -641,31 +642,56 @@ func (r *reader) readRows(rows []Row, pooled bool) (int, error) {
 }
 
 func (r *reader) finishPooledBatch() {
-	if pr, ok := r.rows.(pooledRows); ok {
-		pr.finishPooledBatch()
+	if r.pooledRows != nil {
+		r.pooledRows.finishPooledBatch()
 	}
 }
 
 func canPoolReader(schema *Schema, rowGroup RowGroup) bool {
-	return nodeCopiesAssignedValues(schema) && (rowGroup == nil || nodeCopiesAssignedValues(rowGroup.Schema()))
+	copies, hasBytes := nodePoolInfo(schema)
+	if !copies {
+		return false
+	}
+	if rowGroup != nil {
+		if rgSchema := rowGroup.Schema(); rgSchema != schema {
+			rgCopies, rgHasBytes := nodePoolInfo(rgSchema)
+			if !rgCopies {
+				return false
+			}
+			hasBytes = hasBytes || rgHasBytes
+		}
+	}
+	return hasBytes
 }
 
 // nodeCopiesAssignedValues reports whether reconstructing and converting rows
 // with node uses only built-in types that copy ByteArray and FixedLenByteArray
 // values out of page buffers. Any custom Type keeps detachment enabled.
 func nodeCopiesAssignedValues(node Node) bool {
+	copies, _ := nodePoolInfo(node)
+	return copies
+}
+
+func nodePoolInfo(node Node) (copies, hasBytes bool) {
 	if node == nil {
-		return false
+		return false, false
 	}
 	if node.Leaf() {
-		return typeCopiesAssignedValues(node.Type())
+		t := node.Type()
+		if !typeCopiesAssignedValues(t) {
+			return false, false
+		}
+		kind := t.Kind()
+		return true, kind == ByteArray || kind == FixedLenByteArray
 	}
 	for _, field := range node.Fields() {
-		if !nodeCopiesAssignedValues(field) {
-			return false
+		fc, fb := nodePoolInfo(field)
+		if !fc {
+			return false, false
 		}
+		hasBytes = hasBytes || fb
 	}
-	return true
+	return true, hasBytes
 }
 
 func typeCopiesAssignedValues(t Type) bool {
@@ -688,19 +714,11 @@ func typeCopiesAssignedValues(t Type) bool {
 	}
 }
 
-func isSeekDirty(rows RowSeeker) bool {
-	if rows == nil {
-		return false
-	}
-	d, ok := rows.(interface{ isSeekDirty() bool })
-	return ok && d.isSeekDirty()
-}
-
 func (r *reader) SeekToRow(rowIndex int64) error {
 	if r.rowGroup == nil {
 		return io.ErrClosedPipe
 	}
-	if rowIndex != r.rowIndex || isSeekDirty(r.rows) {
+	if rowIndex != r.rowIndex {
 		if r.rows != nil {
 			if err := r.rows.SeekToRow(rowIndex); err != nil {
 				return err
@@ -713,6 +731,7 @@ func (r *reader) SeekToRow(rowIndex int64) error {
 
 func (r *reader) Close() (err error) {
 	r.rowGroup = nil
+	r.pooledRows = nil
 	if r.rows != nil {
 		err = r.rows.Close()
 	}

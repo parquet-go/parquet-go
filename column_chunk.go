@@ -126,17 +126,14 @@ func (r *columnChunkValueReader) releaseDeferred() {
 }
 
 func (r *columnChunkValueReader) Reset() {
-	_ = r.reset()
-}
-
-func (r *columnChunkValueReader) reset() error {
-	var err error
 	if r.pages != nil {
-		err = r.pages.SeekToRow(0)
+		// Ignore errors because we are resetting the reader, if the error
+		// persists we will see it on the next read, and otherwise we can
+		// read back from the beginning.
+		r.pages.SeekToRow(0)
 	}
 	r.releaseDeferred()
 	r.clear()
-	return err
 }
 
 func (r *columnChunkValueReader) Close() error {

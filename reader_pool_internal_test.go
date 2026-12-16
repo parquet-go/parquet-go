@@ -122,4 +122,75 @@ func TestNodeCopiesAssignedValues(t *testing.T) {
 	if nodeCopiesAssignedValues(customVariant) {
 		t.Fatalf("expected shredded VARIANT with custom Type leaf to disable pooled reads")
 	}
+
+	scalarOnly := NewSchema("scalar_only", Group{
+		"i": Leaf(Int64Type),
+		"f": Leaf(FloatType),
+		"b": Leaf(BooleanType),
+	})
+	if canPoolReader(scalarOnly, nil) {
+		t.Fatalf("expected scalar-only schema to skip pooled reads")
+	}
+	if !canPoolReader(builtIn, nil) {
+		t.Fatalf("expected built-in byte-array schema to enable pooled reads")
+	}
+}
+
+type customSchemaRowGroup struct {
+	RowGroup
+	schema *Schema
+}
+
+func (g customSchemaRowGroup) Schema() *Schema { return g.schema }
+
+func TestConvertedRowGroupCustomSourceSchemaDisablesPooling(t *testing.T) {
+	type srcRow struct {
+		N int32  `parquet:"n"`
+		S string `parquet:"s,plain"`
+	}
+	type dstRow struct {
+		S string `parquet:"s,plain"`
+	}
+
+	var buf bytes.Buffer
+	if err := Write(&buf, []srcRow{{S: "alpha", N: 1}, {S: "beta", N: 2}}); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	f, err := OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+
+	customSrcSchema := NewSchema("custom_src", Group{
+		"s": String(),
+		"n": Leaf(testCustomType{Type: Int32Type}),
+	})
+	srcRG := customSchemaRowGroup{RowGroup: f.RowGroups()[0], schema: customSrcSchema}
+
+	r := NewGenericRowGroupReader[dstRow](srcRG)
+	defer r.Close()
+
+	dst := make([]dstRow, 2)
+	if n, err := r.Read(dst); (err != nil && err != io.EOF) || n != 2 {
+		t.Fatalf("Read: n=%d err=%v", n, err)
+	}
+	if dst[0].S != "alpha" || dst[1].S != "beta" {
+		t.Fatalf("got %#v, want alpha/beta", dst)
+	}
+
+	cr, ok := r.base.file.rows.(*convertedRows)
+	if !ok {
+		t.Fatalf("expected *convertedRows, got %T", r.base.file.rows)
+	}
+	if cr.pooledRows != nil {
+		t.Fatalf("expected convertedRows.pooledRows == nil for custom source schema")
+	}
+	rr, ok := cr.rows.(*rowGroupRows)
+	if !ok {
+		t.Fatalf("expected underlying *rowGroupRows, got %T", cr.rows)
+	}
+	if rr.pooled || !rr.columns[1].reader.detach || rr.columns[1].reader.deferRelease {
+		t.Fatalf("expected underlying rowGroupRows to remain detached/non-pooled (pooled=%v detach=%v deferRelease=%v)",
+			rr.pooled, rr.columns[1].reader.detach, rr.columns[1].reader.deferRelease)
+	}
 }

@@ -1840,29 +1840,29 @@ func (c *convertedRowGroup) Schema() *Schema                 { return c.conv.Sch
 func (c *convertedRowGroup) SortingColumns() []SortingColumn { return c.sorting }
 func (c *convertedRowGroup) Rows() Rows {
 	rows := c.rowGroup.Rows()
+	var pr pooledRows
+	if canPoolConversion(c.conv) && nodeCopiesAssignedValues(c.rowGroup.Schema()) {
+		pr, _ = rows.(pooledRows)
+	}
 	return &convertedRows{
-		Closer: rows,
-		rows:   rows,
-		conv:   c.conv,
-		pooled: canPoolConversion(c.conv),
+		Closer:     rows,
+		rows:       rows,
+		pooledRows: pr,
+		conv:       c.conv,
 	}
 }
 
 // ConvertRowReader constructs a wrapper of the given row reader which applies
 // the given schema conversion to the rows.
 func ConvertRowReader(rows RowReader, conv Conversion) RowReaderWithSchema {
-	return &convertedRows{
-		rows:   &forwardRowSeeker{rows: rows},
-		conv:   conv,
-		pooled: canPoolConversion(conv),
-	}
+	return &convertedRows{rows: &forwardRowSeeker{rows: rows}, conv: conv}
 }
 
 type convertedRows struct {
 	io.Closer
-	rows   RowReadSeeker
-	conv   Conversion
-	pooled bool
+	rows       RowReadSeeker
+	pooledRows pooledRows
+	conv       Conversion
 }
 
 func (c *convertedRows) ReadRows(rows []Row) (int, error) {
@@ -1870,14 +1870,14 @@ func (c *convertedRows) ReadRows(rows []Row) (int, error) {
 }
 
 func (c *convertedRows) readRowsPooled(rows []Row) (int, error) {
-	return c.readRows(rows, c.pooled)
+	return c.readRows(rows, true)
 }
 
 func (c *convertedRows) readRows(rows []Row, pooled bool) (int, error) {
 	var n int
 	var err error
-	if pr, ok := c.rows.(pooledRows); pooled && ok {
-		n, err = pr.readRowsPooled(rows)
+	if pooled && c.pooledRows != nil {
+		n, err = c.pooledRows.readRowsPooled(rows)
 	} else {
 		n, err = c.rows.ReadRows(rows)
 	}
@@ -1892,10 +1892,8 @@ func (c *convertedRows) readRows(rows []Row, pooled bool) (int, error) {
 }
 
 func (c *convertedRows) finishPooledBatch() {
-	if c.pooled {
-		if pr, ok := c.rows.(pooledRows); ok {
-			pr.finishPooledBatch()
-		}
+	if c.pooledRows != nil {
+		c.pooledRows.finishPooledBatch()
 	}
 }
 
@@ -1914,10 +1912,6 @@ func (c *convertedRows) Schema() *Schema {
 
 func (c *convertedRows) SeekToRow(rowIndex int64) error {
 	return c.rows.SeekToRow(rowIndex)
-}
-
-func (c *convertedRows) isSeekDirty() bool {
-	return isSeekDirty(c.rows)
 }
 
 // convertedColumnChunk wraps a ColumnChunk to fix the column index after reordering.

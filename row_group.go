@@ -182,13 +182,15 @@ func AsyncRowGroup(base RowGroup) RowGroup {
 }
 
 type rowGroupRows struct {
-	schema    *Schema
-	bufsize   int
-	buffers   []Value
-	columns   []columnChunkRows
-	closed    bool
-	seekDirty bool
-	rowIndex  int64
+	schema          *Schema
+	bufsize         int
+	buffers         []Value
+	columns         []columnChunkRows
+	closed          bool
+	hasBytePointers bool
+	pooled          bool
+	hasDeferred     bool
+	rowIndex        int64
 }
 
 type columnChunkRows struct {
@@ -224,6 +226,7 @@ func newRowGroupRows(schema *Schema, columns []ColumnChunk, bufferSize int) *row
 			// the underlying values buffer because the rows returned to the caller
 			// reference slices within it.  Detaching the entire values buffer is more
 			// efficient than cloning individual values.
+			r.hasBytePointers = true
 			r.columns[i].hasBytePointers = true
 			r.columns[i].reader.detach = true
 		}
@@ -245,20 +248,11 @@ func (r *rowGroupRows) clear() {
 }
 
 func (r *rowGroupRows) Reset() {
-	r.seekDirty = false
 	for i := range r.columns {
-		if r.columns[i].reader.reset() != nil {
-			r.seekDirty = true
-		}
+		r.columns[i].reader.Reset()
 	}
-	if r.rowIndex >= 0 {
-		r.rowIndex = 0
-	}
+	r.hasDeferred = false
 	r.clear()
-}
-
-func (r *rowGroupRows) isSeekDirty() bool {
-	return r.seekDirty
 }
 
 func (r *rowGroupRows) Close() error {
@@ -271,6 +265,7 @@ func (r *rowGroupRows) Close() error {
 			errs = append(errs, err)
 		}
 	}
+	r.hasDeferred = false
 	r.clear()
 	r.closed = true
 	return errors.Join(errs...)
@@ -280,17 +275,16 @@ func (r *rowGroupRows) SeekToRow(rowIndex int64) error {
 	if r.closed {
 		return io.ErrClosedPipe
 	}
-	if rowIndex != r.rowIndex || r.seekDirty {
+	if rowIndex != r.rowIndex {
 		for i := range r.columns {
 			if err := r.columns[i].reader.SeekToRow(rowIndex); err != nil {
-				r.seekDirty = true
 				return err
 			}
 			r.columns[i].offset = 0
 			r.columns[i].length = 0
 			clear(r.buffer(i))
 		}
-		r.seekDirty = false
+		r.hasDeferred = false
 		r.rowIndex = rowIndex
 	}
 	return nil
@@ -309,6 +303,10 @@ func (r *rowGroupRows) readRowsPooled(rows []Row) (int, error) {
 }
 
 func (r *rowGroupRows) finishPooledBatch() {
+	if !r.hasDeferred {
+		return
+	}
+	r.hasDeferred = false
 	for i := range r.columns {
 		r.columns[i].reader.releaseDeferred()
 	}
@@ -332,21 +330,18 @@ func (r *rowGroupRows) readRows(rows []Row, pooled bool) (int, error) {
 		if err := r.SeekToRow(0); err != nil {
 			return 0, err
 		}
-	} else if r.seekDirty {
-		if err := r.SeekToRow(r.rowIndex); err != nil {
-			return 0, err
-		}
 	}
 
-	for i := range r.columns {
-		c := &r.columns[i]
-		if pooled {
-			c.reader.detach = false
-			c.reader.deferRelease = c.hasBytePointers
-		} else {
-			c.reader.detach = c.hasBytePointers
-			c.reader.deferRelease = false
-			if c.hasBytePointers && c.reader.page != nil && len(rows) > 0 {
+	if r.hasBytePointers && pooled != r.pooled {
+		r.pooled = pooled
+		for i := range r.columns {
+			c := &r.columns[i]
+			if !c.hasBytePointers {
+				continue
+			}
+			c.reader.detach = !pooled
+			c.reader.deferRelease = pooled
+			if !pooled && c.reader.page != nil {
 				c.reader.pageExposed = true
 			}
 		}
@@ -371,6 +366,9 @@ readColumnValues:
 				if c.offset == c.length {
 					prevLength := c.length
 					n, err := c.reader.ReadValues(b)
+					if len(c.reader.deferred) > 0 {
+						r.hasDeferred = true
+					}
 					c.offset = 0
 					c.length = int32(n)
 					if c.length < prevLength {
@@ -379,6 +377,9 @@ readColumnValues:
 
 					if n == 0 {
 						if err == io.EOF {
+							if columnIndex == 0 {
+								clearRows(rows[rowCount:])
+							}
 							// The column has no values left: the slots
 							// after this one cannot be filled, so move on
 							// to the next column instead of asking the

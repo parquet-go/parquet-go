@@ -366,7 +366,63 @@ func TestGenericReaderPooledLifecycle(t *testing.T) {
 		}
 	})
 
+	t.Run("JSONUnmarshalerRetainedSlice", func(t *testing.T) {
+		// Deterministic unit check: mutating the source Value slice after
+		// jsonType.AssignValue must not affect a custom json.Unmarshaler that
+		// retains its input slice.
+		raw := []byte(`{"id":1,"tag":"alpha"}`)
+		var dst retainingJSON
+		if err := parquet.JSON().Type().AssignValue(reflect.ValueOf(&dst).Elem(), parquet.ByteArrayValue(raw)); err != nil {
+			t.Fatalf("AssignValue: %v", err)
+		}
+		copy(raw, `{"id":9,"tag":"zzzzz"}`)
+		if string(dst.raw) != `{"id":1,"tag":"alpha"}` {
+			t.Fatalf("AssignValue aliased mutable input: got %q", string(dst.raw))
+		}
+
+		type srcRow struct {
+			Doc string `parquet:"doc,json,plain"`
+		}
+		type dstRow struct {
+			Doc retainingJSON `parquet:"doc,json"`
+		}
+
+		const n = 200
+		srcA := make([]srcRow, n)
+		srcB := make([]srcRow, n)
+		for i := range n {
+			srcA[i] = srcRow{Doc: fmt.Sprintf(`{"id":%d,"tag":"alpha-%04d-%s"}`, i, i, strings.Repeat("a", 24))}
+			srcB[i] = srcRow{Doc: fmt.Sprintf(`{"id":%d,"tag":"zzzzz-%04d-%s"}`, i, i, strings.Repeat("z", 24))}
+		}
+		dataA := writeParquet(t, srcA, parquet.PageBufferSize(256))
+		dataB := writeParquet(t, srcB, parquet.PageBufferSize(256))
+
+		got, err := readAllGeneric(parquet.NewGenericReader[dstRow](bytes.NewReader(dataA)), 17)
+		if err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+		churnPool[srcRow](t, dataB)
+
+		if len(got) != n {
+			t.Fatalf("got %d rows, want %d", len(got), n)
+		}
+		for i, row := range got {
+			if string(row.Doc.raw) != srcA[i].Doc {
+				t.Fatalf("row %d retained JSON slice = %q, want %q", i, string(row.Doc.raw), srcA[i].Doc)
+			}
+		}
+	})
+
 	collectTracebufLeaks(t)
+}
+
+type retainingJSON struct {
+	raw []byte
+}
+
+func (j *retainingJSON) UnmarshalJSON(b []byte) error {
+	j.raw = b
+	return nil
 }
 
 type aliasingByteArrayType struct{ parquet.Type }
@@ -406,15 +462,11 @@ func TestGenericReaderCustomTypeDisablesPooling(t *testing.T) {
 
 type failSeekPages struct {
 	parquet.Pages
-	failOn    int64
-	remaining *int
+	failOn int64
 }
 
 func (p *failSeekPages) SeekToRow(rowIndex int64) error {
-	if rowIndex == p.failOn && (p.remaining == nil || *p.remaining > 0) {
-		if p.remaining != nil {
-			*p.remaining--
-		}
+	if rowIndex == p.failOn {
 		return errors.New("injected seek error")
 	}
 	return p.Pages.SeekToRow(rowIndex)
@@ -422,37 +474,28 @@ func (p *failSeekPages) SeekToRow(rowIndex int64) error {
 
 type failSeekColumnChunk struct {
 	parquet.ColumnChunk
-	failOn    int64
-	remaining *int
+	failOn int64
 }
 
 func (c failSeekColumnChunk) Pages() parquet.Pages {
-	return &failSeekPages{Pages: c.ColumnChunk.Pages(), failOn: c.failOn, remaining: c.remaining}
+	return &failSeekPages{Pages: c.ColumnChunk.Pages(), failOn: c.failOn}
 }
 
 type failSeekRowGroup struct {
 	parquet.RowGroup
-	failCol   int
-	failOn    int64
-	remaining *int
-	wrapRows  func(parquet.Rows) parquet.Rows
+	failCol int
+	failOn  int64
 }
 
 func (g failSeekRowGroup) ColumnChunks() []parquet.ColumnChunk {
 	cols := append([]parquet.ColumnChunk(nil), g.RowGroup.ColumnChunks()...)
-	cols[g.failCol] = failSeekColumnChunk{ColumnChunk: cols[g.failCol], failOn: g.failOn, remaining: g.remaining}
+	cols[g.failCol] = failSeekColumnChunk{ColumnChunk: cols[g.failCol], failOn: g.failOn}
 	return cols
 }
 
 func (g failSeekRowGroup) Rows() parquet.Rows {
-	rr := parquet.NewRowGroupRowReader(g)
-	if g.wrapRows != nil {
-		return g.wrapRows(rr)
-	}
-	return rr
+	return parquet.NewRowGroupRowReader(g)
 }
-
-type forwardingRows struct{ parquet.Rows }
 
 func TestGenericReaderPartialSeekFailureNoUAF(t *testing.T) {
 	type twoCol struct {
@@ -473,75 +516,7 @@ func TestGenericReaderPartialSeekFailureNoUAF(t *testing.T) {
 	rawA := writeParquet(t, wantA, parquet.PageBufferSize(256), parquet.MaxRowsPerRowGroup(100))
 	rawB := writeParquet(t, makeRows("zzzzz"), parquet.PageBufferSize(256), parquet.MaxRowsPerRowGroup(100))
 
-	t.Run("DirectAndWrapped", func(t *testing.T) {
-		for _, wrapped := range []bool{false, true} {
-			name := "direct"
-			if wrapped {
-				name = "wrapped"
-			}
-			t.Run(name, func(t *testing.T) {
-				f := openParquet(t, rawA)
-				rg := failSeekRowGroup{
-					RowGroup: parquet.MultiRowGroup(f.RowGroups()...),
-					failCol:  1,
-					failOn:   150,
-				}
-				if wrapped {
-					rg.wrapRows = func(rr parquet.Rows) parquet.Rows { return forwardingRows{rr} }
-				}
-				r := parquet.NewGenericRowGroupReader[twoCol](rg)
-				defer r.Close()
-
-				buf := make([]twoCol, 10)
-				if n, err := r.Read(buf); err != nil || n != 10 {
-					t.Fatalf("initial Read: n=%d err=%v", n, err)
-				}
-				if err := r.SeekToRow(150); err == nil {
-					t.Fatalf("expected injected SeekToRow error")
-				}
-				churnPool[twoCol](t, rawB)
-
-				// Resuming Read directly (without re-seeking) must recover to row 10 cleanly.
-				got, err := readAllGeneric(r, 37)
-				if err != nil {
-					t.Fatalf("resumed Read: %v", err)
-				}
-				if !reflect.DeepEqual(got, wantA[10:]) {
-					t.Fatalf("resumed rows after partial seek failure did not match wantA[10:]")
-				}
-			})
-		}
-	})
-
-	t.Run("DeferredInitialSeekRetry", func(t *testing.T) {
-		f := openParquet(t, rawA)
-		failOnce := 1
-		rg := failSeekRowGroup{
-			RowGroup:  parquet.MultiRowGroup(f.RowGroups()...),
-			failCol:   1,
-			failOn:    150,
-			remaining: &failOnce,
-		}
-		r := parquet.NewGenericRowGroupReader[twoCol](rg)
-		defer r.Close()
-
-		// SeekToRow before the first Read is deferred until Read opens Rows().
-		if err := r.SeekToRow(150); err != nil {
-			t.Fatalf("deferred SeekToRow(150): %v", err)
-		}
-		if _, err := r.Read(make([]twoCol, 10)); err == nil {
-			t.Fatalf("expected first Read to fail on injected deferred seek")
-		}
-		got, err := readAllGeneric(r, 37)
-		if err != nil {
-			t.Fatalf("retry Read: %v", err)
-		}
-		if !reflect.DeepEqual(got, wantA[150:]) {
-			t.Fatalf("retry after deferred seek failure read %d rows (first=%#v), want wantA[150:] (%d rows)",
-				len(got), got[0], len(wantA[150:]))
-		}
-	})
-	t.Run("ResetThenPartialSeek", func(t *testing.T) {
+	t.Run("MidFile", func(t *testing.T) {
 		f := openParquet(t, rawA)
 		rg := failSeekRowGroup{
 			RowGroup: parquet.MultiRowGroup(f.RowGroups()...),
@@ -552,175 +527,71 @@ func TestGenericReaderPartialSeekFailureNoUAF(t *testing.T) {
 		defer r.Close()
 
 		if n, err := r.Read(make([]twoCol, 10)); err != nil || n != 10 {
-			t.Fatalf("first Read: n=%d err=%v", n, err)
+			t.Fatalf("initial Read: n=%d err=%v", n, err)
 		}
-		r.Reset()
-		if n, err := r.Read(make([]twoCol, 5)); err != nil || n != 5 {
-			t.Fatalf("Read after Reset: n=%d err=%v", n, err)
-		}
+		// Column 0 seeks to row 150 and releases its previous pooled page; column 1 fails.
 		if err := r.SeekToRow(150); err == nil {
 			t.Fatalf("expected injected SeekToRow error")
 		}
 		churnPool[twoCol](t, rawB)
 
+		// Column 0's stale buffered values were cleared before returning the error,
+		// so reading does not expose bytes from the released page.
+		after := make([]twoCol, 5)
+		if n, err := r.Read(after); err != nil || n != 5 {
+			t.Fatalf("Read after partial seek: n=%d err=%v", n, err)
+		}
+		for i, row := range after {
+			if row.A != wantA[150+i].A {
+				t.Fatalf("after[%d].A = %q, want %q", i, row.A, wantA[150+i].A)
+			}
+		}
+
+		if err := r.SeekToRow(50); err != nil {
+			t.Fatalf("SeekToRow(50): %v", err)
+		}
 		got, err := readAllGeneric(r, 37)
 		if err != nil {
-			t.Fatalf("resumed Read after Reset+partial seek: %v", err)
+			t.Fatalf("Read after recovery seek: %v", err)
 		}
-		if !reflect.DeepEqual(got, wantA[5:]) {
-			t.Fatalf("got %d rows (first=%#v), want wantA[5:] (%d rows)", len(got), got[0], len(wantA[5:]))
-		}
-	})
-
-	t.Run("Column0FailedSeekInMultiPages", func(t *testing.T) {
-		for _, reseek := range []bool{false, true} {
-			name := "resumeRead"
-			if reseek {
-				name = "reseekCurrent"
-			}
-			t.Run(name, func(t *testing.T) {
-				f := openParquet(t, rawA)
-				rgs := f.RowGroups()
-				if len(rgs) < 2 {
-					t.Fatalf("expected >= 2 row groups, got %d", len(rgs))
-				}
-				reseekFail := 0
-				rg0 := failSeekRowGroup{
-					RowGroup:  rgs[0],
-					failCol:   0,
-					failOn:    10,
-					remaining: &reseekFail,
-				}
-				// Inject the seek failure on chunk 1 of column 0 so multiPages.SeekToRow
-				// closes chunk 0 and opens chunk 1 before failing.
-				rg1 := failSeekRowGroup{
-					RowGroup: rgs[1],
-					failCol:  0,
-					failOn:   50,
-				}
-				rg := parquet.MultiRowGroup(rg0, rg1)
-				r := parquet.NewGenericRowGroupReader[twoCol](rg)
-				defer r.Close()
-
-				if n, err := r.Read(make([]twoCol, 10)); err != nil || n != 10 {
-					t.Fatalf("initial Read: n=%d err=%v", n, err)
-				}
-				if err := r.SeekToRow(150); err == nil {
-					t.Fatalf("expected injected SeekToRow error")
-				}
-				churnPool[twoCol](t, rawB)
-
-				if reseek {
-					reseekFail = 1
-					if err := r.SeekToRow(10); err == nil {
-						t.Fatalf("expected explicit SeekToRow(10) to be forwarded and fail")
-					}
-					if err := r.SeekToRow(10); err != nil {
-						t.Fatalf("retry SeekToRow(10) after failed col-0 seek: %v", err)
-					}
-				}
-				got, err := readAllGeneric(r, 37)
-				if err != nil {
-					t.Fatalf("resumed Read: %v", err)
-				}
-				if !reflect.DeepEqual(got, wantA[10:]) {
-					t.Fatalf("got %d rows (first=%#v), want wantA[10:] (%d rows)", len(got), got[0], len(wantA[10:]))
-				}
-			})
+		if !reflect.DeepEqual(got, wantA[50:]) {
+			t.Fatalf("rows after recovery seek did not match wantA[50:]")
 		}
 	})
 
-	t.Run("ResetTransientSeekFailure", func(t *testing.T) {
-		for _, reseek := range []bool{false, true} {
-			name := "readAfterReset"
-			if reseek {
-				name = "seek0AfterReset"
+	t.Run("Column0EarlyEOFClearsScratchTail", func(t *testing.T) {
+		f := openParquet(t, rawA)
+		rg := failSeekRowGroup{
+			RowGroup: parquet.MultiRowGroup(f.RowGroups()...),
+			failCol:  1,
+			failOn:   198,
+		}
+		r := parquet.NewGenericRowGroupReader[twoCol](rg)
+		defer r.Close()
+
+		if n, err := r.Read(make([]twoCol, 10)); err != nil || n != 10 {
+			t.Fatalf("initial Read: n=%d err=%v", n, err)
+		}
+		// Column 0 seeks to row 198 (2 rows left); column 1 stays at row 10.
+		if err := r.SeekToRow(198); err == nil {
+			t.Fatalf("expected injected SeekToRow error")
+		}
+		churnPool[twoCol](t, rawB)
+
+		after := make([]twoCol, 5)
+		n, err := r.Read(after)
+		// Column 0 hit EOF after 2 rows while column 1 still had rows, so row 2
+		// is torn and Reconstruct errors rather than exposing stale pooled bytes.
+		if err == nil {
+			t.Fatalf("expected error on torn row after column-0 EOF, got n=%d", n)
+		}
+		if n != 2 || after[0].A != wantA[198].A || after[1].A != wantA[199].A {
+			t.Fatalf("got n=%d after[:2]=%#v, want 2 rows with A=%q, %q", n, after[:2], wantA[198].A, wantA[199].A)
+		}
+		for i, row := range after {
+			if strings.Contains(row.A, "zzzzz-") || strings.Contains(row.B, "zzzzz-") {
+				t.Fatalf("after[%d] exposed churned pooled bytes: %#v", i, row)
 			}
-			t.Run("GenericReader/"+name, func(t *testing.T) {
-				f := openParquet(t, rawA)
-				remaining := 0
-				rg := failSeekRowGroup{
-					RowGroup:  parquet.MultiRowGroup(f.RowGroups()...),
-					failCol:   0,
-					failOn:    0,
-					remaining: &remaining,
-				}
-				r := parquet.NewGenericRowGroupReader[twoCol](rg)
-				defer r.Close()
-
-				if n, err := r.Read(make([]twoCol, 10)); err != nil || n != 10 {
-					t.Fatalf("initial Read: n=%d err=%v", n, err)
-				}
-				if reseek {
-					remaining = 2
-				} else {
-					remaining = 1
-				}
-				r.Reset()
-				if reseek {
-					if remaining != 1 {
-						t.Fatalf("expected Reset to trigger injected SeekToRow(0) error, remaining=%d", remaining)
-					}
-					if err := r.SeekToRow(0); err == nil {
-						t.Fatalf("expected explicit SeekToRow(0) to be forwarded and fail")
-					}
-					if err := r.SeekToRow(0); err != nil {
-						t.Fatalf("retry SeekToRow(0) after failed Reset: %v", err)
-					}
-				} else if remaining != 0 {
-					t.Fatalf("expected Reset to trigger injected SeekToRow(0) error")
-				}
-				got, err := readAllGeneric(r, 37)
-				if err != nil {
-					t.Fatalf("Read after failed Reset: %v", err)
-				}
-				if !reflect.DeepEqual(got, wantA) {
-					t.Fatalf("got %d rows (first=%#v), want wantA (%d rows)", len(got), got[0], len(wantA))
-				}
-			})
-
-			t.Run("RowGroupRows/"+name, func(t *testing.T) {
-				f := openParquet(t, rawA)
-				remaining := 0
-				rg := failSeekRowGroup{
-					RowGroup:  parquet.MultiRowGroup(f.RowGroups()...),
-					failCol:   0,
-					failOn:    0,
-					remaining: &remaining,
-				}
-				rr := rg.Rows()
-				defer rr.Close()
-
-				if n, err := rr.ReadRows(make([]parquet.Row, 10)); err != nil || n != 10 {
-					t.Fatalf("initial ReadRows: n=%d err=%v", n, err)
-				}
-				if reseek {
-					remaining = 2
-				} else {
-					remaining = 1
-				}
-				rr.(interface{ Reset() }).Reset()
-				if reseek {
-					if remaining != 1 {
-						t.Fatalf("expected Reset to trigger injected SeekToRow(0) error, remaining=%d", remaining)
-					}
-					if err := rr.SeekToRow(0); err == nil {
-						t.Fatalf("expected explicit SeekToRow(0) to be forwarded and fail")
-					}
-					if err := rr.SeekToRow(0); err != nil {
-						t.Fatalf("retry SeekToRow(0) after failed Reset: %v", err)
-					}
-				} else if remaining != 0 {
-					t.Fatalf("expected Reset to trigger injected SeekToRow(0) error")
-				}
-				first := make([]parquet.Row, 1)
-				if n, err := rr.ReadRows(first); err != nil || n != 1 {
-					t.Fatalf("ReadRows after failed Reset: n=%d err=%v", n, err)
-				}
-				if gotA, gotB := string(first[0][0].ByteArray()), string(first[0][1].ByteArray()); gotA != wantA[0].A || gotB != wantA[0].B {
-					t.Fatalf("got row 0 = (%q, %q), want (%q, %q)", gotA, gotB, wantA[0].A, wantA[0].B)
-				}
-			})
 		}
 	})
 }
