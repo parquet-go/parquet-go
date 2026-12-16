@@ -2718,7 +2718,10 @@ func (c *ColumnWriter) flushFilterPages() (err error) {
 			if pbuf != nil {
 				pbuf.unref()
 			}
-			pbuf = buffers.get(len(bodyPlain))
+			pbuf, err = buffers.get(len(bodyPlain))
+			if err != nil {
+				return fmt.Errorf("allocating page: %w", err)
+			}
 			copy(pbuf.data.Slice(), bodyPlain)
 
 			var page Page
@@ -2750,7 +2753,11 @@ func (c *ColumnWriter) flushFilterPages() (err error) {
 		if pbuf != nil {
 			pbuf.unref()
 		}
-		pbuf = buffers.get(int(header.CompressedPageSize))
+		var err error
+		pbuf, err = buffers.get(int(header.CompressedPageSize))
+		if err != nil {
+			return fmt.Errorf("allocating page: %w", err)
+		}
 		if _, err := io.ReadFull(pageReader, pbuf.data.Slice()); err != nil {
 			return err
 		}

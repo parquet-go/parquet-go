@@ -606,7 +606,7 @@ type bufferPool[T memory.Datum] struct {
 
 var bufferIDCounter atomic.Uint64
 
-func (p *bufferPool[T]) get(size int) *buffer[T] {
+func (p *bufferPool[T]) get(size int) (*buffer[T], error) {
 	b := p.pool.Get(
 		func() *buffer[T] {
 			b := &buffer[T]{pool: p}
@@ -624,9 +624,14 @@ func (p *bufferPool[T]) get(size int) *buffer[T] {
 		b.stack = b.stack[:runtime.Stack(b.stack[:cap(b.stack)], false)]
 	}
 
-	b.data.Resize(size)
+	if err := b.data.TryResize(size); err != nil {
+		// The buffer was never handed out. Return it so a rejected size does
+		// not leak the wrapper, and do not slice with a wrapped length.
+		p.put(b)
+		return nil, err
+	}
 	b.refc.Store(1)
-	return b
+	return b, nil
 }
 
 func (p *bufferPool[T]) put(b *buffer[T]) {
