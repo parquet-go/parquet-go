@@ -370,6 +370,32 @@ func TestByteArrayOffsetCount(t *testing.T) {
 	}
 }
 
+func TestByteArrayOffsetsBounds(t *testing.T) {
+	t.Run("delta_byte_array/truncated_prefix_zero_alloc", func(t *testing.T) {
+		const (
+			blockSize   = 65536
+			blocks      = 2048
+			totalValues = blocks*blockSize + 1
+		)
+		payload := makeDeltaHeader(blockSize, 1, totalValues, 0)
+		for range blocks {
+			payload = append(payload, 0, 1)
+		}
+
+		for _, pooled := range []bool{false, true} {
+			allocs := testing.AllocsPerRun(10, func() {
+				b, o, e := byteArrayOffsets(format.DeltaByteArray, 1, payload, pooled)
+				if b != nil || o != nil || e != nil {
+					t.Fatalf("pooled=%v: got (%v, %v, %v), want (nil, nil, nil)", pooled, b, o, e)
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("pooled=%v: allocs = %v, want 0", pooled, allocs)
+			}
+		}
+	})
+}
+
 func assertSmallAlloc(t *testing.T, fn func()) {
 	t.Helper()
 	runtime.GC()

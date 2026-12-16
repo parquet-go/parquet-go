@@ -20,7 +20,7 @@ func byteArrayOffsets(enc format.Encoding, numValues int, data []byte, pooled bo
 	switch enc {
 	case format.Plain:
 		n = min(numValues, len(data)/plain.ByteArrayLengthSize)
-	case format.DeltaLengthByteArray, format.DeltaByteArray:
+	case format.DeltaLengthByteArray:
 		var ok bool
 		var err error
 		n, ok, err = deltalength.ValueCount(data)
