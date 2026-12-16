@@ -799,6 +799,11 @@ func (f *File) Lookup(key string) (value string, ok bool) {
 // f is not modified and remains safe to use concurrently alongside any copies
 // returned by WithReaderAt.
 //
+// The caller must ensure r exposes the same file contents at the same byte
+// offsets as the reader f was opened with; otherwise reused metadata and
+// indexes can produce incorrect results. WithReaderAt does not replay
+// OpenFile's optional section-hint hooks on r.
+//
 // WithReaderAt returns nil if f is nil, and panics if r is nil.
 func (f *File) WithReaderAt(r io.ReaderAt) *File {
 	if f == nil {
