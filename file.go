@@ -1624,7 +1624,10 @@ func (f *FilePages) readDictionary() error {
 		if err != nil {
 			return err
 		}
-		page = buffers.get(len(bodyPlain))
+		page, err = buffers.get(len(bodyPlain))
+		if err != nil {
+			return fmt.Errorf("allocating dictionary page: %w", err)
+		}
 		copy(page.data.Slice(), bodyPlain)
 	} else {
 		if err := decodePageHeader(rbuf, &header); err != nil {
@@ -1633,7 +1636,11 @@ func (f *FilePages) readDictionary() error {
 		if err := validatePageHeader(&header); err != nil {
 			return err
 		}
-		page = buffers.get(int(header.CompressedPageSize))
+		var err error
+		page, err = buffers.get(int(header.CompressedPageSize))
+		if err != nil {
+			return fmt.Errorf("allocating dictionary page: %w", err)
+		}
 		if _, err := io.ReadFull(rbuf, page.data.Slice()); err != nil {
 			page.unref()
 			return err
@@ -1745,7 +1752,10 @@ func validatePageHeader(header *format.PageHeader) error {
 }
 
 func (f *FilePages) readPage(header *format.PageHeader, reader *bufio.Reader) (*buffer[byte], error) {
-	page := buffers.get(int(header.CompressedPageSize))
+	page, err := buffers.get(int(header.CompressedPageSize))
+	if err != nil {
+		return nil, fmt.Errorf("allocating page: %w", err)
+	}
 	defer page.unref()
 
 	if _, err := io.ReadFull(reader, page.data.Slice()); err != nil {
@@ -2080,7 +2090,10 @@ func (f *FilePages) readEncryptedPage() (format.PageHeader, *buffer[byte], error
 		return format.PageHeader{}, nil, err
 	}
 
-	page := buffers.get(len(bodyPlain))
+	page, err := buffers.get(len(bodyPlain))
+	if err != nil {
+		return format.PageHeader{}, nil, fmt.Errorf("allocating page: %w", err)
+	}
 	copy(page.data.Slice(), bodyPlain)
 
 	if isDictPage {
