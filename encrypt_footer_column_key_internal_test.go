@@ -108,10 +108,6 @@ func encryptedFooterFullKeys() strictColumnKeys {
 	}
 }
 
-func strPtr(s string) *string { return &s }
-
-func i32Ptr(v int32) *int32 { return &v }
-
 func columnKeySecret(group, i int) string {
 	return fmt.Sprintf("columnkey-secret:g%d-i%02d", group, i)
 }
@@ -127,10 +123,10 @@ func mixedNullGroup(group, n int) []encryptedFooterColumnRow {
 		// Includes negative, zero, and positive shared values.
 		rows[i].Shared = int64(i) - int64(n)/2
 		if i%2 == 0 {
-			rows[i].Note = strPtr(columnKeyNote(group, i))
+			rows[i].Note = new(columnKeyNote(group, i))
 		}
 		if i%3 != 0 {
-			rows[i].Tag = i32Ptr(int32(i) - 5)
+			rows[i].Tag = new(int32(i) - 5)
 		}
 	}
 	return rows
@@ -142,8 +138,8 @@ func presentGroup(group, n int) []encryptedFooterColumnRow {
 		rows[i] = encryptedFooterColumnRow{
 			Secret: columnKeySecret(group, i),
 			Shared: int64(group*1000 + i),
-			Note:   strPtr(columnKeyNote(group, i)),
-			Tag:    i32Ptr(int32(100 + i)),
+			Note:   new(columnKeyNote(group, i)),
+			Tag:    new(int32(100 + i)),
 		}
 	}
 	return rows
@@ -168,8 +164,8 @@ func onePresentRow(group int) []encryptedFooterColumnRow {
 	return []encryptedFooterColumnRow{{
 		Secret: columnKeySecret(group, 0),
 		Shared: -5,
-		Note:   strPtr(columnKeyNote(group, 0)),
-		Tag:    i32Ptr(-7),
+		Note:   new(columnKeyNote(group, 0)),
+		Tag:    new(int32(-7)),
 	}}
 }
 
