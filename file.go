@@ -494,12 +494,11 @@ func (f *File) ReadPageIndex() ([]format.ColumnIndex, []format.OffsetIndex, erro
 		if f.decryption == nil {
 			return nil, nil
 		}
-		if len(f.rowGroups) > 0 {
-			cc := f.rowGroups[rgIdx].(*FileRowGroup).columns[colIdx].(*FileColumnChunk)
-			if cc.missingKey {
+		if key, missing, ok := f.resolvedChunkKey(&f.metadata.RowGroups[rgIdx], rgIdx, colIdx); ok {
+			if missing {
 				return nil, ErrKeyNotFound
 			}
-			return cc.decryptionKey, nil
+			return key, nil
 		}
 		switch crypto := c.CryptoMetadata.Value.(type) {
 		case *format.EncryptionWithFooterKey:
@@ -877,7 +876,22 @@ type FileRowGroup struct {
 	sorting  []SortingColumn
 }
 
-func (g *FileRowGroup) init(file *File, columns []*Column, rowGroup *format.RowGroup) error {
+func (f *File) resolvedChunkKey(rowGroup *format.RowGroup, rgIdx, colIdx int) (key []byte, missing, ok bool) {
+	if rgIdx < 0 || rgIdx >= len(f.rowGroups) {
+		return nil, false, false
+	}
+	rg, isFileRG := f.rowGroups[rgIdx].(*FileRowGroup)
+	if !isFileRG || rg.rowGroup != rowGroup || colIdx < 0 || colIdx >= len(rg.columns) {
+		return nil, false, false
+	}
+	cc, isFileCC := rg.columns[colIdx].(*FileColumnChunk)
+	if !isFileCC {
+		return nil, false, false
+	}
+	return cc.decryptionKey, cc.missingKey, true
+}
+
+func (g *FileRowGroup) init(file *File, columns []*Column, rowGroup *format.RowGroup, rgIdx int) error {
 	g.file = file
 	g.rowGroup = rowGroup
 	g.columns = make([]ColumnChunk, len(rowGroup.Columns))
@@ -904,28 +918,33 @@ func (g *FileRowGroup) init(file *File, columns []*Column, rowGroup *format.RowG
 			rowGroupOrdinal: rowGroup.Ordinal,
 		}
 		if file.decryption != nil {
-			switch crypto := chunk.CryptoMetadata.Value.(type) {
-			case *format.EncryptionWithFooterKey:
-				key, err := file.decryption.Keys.FooterKey(file.footerKeyMetadata)
-				if err != nil {
-					return fmt.Errorf("resolving footer key for column %q: %w", columnPathString(columns[i].Path()), err)
-				}
+			if key, missing, ok := file.resolvedChunkKey(rowGroup, rgIdx, i); ok {
 				fileColumnChunks[i].decryptionKey = key
-			case *format.EncryptionWithColumnKey:
-				key, err := file.decryption.Keys.ColumnKey(crypto.PathInSchema, crypto.KeyMetadata)
-				switch {
-				case err == nil:
+				fileColumnChunks[i].missingKey = missing
+			} else {
+				switch crypto := chunk.CryptoMetadata.Value.(type) {
+				case *format.EncryptionWithFooterKey:
+					key, err := file.decryption.Keys.FooterKey(file.footerKeyMetadata)
+					if err != nil {
+						return fmt.Errorf("resolving footer key for column %q: %w", columnPathString(columns[i].Path()), err)
+					}
 					fileColumnChunks[i].decryptionKey = key
-				case errors.Is(err, ErrKeyNotFound):
-					// Caller intentionally omitted this column's key.  Leave
-					// decryptionKey nil and remember the miss so a later read
-					// returns ErrKeyNotFound instead of trying to parse ciphertext.
-					fileColumnChunks[i].missingKey = true
-				default:
-					// Real error (KMS failure, bad metadata, …) must surface so
-					// the caller learns the cause instead of seeing later
-					// "decode page header" errors masking the missing key.
-					return fmt.Errorf("resolving column key for %q: %w", columnPathString(crypto.PathInSchema), err)
+				case *format.EncryptionWithColumnKey:
+					key, err := file.decryption.Keys.ColumnKey(crypto.PathInSchema, crypto.KeyMetadata)
+					switch {
+					case err == nil:
+						fileColumnChunks[i].decryptionKey = key
+					case errors.Is(err, ErrKeyNotFound):
+						// Caller intentionally omitted this column's key.  Leave
+						// decryptionKey nil and remember the miss so a later read
+						// returns ErrKeyNotFound instead of trying to parse ciphertext.
+						fileColumnChunks[i].missingKey = true
+					default:
+						// Real error (KMS failure, bad metadata, …) must surface so
+						// the caller learns the cause instead of seeing later
+						// "decode page header" errors masking the missing key.
+						return fmt.Errorf("resolving column key for %q: %w", columnPathString(crypto.PathInSchema), err)
+					}
 				}
 			}
 		}
