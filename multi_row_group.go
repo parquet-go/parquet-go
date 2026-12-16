@@ -1,6 +1,7 @@
 package parquet
 
 import (
+	"errors"
 	"io"
 	"slices"
 )
@@ -521,9 +522,10 @@ func (m *multiOffsetIndex) FirstRowIndex(pageIndex int) int64 {
 }
 
 type multiPages struct {
-	pages  Pages
-	index  int
-	column *multiColumnChunk
+	pages     Pages
+	index     int
+	column    *multiColumnChunk
+	closeErrs []error
 }
 
 func (m *multiPages) ReadPage() (Page, error) {
@@ -533,10 +535,11 @@ func (m *multiPages) ReadPage() (Page, error) {
 			if err == nil || err != io.EOF {
 				return p, err
 			}
-			if err := m.pages.Close(); err != nil {
+			err = m.pages.Close()
+			m.pages = nil
+			if err != nil {
 				return nil, err
 			}
-			m.pages = nil
 		}
 
 		if m.column == nil || m.index == len(m.column.chunks) {
@@ -580,29 +583,33 @@ func (m *multiPages) SeekToRow(rowIndex int64) error {
 		return m.pages.SeekToRow(rowIndex)
 	}
 
-	if m.pages != nil {
-		err := m.pages.Close()
-		m.pages = nil
-		if err != nil {
-			return err
+	var newPages Pages
+	if target < numChunks {
+		newPages = m.column.chunks[target].Pages()
+		if err := newPages.SeekToRow(rowIndex); err != nil {
+			return errors.Join(err, newPages.Close())
 		}
+		target++
 	}
 
-	if target < numChunks {
-		m.pages = m.column.chunks[target].Pages()
-		m.index = target + 1
-		return m.pages.SeekToRow(rowIndex)
+	if m.pages != nil {
+		if err := m.pages.Close(); err != nil {
+			m.closeErrs = append(m.closeErrs, err)
+		}
 	}
-	m.index = numChunks
+	m.pages = newPages
+	m.index = target
 	return nil
 }
 
-func (m *multiPages) Close() (err error) {
+func (m *multiPages) Close() error {
+	errs := m.closeErrs
+	m.closeErrs = nil
 	if m.pages != nil {
-		err = m.pages.Close()
+		errs = append(errs, m.pages.Close())
 	}
 	m.pages = nil
 	m.index = 0
 	m.column = nil
-	return err
+	return errors.Join(errs...)
 }

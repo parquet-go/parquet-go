@@ -650,3 +650,87 @@ func TestReaderFirstRowPooledCleanup(t *testing.T) {
 		t.Fatalf("expected deferred pages released after row 0 error, got %d", len(*r2.read.deferred))
 	}
 }
+
+type internalCol0OverrideRowGroup struct {
+	RowGroup
+	col0 ColumnChunk
+}
+
+func (g internalCol0OverrideRowGroup) ColumnChunks() []ColumnChunk {
+	orig := g.RowGroup.ColumnChunks()
+	out := append([]ColumnChunk(nil), orig...)
+	out[0] = g.col0
+	return out
+}
+
+func TestPooledRowBufClearsScratchTailOnColumn0EarlyEOF(t *testing.T) {
+	type twoCol struct {
+		A string `parquet:"a,plain"`
+		B string `parquet:"b,plain"`
+	}
+	wantA := make([]twoCol, 200)
+	for i := range wantA {
+		wantA[i] = twoCol{
+			A: fmt.Sprintf("alpha-a-%04d-%s", i, strings.Repeat("a", 32)),
+			B: fmt.Sprintf("alpha-b-%04d-%s", i, strings.Repeat("b", 32)),
+		}
+	}
+	writeFile := func(rows []twoCol, opts ...WriterOption) *File {
+		var buf bytes.Buffer
+		if err := Write(&buf, rows, opts...); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		f, err := OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+		if err != nil {
+			t.Fatalf("OpenFile: %v", err)
+		}
+		return f
+	}
+
+	rgs := writeFile(wantA, PageBufferSize(256), MaxRowsPerRowGroup(100)).RowGroups()
+	shortRG := writeFile(wantA[100:102], PageBufferSize(256)).RowGroups()[0]
+	rg := MultiRowGroup(rgs[0], internalCol0OverrideRowGroup{
+		RowGroup: rgs[1],
+		col0:     shortRG.ColumnChunks()[0],
+	})
+
+	r := NewGenericRowGroupReader[twoCol](rg)
+	defer r.Close()
+
+	if n, err := r.Read(make([]twoCol, 5)); err != nil || n != 5 {
+		t.Fatalf("initial Read: n=%d err=%v", n, err)
+	}
+	if !r.base.file.pooled {
+		t.Fatalf("expected pooled reader for MultiRowGroup")
+	}
+	if err := r.SeekToRow(100); err != nil {
+		t.Fatalf("SeekToRow(100): %v", err)
+	}
+
+	after := make([]twoCol, 5)
+	n, err := r.Read(after)
+	if err == nil {
+		t.Fatalf("expected error on torn row after column-0 EOF, got n=%d", n)
+	}
+	if n != 2 || after[0] != wantA[100] || after[1] != wantA[101] {
+		t.Fatalf("got n=%d after[:2]=%#v, want 2 rows %#v", n, after[:2], wantA[100:102])
+	}
+
+	if len(r.base.rowbuf) < 5 {
+		t.Fatalf("expected rowbuf len >= 5, got %d", len(r.base.rowbuf))
+	}
+	for i := 2; i < 5; i++ {
+		slot := r.base.rowbuf[i]
+		if len(slot) != 0 {
+			t.Fatalf("rowbuf[%d] len = %d, want 0", i, len(slot))
+		}
+		for j, v := range slot[:cap(slot)] {
+			if v != (Value{}) {
+				t.Fatalf("rowbuf[%d][%d] retained non-zero Value after early-EOF error: %#v", i, j, v)
+			}
+		}
+	}
+	if r.base.file.deferred != nil && len(*r.base.file.deferred) != 0 {
+		t.Fatalf("expected deferred pages released, got %d", len(*r.base.file.deferred))
+	}
+}

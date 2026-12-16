@@ -104,14 +104,20 @@ func (r *columnChunkValueReader) clear() {
 	}
 }
 
-func (r *columnChunkValueReader) Reset() {
+func (r *columnChunkValueReader) reset() error {
+	var err error
 	if r.pages != nil {
-		// Ignore errors because we are resetting the reader, if the error
-		// persists we will see it on the next read, and otherwise we can
-		// read back from the beginning.
-		r.pages.SeekToRow(0)
+		err = r.pages.SeekToRow(0)
 	}
 	r.clear()
+	return err
+}
+
+func (r *columnChunkValueReader) Reset() {
+	// Ignore errors because we are resetting the reader, if the error
+	// persists we will see it on the next read, and otherwise we can
+	// read back from the beginning.
+	_ = r.reset()
 }
 
 func (r *columnChunkValueReader) Close() error {
@@ -147,7 +153,10 @@ func (r *columnChunkValueReader) ReadValues(values []Value) (int, error) {
 
 		n, err := r.values.ReadValues(values)
 		if n > 0 {
-			return n, nil
+			if err == io.EOF {
+				return n, nil
+			}
+			return n, err
 		}
 		if err == nil {
 			return 0, io.ErrNoProgress
