@@ -1472,7 +1472,7 @@ func (w *writer) writeDeferredBloomFilters() error {
 			return err
 		}
 		bloomFilterLength := w.writer.offset - bloomFilterOffset
-		if w.encryption != nil && !w.encryption.cfg.EncryptedFooter {
+		if w.hidesColumnMetadata(&c.CryptoMetadata) {
 			// The row group stored an encrypted column metadata blob before this
 			// offset existed, and cleared the plaintext copy. Encrypt the retained
 			// metadata again so the offset is inside EncryptedColumnMetadata, and
@@ -1502,6 +1502,21 @@ func (w *writer) writeDeferredBloomFilters() error {
 		c.MetaData.BloomFilterLength = int32(bloomFilterLength)
 	}
 	return nil
+}
+
+// hidesColumnMetadata reports whether the plaintext ColumnMetaData of a column
+// chunk is replaced by EncryptedColumnMetadata. In plaintext-footer mode this
+// applies to every column. With an encrypted footer only columns that have
+// their own key are affected; footer-key columns keep meta_data in the footer.
+func (w *writer) hidesColumnMetadata(crypto *format.ColumnCryptoMetaData) bool {
+	if w.encryption == nil {
+		return false
+	}
+	if !w.encryption.cfg.EncryptedFooter {
+		return true
+	}
+	_, ok := crypto.Value.(*format.EncryptionWithColumnKey)
+	return ok
 }
 
 // encryptColumnMetadata seals meta with the column-metadata module AAD for the
@@ -2036,7 +2051,7 @@ func (w *writer) writeRowGroup(rg *ConcurrentRowGroupWriter, rowGroupSchema *Sch
 			// below so statistics and offsets are not written to the footer.
 			// Deferred bloom offsets are not known yet; writeDeferredBloomFilters
 			// encrypts those columns again once the offsets are known.
-			if !w.encryption.cfg.EncryptedFooter {
+			if w.hidesColumnMetadata(&c.columnChunk.CryptoMetadata) {
 				rgOrd, oerr := aadOrdinal("row group", rowGroupIndex)
 				if oerr != nil {
 					return 0, oerr
@@ -2054,10 +2069,10 @@ func (w *writer) writeRowGroup(rg *ConcurrentRowGroupWriter, rowGroupSchema *Sch
 		}
 	}
 
-	if w.encryption != nil && !w.encryption.cfg.EncryptedFooter {
+	if w.encryption != nil {
 		for i := range w.deferredBloomFilters {
 			bf := &w.deferredBloomFilters[i]
-			if bf.rowGroup != rowGroupIndex {
+			if bf.rowGroup != rowGroupIndex || !w.hidesColumnMetadata(&rg.columnChunk[bf.column].CryptoMetadata) {
 				continue
 			}
 			meta := cloneColumnMetaData(rg.columnChunk[bf.column].MetaData)
@@ -2132,7 +2147,7 @@ func (w *writer) writeRowGroup(rg *ConcurrentRowGroupWriter, rowGroupSchema *Sch
 	}
 	for i := range columns {
 		c := &columns[i]
-		if w.encryption != nil && !w.encryption.cfg.EncryptedFooter {
+		if w.hidesColumnMetadata(&c.CryptoMetadata) {
 			// Clear only the stored copy; the column writer reuses its metadata.
 			c.MetaData = format.ColumnMetaData{}
 			continue
