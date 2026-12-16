@@ -245,14 +245,20 @@ func (r *rowGroupRows) clear() {
 }
 
 func (r *rowGroupRows) Reset() {
-	for i := range r.columns {
-		r.columns[i].reader.Reset()
-	}
 	r.seekDirty = false
+	for i := range r.columns {
+		if r.columns[i].reader.reset() != nil {
+			r.seekDirty = true
+		}
+	}
 	if r.rowIndex >= 0 {
 		r.rowIndex = 0
 	}
 	r.clear()
+}
+
+func (r *rowGroupRows) isSeekDirty() bool {
+	return r.seekDirty
 }
 
 func (r *rowGroupRows) Close() error {
@@ -277,9 +283,7 @@ func (r *rowGroupRows) SeekToRow(rowIndex int64) error {
 	if rowIndex != r.rowIndex || r.seekDirty {
 		for i := range r.columns {
 			if err := r.columns[i].reader.SeekToRow(rowIndex); err != nil {
-				if i > 0 {
-					r.seekDirty = true
-				}
+				r.seekDirty = true
 				return err
 			}
 			r.columns[i].offset = 0

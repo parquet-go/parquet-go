@@ -1916,6 +1916,10 @@ func (c *convertedRows) SeekToRow(rowIndex int64) error {
 	return c.rows.SeekToRow(rowIndex)
 }
 
+func (c *convertedRows) isSeekDirty() bool {
+	return isSeekDirty(c.rows)
+}
+
 // convertedColumnChunk wraps a ColumnChunk to fix the column index after reordering.
 // When ConvertRowGroup reorders columns, the underlying chunk's Column() method
 // returns the original position. This wrapper fixes both Column() and the

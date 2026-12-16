@@ -571,6 +571,158 @@ func TestGenericReaderPartialSeekFailureNoUAF(t *testing.T) {
 			t.Fatalf("got %d rows (first=%#v), want wantA[5:] (%d rows)", len(got), got[0], len(wantA[5:]))
 		}
 	})
+
+	t.Run("Column0FailedSeekInMultiPages", func(t *testing.T) {
+		for _, reseek := range []bool{false, true} {
+			name := "resumeRead"
+			if reseek {
+				name = "reseekCurrent"
+			}
+			t.Run(name, func(t *testing.T) {
+				f := openParquet(t, rawA)
+				rgs := f.RowGroups()
+				if len(rgs) < 2 {
+					t.Fatalf("expected >= 2 row groups, got %d", len(rgs))
+				}
+				reseekFail := 0
+				rg0 := failSeekRowGroup{
+					RowGroup:  rgs[0],
+					failCol:   0,
+					failOn:    10,
+					remaining: &reseekFail,
+				}
+				// Inject the seek failure on chunk 1 of column 0 so multiPages.SeekToRow
+				// closes chunk 0 and opens chunk 1 before failing.
+				rg1 := failSeekRowGroup{
+					RowGroup: rgs[1],
+					failCol:  0,
+					failOn:   50,
+				}
+				rg := parquet.MultiRowGroup(rg0, rg1)
+				r := parquet.NewGenericRowGroupReader[twoCol](rg)
+				defer r.Close()
+
+				if n, err := r.Read(make([]twoCol, 10)); err != nil || n != 10 {
+					t.Fatalf("initial Read: n=%d err=%v", n, err)
+				}
+				if err := r.SeekToRow(150); err == nil {
+					t.Fatalf("expected injected SeekToRow error")
+				}
+				churnPool[twoCol](t, rawB)
+
+				if reseek {
+					reseekFail = 1
+					if err := r.SeekToRow(10); err == nil {
+						t.Fatalf("expected explicit SeekToRow(10) to be forwarded and fail")
+					}
+					if err := r.SeekToRow(10); err != nil {
+						t.Fatalf("retry SeekToRow(10) after failed col-0 seek: %v", err)
+					}
+				}
+				got, err := readAllGeneric(r, 37)
+				if err != nil {
+					t.Fatalf("resumed Read: %v", err)
+				}
+				if !reflect.DeepEqual(got, wantA[10:]) {
+					t.Fatalf("got %d rows (first=%#v), want wantA[10:] (%d rows)", len(got), got[0], len(wantA[10:]))
+				}
+			})
+		}
+	})
+
+	t.Run("ResetTransientSeekFailure", func(t *testing.T) {
+		for _, reseek := range []bool{false, true} {
+			name := "readAfterReset"
+			if reseek {
+				name = "seek0AfterReset"
+			}
+			t.Run("GenericReader/"+name, func(t *testing.T) {
+				f := openParquet(t, rawA)
+				remaining := 0
+				rg := failSeekRowGroup{
+					RowGroup:  parquet.MultiRowGroup(f.RowGroups()...),
+					failCol:   0,
+					failOn:    0,
+					remaining: &remaining,
+				}
+				r := parquet.NewGenericRowGroupReader[twoCol](rg)
+				defer r.Close()
+
+				if n, err := r.Read(make([]twoCol, 10)); err != nil || n != 10 {
+					t.Fatalf("initial Read: n=%d err=%v", n, err)
+				}
+				if reseek {
+					remaining = 2
+				} else {
+					remaining = 1
+				}
+				r.Reset()
+				if reseek {
+					if remaining != 1 {
+						t.Fatalf("expected Reset to trigger injected SeekToRow(0) error, remaining=%d", remaining)
+					}
+					if err := r.SeekToRow(0); err == nil {
+						t.Fatalf("expected explicit SeekToRow(0) to be forwarded and fail")
+					}
+					if err := r.SeekToRow(0); err != nil {
+						t.Fatalf("retry SeekToRow(0) after failed Reset: %v", err)
+					}
+				} else if remaining != 0 {
+					t.Fatalf("expected Reset to trigger injected SeekToRow(0) error")
+				}
+				got, err := readAllGeneric(r, 37)
+				if err != nil {
+					t.Fatalf("Read after failed Reset: %v", err)
+				}
+				if !reflect.DeepEqual(got, wantA) {
+					t.Fatalf("got %d rows (first=%#v), want wantA (%d rows)", len(got), got[0], len(wantA))
+				}
+			})
+
+			t.Run("RowGroupRows/"+name, func(t *testing.T) {
+				f := openParquet(t, rawA)
+				remaining := 0
+				rg := failSeekRowGroup{
+					RowGroup:  parquet.MultiRowGroup(f.RowGroups()...),
+					failCol:   0,
+					failOn:    0,
+					remaining: &remaining,
+				}
+				rr := rg.Rows()
+				defer rr.Close()
+
+				if n, err := rr.ReadRows(make([]parquet.Row, 10)); err != nil || n != 10 {
+					t.Fatalf("initial ReadRows: n=%d err=%v", n, err)
+				}
+				if reseek {
+					remaining = 2
+				} else {
+					remaining = 1
+				}
+				rr.(interface{ Reset() }).Reset()
+				if reseek {
+					if remaining != 1 {
+						t.Fatalf("expected Reset to trigger injected SeekToRow(0) error, remaining=%d", remaining)
+					}
+					if err := rr.SeekToRow(0); err == nil {
+						t.Fatalf("expected explicit SeekToRow(0) to be forwarded and fail")
+					}
+					if err := rr.SeekToRow(0); err != nil {
+						t.Fatalf("retry SeekToRow(0) after failed Reset: %v", err)
+					}
+				} else if remaining != 0 {
+					t.Fatalf("expected Reset to trigger injected SeekToRow(0) error")
+				}
+				first := make([]parquet.Row, 1)
+				if n, err := rr.ReadRows(first); err != nil || n != 1 {
+					t.Fatalf("ReadRows after failed Reset: n=%d err=%v", n, err)
+				}
+				if gotA, gotB := string(first[0][0].ByteArray()), string(first[0][1].ByteArray()); gotA != wantA[0].A || gotB != wantA[0].B {
+					t.Fatalf("got row 0 = (%q, %q), want (%q, %q)", gotA, gotB, wantA[0].A, wantA[0].B)
+				}
+			})
+		}
+	})
 }
 
 type retainingScalarInt32Type struct{ parquet.Type }
@@ -623,6 +775,46 @@ func TestGenericReaderCustomScalarConvertValueDisablesPooling(t *testing.T) {
 				t.Fatalf("retained scalar ConvertValue error corrupted: got %q, want %q", got, wantA[0].V)
 			}
 		})
+	}
+}
+
+func TestGenericReaderShreddedVariantCustomTypeDisablesPooling(t *testing.T) {
+	type variantRow struct {
+		V any `parquet:"v,variant"`
+	}
+	srcShredded, err := parquet.ShreddedVariant(parquet.String())
+	if err != nil {
+		t.Fatalf("ShreddedVariant(String): %v", err)
+	}
+	srcSchema := parquet.NewSchema("src", parquet.Group{"v": srcShredded})
+
+	wantStr := "alpha-" + strings.Repeat("a", 64)
+	rawA := writeParquet(t, []variantRow{{V: wantStr}}, srcSchema, parquet.PageBufferSize(256))
+	rawB := writeParquet(t, []variantRow{{V: "zzzzz-" + strings.Repeat("z", 64)}}, srcSchema, parquet.PageBufferSize(256))
+
+	dstShredded, err := parquet.ShreddedVariant(parquet.Leaf(retainingScalarInt32Type{Type: parquet.Int32Type}))
+	if err != nil {
+		t.Fatalf("ShreddedVariant(custom): %v", err)
+	}
+	dstSchema := parquet.NewSchema("dst", parquet.Group{"v": dstShredded})
+
+	f := openParquet(t, rawA)
+	conv, err := parquet.Convert(dstSchema, f.Schema())
+	if err != nil {
+		t.Fatalf("Convert: %v", err)
+	}
+	convRG := parquet.ConvertRowGroup(f.RowGroups()[0], conv)
+	r := parquet.NewGenericRowGroupReader[variantRow](convRG, dstSchema)
+	_, err = r.Read(make([]variantRow, 1))
+	_ = r.Close()
+
+	var retErr valueRetainingError
+	if !errors.As(err, &retErr) {
+		t.Fatalf("expected valueRetainingError, got %v", err)
+	}
+	churnPool[variantRow](t, rawB)
+	if got := string(retErr.val.ByteArray()); got != wantStr {
+		t.Fatalf("retained shredded VARIANT ConvertValue error corrupted: got %q, want %q", got, wantStr)
 	}
 }
 

@@ -69,14 +69,19 @@ func TestRowGroupRowsClearsStaleTailSlotsOnShortRefill(t *testing.T) {
 type testCustomType struct{ Type }
 
 func TestNodeCopiesAssignedValues(t *testing.T) {
+	shreddedBuiltIn, err := ShreddedVariant(Leaf(Int32Type))
+	if err != nil {
+		t.Fatalf("ShreddedVariant(Int32Type): %v", err)
+	}
 	builtIn := NewSchema("builtin", Group{
-		"s": String(),
-		"b": Leaf(ByteArrayType),
-		"f": Leaf(FixedLenByteArrayType(8)),
-		"u": UUID(),
-		"d": Decimal(2, 10, FixedLenByteArrayType(16)),
-		"j": JSON(),
-		"v": Variant(),
+		"s":  String(),
+		"b":  Leaf(ByteArrayType),
+		"f":  Leaf(FixedLenByteArrayType(8)),
+		"u":  UUID(),
+		"d":  Decimal(2, 10, FixedLenByteArrayType(16)),
+		"j":  JSON(),
+		"v":  Variant(),
+		"sv": shreddedBuiltIn,
 	})
 	if !nodeCopiesAssignedValues(builtIn) {
 		t.Fatalf("expected built-in schema to allow pooled reads")
@@ -105,5 +110,16 @@ func TestNodeCopiesAssignedValues(t *testing.T) {
 	})
 	if nodeCopiesAssignedValues(customDecimal) {
 		t.Fatalf("expected decimal wrapping custom FixedLenByteArray Type to disable pooled reads")
+	}
+
+	shreddedCustom, err := ShreddedVariant(Leaf(testCustomType{Type: ByteArrayType}))
+	if err != nil {
+		t.Fatalf("ShreddedVariant(custom): %v", err)
+	}
+	customVariant := NewSchema("custom_variant", Group{
+		"v": shreddedCustom,
+	})
+	if nodeCopiesAssignedValues(customVariant) {
+		t.Fatalf("expected shredded VARIANT with custom Type leaf to disable pooled reads")
 	}
 }

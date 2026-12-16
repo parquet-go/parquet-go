@@ -660,9 +660,6 @@ func nodeCopiesAssignedValues(node Node) bool {
 	if node.Leaf() {
 		return typeCopiesAssignedValues(node.Type())
 	}
-	if isVariant(node) {
-		return true
-	}
 	for _, field := range node.Fields() {
 		if !nodeCopiesAssignedValues(field) {
 			return false
@@ -691,11 +688,19 @@ func typeCopiesAssignedValues(t Type) bool {
 	}
 }
 
+func isSeekDirty(rows RowSeeker) bool {
+	if rows == nil {
+		return false
+	}
+	d, ok := rows.(interface{ isSeekDirty() bool })
+	return ok && d.isSeekDirty()
+}
+
 func (r *reader) SeekToRow(rowIndex int64) error {
 	if r.rowGroup == nil {
 		return io.ErrClosedPipe
 	}
-	if rowIndex != r.rowIndex {
+	if rowIndex != r.rowIndex || isSeekDirty(r.rows) {
 		if r.rows != nil {
 			if err := r.rows.SeekToRow(rowIndex); err != nil {
 				return err
