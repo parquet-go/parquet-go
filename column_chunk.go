@@ -82,13 +82,13 @@ func NewColumnChunkValueReader(column ColumnChunk) ColumnChunkValueReader {
 }
 
 type columnChunkValueReader struct {
-	pages        Pages
-	page         Page
-	values       ValueReader
-	deferred     []Page
-	detach       bool
-	deferRelease bool
-	pageExposed  bool
+	pages           Pages
+	page            Page
+	values          ValueReader
+	deferred        *[]Page
+	detach          bool
+	pageExposed     bool
+	hasBytePointers bool
 }
 
 func (r *columnChunkValueReader) clear() {
@@ -104,27 +104,6 @@ func (r *columnChunkValueReader) clear() {
 	}
 }
 
-func (r *columnChunkValueReader) retirePage() {
-	if r.page == nil {
-		return
-	}
-	if r.deferRelease && !r.pageExposed {
-		r.deferred = append(r.deferred, r.page)
-		r.page = nil
-		r.values = nil
-		return
-	}
-	r.clear()
-}
-
-func (r *columnChunkValueReader) releaseDeferred() {
-	for i, p := range r.deferred {
-		Release(p)
-		r.deferred[i] = nil
-	}
-	r.deferred = r.deferred[:0]
-}
-
 func (r *columnChunkValueReader) Reset() {
 	if r.pages != nil {
 		// Ignore errors because we are resetting the reader, if the error
@@ -132,7 +111,6 @@ func (r *columnChunkValueReader) Reset() {
 		// read back from the beginning.
 		r.pages.SeekToRow(0)
 	}
-	r.releaseDeferred()
 	r.clear()
 }
 
@@ -142,7 +120,6 @@ func (r *columnChunkValueReader) Close() error {
 		err = r.pages.Close()
 		r.pages = nil
 	}
-	r.releaseDeferred()
 	r.clear()
 	return err
 }
@@ -159,7 +136,7 @@ func (r *columnChunkValueReader) ReadValues(values []Value) (int, error) {
 				return 0, err
 			}
 			r.page = p
-			if r.deferRelease {
+			if r.deferred != nil {
 				r.values = pageValues(p)
 				r.pageExposed = false
 			} else {
@@ -178,7 +155,13 @@ func (r *columnChunkValueReader) ReadValues(values []Value) (int, error) {
 		if err != io.EOF {
 			return 0, err
 		}
-		r.retirePage()
+		if r.deferred != nil && !r.pageExposed {
+			*r.deferred = append(*r.deferred, r.page)
+			r.page = nil
+			r.values = nil
+		} else {
+			r.clear()
+		}
 	}
 }
 
@@ -189,7 +172,6 @@ func (r *columnChunkValueReader) SeekToRow(rowIndex int64) error {
 	if err := r.pages.SeekToRow(rowIndex); err != nil {
 		return err
 	}
-	r.releaseDeferred()
 	r.clear()
 	return nil
 }

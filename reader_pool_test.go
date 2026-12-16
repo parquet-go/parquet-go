@@ -325,6 +325,27 @@ func TestGenericReaderPooledLifecycle(t *testing.T) {
 		}
 		checkRaw(raw1, wantA[10:45])
 		checkRaw(raw2, wantA[200:220])
+
+		// Opening via ReadRows first must still switch cleanly into pooled Read.
+		r2 := parquet.NewGenericReader[row](bytes.NewReader(dataA))
+		rawFirst := make([]parquet.Row, 20)
+		if n, err := r2.ReadRows(rawFirst); err != nil || n != 20 {
+			t.Fatalf("ReadRows-first: n=%d err=%v", n, err)
+		}
+		typedAfter := make([]row, 80)
+		if n, err := r2.Read(typedAfter); err != nil || n != 80 {
+			t.Fatalf("Read after ReadRows-first: n=%d err=%v", n, err)
+		}
+		if err := r2.Close(); err != nil {
+			t.Fatalf("r2.Close: %v", err)
+		}
+
+		churnPool[row](t, dataB)
+
+		checkRaw(rawFirst, wantA[:20])
+		if !reflect.DeepEqual(typedAfter, wantA[20:100]) {
+			t.Fatalf("typedAfter rows corrupted")
+		}
 	})
 
 	t.Run("MultiRowGroupAndConverted", func(t *testing.T) {

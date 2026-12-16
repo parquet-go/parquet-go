@@ -1866,17 +1866,21 @@ type convertedRows struct {
 }
 
 func (c *convertedRows) ReadRows(rows []Row) (int, error) {
-	return c.readRows(rows, false)
+	n, err := c.rows.ReadRows(rows)
+	if n > 0 {
+		var convErr error
+		n, convErr = c.conv.Convert(rows[:n])
+		if convErr != nil {
+			err = convErr
+		}
+	}
+	return n, err
 }
 
 func (c *convertedRows) readRowsPooled(rows []Row) (int, error) {
-	return c.readRows(rows, true)
-}
-
-func (c *convertedRows) readRows(rows []Row, pooled bool) (int, error) {
 	var n int
 	var err error
-	if pooled && c.pooledRows != nil {
+	if c.pooledRows != nil {
 		n, err = c.pooledRows.readRowsPooled(rows)
 	} else {
 		n, err = c.rows.ReadRows(rows)

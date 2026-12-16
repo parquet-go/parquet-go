@@ -14,9 +14,8 @@ import (
 //
 // See GenericWriter for details about the benefits over the classic Reader API.
 type GenericReader[T any] struct {
-	base   Reader
-	read   readFunc[T]
-	pooled bool
+	base Reader
+	read readFunc[T]
 	// iterHold retains rows Iter has already pulled and not yet yielded.
 	// It is nil unless an iteration stopped in the middle of a batch.
 	iterHold *iterHold[T]
@@ -69,8 +68,7 @@ func NewGenericReader[T any](input io.ReaderAt, options ...ReaderOption) *Generi
 	}
 
 	r.base.read.init(r.base.file.schema, r.base.file.rowGroup)
-	r.read = readFuncOf[T](t, r.base.file.schema)
-	r.pooled = canPoolReader(r.base.file.schema, r.base.file.rowGroup)
+	r.read = readFuncOf[T](t, canPoolReader(r.base.file.schema, r.base.file.rowGroup))
 	return r
 }
 
@@ -103,8 +101,7 @@ func NewGenericRowGroupReader[T any](rowGroup RowGroup, options ...ReaderOption)
 	}
 
 	r.base.read.init(r.base.file.schema, r.base.file.rowGroup)
-	r.read = readFuncOf[T](t, r.base.file.schema)
-	r.pooled = canPoolReader(r.base.file.schema, r.base.file.rowGroup)
+	r.read = readFuncOf[T](t, canPoolReader(r.base.file.schema, r.base.file.rowGroup))
 	return r
 }
 
@@ -198,31 +195,56 @@ func (r *GenericReader[T]) readRows(rows []T) (int, error) {
 		// In that case, ReadRows will read the number of rows equal to the length of the
 		// given slice argument. We limit that length to never be more than requested
 		// because sequential reads can cross page boundaries.
+		n, err = r.base.ReadRows(r.base.rowbuf[:nRequest-nTotal])
+		if n > 0 {
+			schema := r.base.Schema()
+
+			for i, row := range r.base.rowbuf[:n] {
+				if err2 := schema.Reconstruct(&rows[nTotal+i], row); err2 != nil {
+					return nTotal + i, err2
+				}
+			}
+		}
+		nTotal += n
+		if n == 0 || nTotal == nRequest || err != nil {
+			break
+		}
+	}
+
+	return nTotal, err
+}
+
+func (r *GenericReader[T]) readRowsPooled(rows []T) (int, error) {
+	nRequest := len(rows)
+	if cap(r.base.rowbuf) < nRequest {
+		r.base.rowbuf = make([]Row, nRequest)
+	} else {
+		r.base.rowbuf = r.base.rowbuf[:nRequest]
+	}
+
+	var n, nTotal int
+	var err error
+	for {
 		batch := r.base.rowbuf[:nRequest-nTotal]
 		if err = r.base.file.SeekToRow(r.base.rowIndex); err != nil {
 			return nTotal, err
 		}
-		n, err = r.base.file.readRows(batch, r.pooled)
+		n, err = r.base.file.readRowsPooled(batch)
 		r.base.rowIndex += int64(n)
 		if n > 0 {
 			schema := r.base.Schema()
 
 			for i, row := range batch[:n] {
 				if err2 := schema.Reconstruct(&rows[nTotal+i], row); err2 != nil {
-					clearRows(batch)
-					if r.pooled {
-						r.base.file.finishPooledBatch()
-					}
-					return nTotal + i, err2
+					n, err = i, err2
+					break
 				}
 			}
 		}
 		if err != nil {
 			clearRows(batch)
 		}
-		if r.pooled {
-			r.base.file.finishPooledBatch()
-		}
+		r.base.file.finishPooledBatch()
 		nTotal += n
 		if n == 0 || nTotal == nRequest || err != nil {
 			break
@@ -245,20 +267,24 @@ var (
 
 type readFunc[T any] func(*GenericReader[T], []T) (int, error)
 
-func readFuncOf[T any](t reflect.Type, schema *Schema) readFunc[T] {
+func readFuncOf[T any](t reflect.Type, pooled bool) readFunc[T] {
+	fn := (*GenericReader[T]).readRows
+	if pooled {
+		fn = (*GenericReader[T]).readRowsPooled
+	}
 	if t == nil {
-		return (*GenericReader[T]).readRows
+		return fn
 	}
 	switch t.Kind() {
 	case reflect.Interface, reflect.Map:
-		return (*GenericReader[T]).readRows
+		return fn
 
 	case reflect.Struct:
-		return (*GenericReader[T]).readRows
+		return fn
 
 	case reflect.Pointer:
 		if e := t.Elem(); e.Kind() == reflect.Struct {
-			return (*GenericReader[T]).readRows
+			return fn
 		}
 	}
 	panic("cannot create reader for values of type " + t.String())
@@ -470,12 +496,22 @@ func (r *Reader) Read(row any) error {
 		r.rowbuf = r.rowbuf[:1]
 	}
 
-	n, err := r.read.readRows(r.rowbuf[:], r.readPooled)
+	if !r.readPooled {
+		n, err := r.read.ReadRows(r.rowbuf[:])
+		if n == 0 {
+			return err
+		}
+		r.rowIndex++
+		return r.read.schema.Reconstruct(row, r.rowbuf[0])
+	}
+	return r.readPooledRow(row)
+}
+
+func (r *Reader) readPooledRow(row any) error {
+	n, err := r.read.readRowsPooled(r.rowbuf[:])
 	if n == 0 {
 		clearRows(r.rowbuf[:1])
-		if r.readPooled {
-			r.read.finishPooledBatch()
-		}
+		r.read.finishPooledBatch()
 		return err
 	}
 
@@ -484,9 +520,7 @@ func (r *Reader) Read(row any) error {
 	if err != nil {
 		clearRows(r.rowbuf[:1])
 	}
-	if r.readPooled {
-		r.read.finishPooledBatch()
-	}
+	r.read.finishPooledBatch()
 	return err
 }
 
@@ -613,26 +647,43 @@ func (r *reader) Reset() {
 	}
 }
 
-func (r *reader) ReadRows(rows []Row) (int, error) {
-	return r.readRows(rows, false)
+func (r *reader) openRows() error {
+	r.rows = r.rowGroup.Rows()
+	r.pooledRows, _ = r.rows.(pooledRows)
+	if r.rowIndex > 0 {
+		if err := r.rows.SeekToRow(r.rowIndex); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-func (r *reader) readRows(rows []Row, pooled bool) (int, error) {
+func (r *reader) ReadRows(rows []Row) (int, error) {
 	if r.rowGroup == nil {
 		return 0, io.EOF
 	}
 	if r.rows == nil {
-		r.rows = r.rowGroup.Rows()
-		r.pooledRows, _ = r.rows.(pooledRows)
-		if r.rowIndex > 0 {
-			if err := r.rows.SeekToRow(r.rowIndex); err != nil {
-				return 0, err
-			}
+		if err := r.openRows(); err != nil {
+			return 0, err
+		}
+	}
+	n, err := r.rows.ReadRows(rows)
+	r.rowIndex += int64(n)
+	return n, err
+}
+
+func (r *reader) readRowsPooled(rows []Row) (int, error) {
+	if r.rowGroup == nil {
+		return 0, io.EOF
+	}
+	if r.rows == nil {
+		if err := r.openRows(); err != nil {
+			return 0, err
 		}
 	}
 	var n int
 	var err error
-	if pooled && r.pooledRows != nil {
+	if r.pooledRows != nil {
 		n, err = r.pooledRows.readRowsPooled(rows)
 	} else {
 		n, err = r.rows.ReadRows(rows)

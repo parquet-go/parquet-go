@@ -181,23 +181,28 @@ func AsyncRowGroup(base RowGroup) RowGroup {
 	return asyncRowGroup
 }
 
+const (
+	pooledOff uint8 = iota
+	pooledOn
+	pooledActive
+)
+
 type rowGroupRows struct {
 	schema          *Schema
 	bufsize         int
 	buffers         []Value
 	columns         []columnChunkRows
+	deferred        *[]Page
 	closed          bool
 	hasBytePointers bool
-	pooled          bool
-	hasDeferred     bool
+	pooled          uint8
 	rowIndex        int64
 }
 
 type columnChunkRows struct {
-	offset          int32
-	length          int32
-	hasBytePointers bool
-	reader          columnChunkValueReader
+	offset int32
+	length int32
+	reader columnChunkValueReader
 }
 
 func (r *rowGroupRows) buffer(i int) []Value {
@@ -227,7 +232,7 @@ func newRowGroupRows(schema *Schema, columns []ColumnChunk, bufferSize int) *row
 			// reference slices within it.  Detaching the entire values buffer is more
 			// efficient than cloning individual values.
 			r.hasBytePointers = true
-			r.columns[i].hasBytePointers = true
+			r.columns[i].reader.hasBytePointers = true
 			r.columns[i].reader.detach = true
 		}
 		r.columns[i].reader.pages = column.Pages()
@@ -251,7 +256,7 @@ func (r *rowGroupRows) Reset() {
 	for i := range r.columns {
 		r.columns[i].reader.Reset()
 	}
-	r.hasDeferred = false
+	r.finishPooledBatch()
 	r.clear()
 }
 
@@ -265,7 +270,7 @@ func (r *rowGroupRows) Close() error {
 			errs = append(errs, err)
 		}
 	}
-	r.hasDeferred = false
+	r.finishPooledBatch()
 	r.clear()
 	r.closed = true
 	return errors.Join(errs...)
@@ -276,6 +281,7 @@ func (r *rowGroupRows) SeekToRow(rowIndex int64) error {
 		return io.ErrClosedPipe
 	}
 	if rowIndex != r.rowIndex {
+		r.finishPooledBatch()
 		for i := range r.columns {
 			if err := r.columns[i].reader.SeekToRow(rowIndex); err != nil {
 				return err
@@ -284,7 +290,6 @@ func (r *rowGroupRows) SeekToRow(rowIndex int64) error {
 			r.columns[i].length = 0
 			clear(r.buffer(i))
 		}
-		r.hasDeferred = false
 		r.rowIndex = rowIndex
 	}
 	return nil
@@ -298,25 +303,46 @@ type pooledRows interface {
 	finishPooledBatch()
 }
 
-func (r *rowGroupRows) readRowsPooled(rows []Row) (int, error) {
-	return r.readRows(rows, true)
+func (r *rowGroupRows) setPooled(pooled bool) {
+	var deferred *[]Page
+	if pooled {
+		r.pooled = pooledOn
+		if r.deferred == nil {
+			r.deferred = new([]Page)
+		}
+		deferred = r.deferred
+	} else {
+		r.pooled = pooledOff
+	}
+	for i := range r.columns {
+		c := &r.columns[i].reader
+		if !c.hasBytePointers {
+			continue
+		}
+		c.detach = !pooled
+		c.deferred = deferred
+		if !pooled && c.page != nil {
+			c.pageExposed = true
+		}
+	}
 }
 
 func (r *rowGroupRows) finishPooledBatch() {
-	if !r.hasDeferred {
-		return
+	if r.deferred != nil && len(*r.deferred) > 0 {
+		r.releaseDeferred()
 	}
-	r.hasDeferred = false
-	for i := range r.columns {
-		r.columns[i].reader.releaseDeferred()
+}
+
+func (r *rowGroupRows) releaseDeferred() {
+	s := *r.deferred
+	for i, p := range s {
+		Release(p)
+		s[i] = nil
 	}
+	*r.deferred = s[:0]
 }
 
 func (r *rowGroupRows) ReadRows(rows []Row) (int, error) {
-	return r.readRows(rows, false)
-}
-
-func (r *rowGroupRows) readRows(rows []Row, pooled bool) (int, error) {
 	if r.closed || len(r.columns) == 0 {
 		return 0, io.EOF
 	}
@@ -332,19 +358,8 @@ func (r *rowGroupRows) readRows(rows []Row, pooled bool) (int, error) {
 		}
 	}
 
-	if r.hasBytePointers && pooled != r.pooled {
-		r.pooled = pooled
-		for i := range r.columns {
-			c := &r.columns[i]
-			if !c.hasBytePointers {
-				continue
-			}
-			c.reader.detach = !pooled
-			c.reader.deferRelease = pooled
-			if !pooled && c.reader.page != nil {
-				c.reader.pageExposed = true
-			}
-		}
+	if r.pooled == pooledOn {
+		r.setPooled(false)
 	}
 
 	eofCount := 0
@@ -366,9 +381,6 @@ readColumnValues:
 				if c.offset == c.length {
 					prevLength := c.length
 					n, err := c.reader.ReadValues(b)
-					if len(c.reader.deferred) > 0 {
-						r.hasDeferred = true
-					}
 					c.offset = 0
 					c.length = int32(n)
 					if c.length < prevLength {
@@ -424,6 +436,21 @@ readColumnValues:
 	}
 	r.rowIndex += int64(rowCount)
 	return rowCount, err
+}
+
+func (r *rowGroupRows) readRowsPooled(rows []Row) (int, error) {
+	if r.closed || len(r.columns) == 0 {
+		return 0, io.EOF
+	}
+	if !r.hasBytePointers {
+		return r.ReadRows(rows)
+	}
+	if r.pooled == pooledOff {
+		r.setPooled(true)
+	}
+	r.pooled = pooledActive
+	defer func() { r.pooled = pooledOn }()
+	return r.ReadRows(rows)
 }
 
 func (r *rowGroupRows) Schema() *Schema {

@@ -189,8 +189,8 @@ func TestConvertedRowGroupCustomSourceSchemaDisablesPooling(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected underlying *rowGroupRows, got %T", cr.rows)
 	}
-	if rr.pooled || !rr.columns[1].reader.detach || rr.columns[1].reader.deferRelease {
-		t.Fatalf("expected underlying rowGroupRows to remain detached/non-pooled (pooled=%v detach=%v deferRelease=%v)",
-			rr.pooled, rr.columns[1].reader.detach, rr.columns[1].reader.deferRelease)
+	if rr.pooled != pooledOff || !rr.columns[1].reader.detach || rr.columns[1].reader.deferred != nil {
+		t.Fatalf("expected underlying rowGroupRows to remain detached/non-pooled (pooled=%v detach=%v deferred=%v)",
+			rr.pooled, rr.columns[1].reader.detach, rr.columns[1].reader.deferred != nil)
 	}
 }
