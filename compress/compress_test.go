@@ -257,6 +257,47 @@ func TestDecompressorDropsFailedReader(t *testing.T) {
 	}
 }
 
+func TestEncodeInvalidLevel(t *testing.T) {
+	codec := &gzip.Codec{Level: 99}
+	for attempt := range 2 {
+		out, err := codec.Encode(nil, []byte("hello parquet"))
+		if err == nil {
+			t.Fatalf("attempt %d: expected error for invalid gzip level, got nil", attempt+1)
+		}
+		if len(out) != 0 {
+			t.Fatalf("attempt %d: encoded %d bytes", attempt+1, len(out))
+		}
+	}
+}
+
+func TestCompressorDropsFailedWriter(t *testing.T) {
+	fail := true
+	newWriter := func(w io.Writer) (compress.Writer, error) {
+		if fail {
+			return nil, errors.New("bad writer")
+		}
+		return &simpleWriter{Writer: w}, nil
+	}
+	var c compress.Compressor
+	for attempt := range 2 {
+		out, err := c.Encode(nil, []byte("hello"), newWriter)
+		if err == nil || err.Error() != "bad writer" {
+			t.Fatalf("attempt %d: got %v, want bad writer", attempt+1, err)
+		}
+		if len(out) != 0 {
+			t.Fatalf("attempt %d: encoded %d bytes", attempt+1, len(out))
+		}
+	}
+	fail = false
+	out, err := c.Encode(nil, []byte("hello"), newWriter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(out, []byte("hello")) {
+		t.Fatalf("got %q, want %q", out, "hello")
+	}
+}
+
 func BenchmarkEncode(b *testing.B) {
 	buffer := make([]byte, 0, len(testdata))
 
