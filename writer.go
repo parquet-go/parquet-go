@@ -1472,11 +1472,11 @@ func (w *writer) writeDeferredBloomFilters() error {
 			return err
 		}
 		bloomFilterLength := w.writer.offset - bloomFilterOffset
-		if w.hidesColumnMetadata(&c.CryptoMetadata) {
+		switch layout := w.columnMetadataLayout(&c.CryptoMetadata); layout {
+		case columnMetaOmitted, columnMetaRedacted:
 			// The row group stored an encrypted column metadata blob before this
-			// offset existed, and cleared the plaintext copy. Encrypt the retained
-			// metadata again so the offset is inside EncryptedColumnMetadata, and
-			// leave the plaintext ColumnMetaData empty.
+			// offset existed. Encrypt the retained metadata again so the offset
+			// is inside EncryptedColumnMetadata.
 			if bf.columnMeta == nil {
 				return fmt.Errorf("parquet: deferred bloom filter missing column metadata: row group %d column %d", bf.rowGroup, bf.column)
 			}
@@ -1495,7 +1495,15 @@ func (w *writer) writeDeferredBloomFilters() error {
 				return err
 			}
 			c.EncryptedColumnMetadata = encMeta
-			c.MetaData = format.ColumnMetaData{}
+			if layout == columnMetaOmitted {
+				// Encrypted-footer column-key columns leave the plaintext copy empty.
+				c.MetaData = format.ColumnMetaData{}
+				continue
+			}
+			// Plaintext-footer columns keep the redacted meta_data. The bloom
+			// location is not sensitive, so legacy readers can find the filter.
+			c.MetaData.BloomFilterOffset = bloomFilterOffset
+			c.MetaData.BloomFilterLength = int32(bloomFilterLength)
 			continue
 		}
 		c.MetaData.BloomFilterOffset = bloomFilterOffset
@@ -1504,19 +1512,90 @@ func (w *writer) writeDeferredBloomFilters() error {
 	return nil
 }
 
-// hidesColumnMetadata reports whether the plaintext ColumnMetaData of a column
-// chunk is replaced by EncryptedColumnMetadata. In plaintext-footer mode this
-// applies to every column. With an encrypted footer only columns that have
-// their own key are affected; footer-key columns keep meta_data in the footer.
-func (w *writer) hidesColumnMetadata(crypto *format.ColumnCryptoMetaData) bool {
-	if w.encryption == nil {
-		return false
+// columnMetadataLayout says where ColumnMetaData is stored for one column chunk.
+//
+// Encryption.md section 5.4: an encrypted footer keeps meta_data for columns
+// that use the footer key, and leaves it unset for columns that have their
+// own key. Section 5.5: a plaintext footer sets meta_data on every column and
+// strips statistics, encoding stats, size statistics, and geospatial
+// statistics from columns whose data is encrypted. parquet-mr and arrow omit
+// the first two. Size statistics carry null counts and byte sizes, and
+// geospatial statistics are a bounding box, so those are stripped as well.
+// Section 5.3: those columns also carry the
+// full ColumnMetaData in encrypted_column_metadata. A plaintext footer is not
+// encrypted, so this includes columns that use the footer key.
+type columnMetadataLayout uint8
+
+const (
+	columnMetaVisible columnMetadataLayout = iota
+	columnMetaRedacted
+	columnMetaOmitted
+)
+
+func (w *writer) columnMetadataLayout(crypto *format.ColumnCryptoMetaData) columnMetadataLayout {
+	if w.encryption == nil || crypto == nil || crypto.Value == nil {
+		return columnMetaVisible
 	}
 	if !w.encryption.cfg.EncryptedFooter {
-		return true
+		return columnMetaRedacted
 	}
-	_, ok := crypto.Value.(*format.EncryptionWithColumnKey)
-	return ok
+	if _, ok := crypto.Value.(*format.EncryptionWithColumnKey); ok {
+		return columnMetaOmitted
+	}
+	return columnMetaVisible
+}
+
+func (l columnMetadataLayout) sealsColumnMetadata() bool {
+	return l == columnMetaRedacted || l == columnMetaOmitted
+}
+
+// plaintextFooterKeptFields are the ColumnMetaData fields written into the
+// plaintext footer. plaintextFooterStrippedFields are left zero there.
+// TestPlaintextFooterRedactionClassifiesFields fails when a new field is
+// added to format.ColumnMetaData and not named in one of these lists.
+// redactPlaintextColumnMeta copies only the kept fields, so an unclassified
+// field is omitted until that test is updated and the copy is added.
+var plaintextFooterKeptFields = []string{
+	"Type",
+	"Encoding",
+	"PathInSchema",
+	"Codec",
+	"NumValues",
+	"TotalUncompressedSize",
+	"TotalCompressedSize",
+	"KeyValueMetadata",
+	"DataPageOffset",
+	"IndexPageOffset",
+	"DictionaryPageOffset",
+	"BloomFilterOffset",
+	"BloomFilterLength",
+}
+
+var plaintextFooterStrippedFields = []string{
+	"Statistics",
+	"EncodingStats",
+	"SizeStatistics",
+	"GeospatialStatistics",
+}
+
+// redactPlaintextColumnMeta returns the ColumnMetaData stored in a plaintext
+// footer. Slice fields are copied so the column writer can reuse its buffers.
+func redactPlaintextColumnMeta(m format.ColumnMetaData) format.ColumnMetaData {
+	return format.ColumnMetaData{
+		Type:                  m.Type,
+		Encoding:              slices.Clone(m.Encoding),
+		PathInSchema:          slices.Clone(m.PathInSchema),
+		Codec:                 m.Codec,
+		NumValues:             m.NumValues,
+		TotalUncompressedSize: m.TotalUncompressedSize,
+		TotalCompressedSize:   m.TotalCompressedSize,
+		KeyValueMetadata:      slices.Clone(m.KeyValueMetadata),
+		DataPageOffset:        m.DataPageOffset,
+		IndexPageOffset:       m.IndexPageOffset,
+		DictionaryPageOffset:  m.DictionaryPageOffset,
+		BloomFilterOffset:     m.BloomFilterOffset,
+		BloomFilterLength:     m.BloomFilterLength,
+	}
 }
 
 // encryptColumnMetadata seals meta with the column-metadata module AAD for the
@@ -1748,12 +1827,10 @@ func (w *writer) writeFileFooter() error {
 		// then append a 28-byte signature (nonce || GCM tag).
 		w.fileMetaData.EncryptionAlgorithm = algo
 
-		var footerBuf bytes.Buffer
-		footerEncoder := thrift.NewEncoder(protocol.NewWriter(&footerBuf))
-		if err := footerEncoder.Encode(&w.fileMetaData); err != nil {
+		footerBytes, err := encodePlaintextFooterMeta(&w.fileMetaData)
+		if err != nil {
 			return err
 		}
-		footerBytes := footerBuf.Bytes()
 
 		// Write the plaintext footer to the file.
 		if _, err := w.writer.Write(footerBytes); err != nil {
@@ -2046,12 +2123,12 @@ func (w *writer) writeRowGroup(rg *ConcurrentRowGroupWriter, rowGroupSchema *Sch
 				}
 			}
 
-			// In plaintext-footer mode, encrypt the column metadata and store it
-			// inline in EncryptedColumnMetadata. The plaintext copy is cleared
-			// below so statistics and offsets are not written to the footer.
-			// Deferred bloom offsets are not known yet; writeDeferredBloomFilters
-			// encrypts those columns again once the offsets are known.
-			if w.hidesColumnMetadata(&c.columnChunk.CryptoMetadata) {
+			// Seal the full ColumnMetaData, including statistics, into
+			// EncryptedColumnMetadata. Deferred bloom offsets are not known
+			// yet; writeDeferredBloomFilters encrypts those columns again
+			// once the offsets are known. The stored footer copy is redacted
+			// or cleared below, after this snapshot is taken.
+			if w.columnMetadataLayout(&c.columnChunk.CryptoMetadata).sealsColumnMetadata() {
 				rgOrd, oerr := aadOrdinal("row group", rowGroupIndex)
 				if oerr != nil {
 					return 0, oerr
@@ -2072,7 +2149,7 @@ func (w *writer) writeRowGroup(rg *ConcurrentRowGroupWriter, rowGroupSchema *Sch
 	if w.encryption != nil {
 		for i := range w.deferredBloomFilters {
 			bf := &w.deferredBloomFilters[i]
-			if bf.rowGroup != rowGroupIndex || !w.hidesColumnMetadata(&rg.columnChunk[bf.column].CryptoMetadata) {
+			if bf.rowGroup != rowGroupIndex || !w.columnMetadataLayout(&rg.columnChunk[bf.column].CryptoMetadata).sealsColumnMetadata() {
 				continue
 			}
 			meta := cloneColumnMetaData(rg.columnChunk[bf.column].MetaData)
@@ -2147,9 +2224,15 @@ func (w *writer) writeRowGroup(rg *ConcurrentRowGroupWriter, rowGroupSchema *Sch
 	}
 	for i := range columns {
 		c := &columns[i]
-		if w.hidesColumnMetadata(&c.CryptoMetadata) {
+		switch w.columnMetadataLayout(&c.CryptoMetadata) {
+		case columnMetaOmitted:
 			// Clear only the stored copy; the column writer reuses its metadata.
 			c.MetaData = format.ColumnMetaData{}
+			continue
+		case columnMetaRedacted:
+			// Copy only the fields a legacy reader needs. Statistics-like
+			// fields stay in the sealed blob, which is snapshotted above.
+			c.MetaData = redactPlaintextColumnMeta(c.MetaData)
 			continue
 		}
 		// Encoding and PathInSchema alias the column writer's encodings and

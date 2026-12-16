@@ -243,8 +243,11 @@ func TestEncryptionPlaintextFooterMetadataReuse(t *testing.T) {
 		}
 		for i, rg := range footer.RowGroups {
 			for j, c := range rg.Columns {
-				if !reflect.DeepEqual(c.MetaData, format.ColumnMetaData{}) || len(c.EncryptedColumnMetadata) == 0 {
-					t.Errorf("file %d row group %d column %d: plaintext metadata not hidden", file, i, j)
+				if reflect.DeepEqual(c.MetaData, format.ColumnMetaData{}) || len(c.EncryptedColumnMetadata) == 0 {
+					t.Errorf("file %d row group %d column %d: plaintext meta_data missing", file, i, j)
+				}
+				if c.MetaData.Statistics.NullCount != 0 || c.MetaData.Statistics.MinValue != nil || c.MetaData.Statistics.MaxValue != nil || len(c.MetaData.Statistics.Min) != 0 || len(c.MetaData.Statistics.Max) != 0 || c.MetaData.EncodingStats != nil {
+					t.Errorf("file %d row group %d column %d: plaintext metadata still has statistics or encoding stats", file, i, j)
 				}
 			}
 		}
@@ -439,8 +442,11 @@ func decryptPlaintextFooterColumnMetadata(t *testing.T, data []byte, cfg *Encryp
 		}
 		out[i] = make([]format.ColumnMetaData, len(rg.Columns))
 		for j, c := range rg.Columns {
-			if !reflect.DeepEqual(c.MetaData, format.ColumnMetaData{}) || len(c.EncryptedColumnMetadata) == 0 {
+			if reflect.DeepEqual(c.MetaData, format.ColumnMetaData{}) || len(c.EncryptedColumnMetadata) == 0 {
 				t.Fatalf("row group %d column %d: plaintext metadata %+v encrypted length %d", i, j, c.MetaData, len(c.EncryptedColumnMetadata))
+			}
+			if c.MetaData.EncodingStats != nil || c.MetaData.Statistics.MinValue != nil || c.MetaData.Statistics.MaxValue != nil || c.MetaData.Statistics.NullCount != 0 {
+				t.Fatalf("row group %d column %d: plaintext metadata was not redacted: stats=%+v encoding stats=%+v", i, j, c.MetaData.Statistics, c.MetaData.EncodingStats)
 			}
 			aad := makeAAD(cfg.AadPrefix, cfg.FileIdentifier, columnMetaDataModule, rg.Ordinal, int16(j))
 			encoded, err := decryptModule(columnKeys[j], aad, c.EncryptedColumnMetadata)
