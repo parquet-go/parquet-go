@@ -44,12 +44,74 @@ func (f *errorBloomFilter) Check(Value) (bool, error)         { return false, f.
 
 type FileBloomFilter struct {
 	io.SectionReader
-	hash  bloom.Hash
-	check func(io.ReaderAt, int64, uint64) (bool, error)
+	hash       bloom.Hash
+	fileBacked bool
+	gzip       *gzipBloomFilter
+}
+
+type gzipBloomFilter struct {
+	codec        compress.Codec
+	fileSize     int64
+	once         sync.Once
+	decompressed []byte
+	err          error
+}
+
+func (g *gzipBloomFilter) check(sr *io.SectionReader, x uint64) (bool, error) {
+	g.once.Do(func() {
+		// NumBytes is an int32 from the bloom header. Check it
+		// against the bytes still in the file before make.
+		outer, offset, compressedSize := sr.Outer()
+		n, err := allocFileRange(offset, g.fileSize, compressedSize, "bloom filter")
+		if err != nil {
+			g.err = fmt.Errorf("reading compressed bloom filter: %w", err)
+			return
+		}
+		buf := make([]byte, n)
+		if _, err := outer.ReadAt(buf, offset); err != nil {
+			g.err = fmt.Errorf("reading compressed bloom filter: %w", err)
+			return
+		}
+		g.decompressed, g.err = decodeCodecLimit(g.codec, nil, buf, maxBloomFilterDecodedSize)
+		if g.err != nil {
+			g.err = fmt.Errorf("decompressing bloom filter: %w", g.err)
+		}
+	})
+	if g.err != nil {
+		return false, g.err
+	}
+	return bloom.CheckSplitBlock(bytes.NewReader(g.decompressed), int64(len(g.decompressed)), x)
+}
+
+func (f *FileBloomFilter) withReaderAt(r io.ReaderAt) *FileBloomFilter {
+	if f == nil {
+		return nil
+	}
+	outer, off, n := f.SectionReader.Outer()
+	gzip := f.gzip
+	if f.fileBacked {
+		outer = r
+		if gzip != nil {
+			gzip = &gzipBloomFilter{
+				codec:    gzip.codec,
+				fileSize: gzip.fileSize,
+			}
+		}
+	}
+	return &FileBloomFilter{
+		SectionReader: *io.NewSectionReader(outer, off, n),
+		hash:          f.hash,
+		fileBacked:    f.fileBacked,
+		gzip:          gzip,
+	}
 }
 
 func (f *FileBloomFilter) Check(v Value) (bool, error) {
-	return f.check(&f.SectionReader, f.Size(), v.hash(f.hash))
+	x := v.hash(f.hash)
+	if f.gzip != nil {
+		return f.gzip.check(&f.SectionReader, x)
+	}
+	return bloom.CheckSplitBlock(&f.SectionReader, f.Size(), x)
 }
 
 func (v Value) hash(h bloom.Hash) uint64 {
@@ -86,7 +148,7 @@ func isXxHash(header *format.BloomFilterHeader) bool {
 // codecs are the file's compression codecs. A gzip-compressed filter is
 // decompressed with the gzip codec from that list, or with the shared gzip
 // codec when the list has none.
-func newBloomFilter(file io.ReaderAt, offset, fileSize int64, header *format.BloomFilterHeader, codecs []compress.Codec) (*FileBloomFilter, error) {
+func newBloomFilter(file io.ReaderAt, offset, fileSize int64, header *format.BloomFilterHeader, codecs []compress.Codec, fileBacked bool) (*FileBloomFilter, error) {
 	if !isSplitBlockAlgorithm(header) || !isXxHash(header) {
 		return nil, nil
 	}
@@ -95,46 +157,19 @@ func newBloomFilter(file io.ReaderAt, offset, fileSize int64, header *format.Blo
 		return &FileBloomFilter{
 			SectionReader: *io.NewSectionReader(file, offset, int64(header.NumBytes)),
 			hash:          bloom.XXH64{},
-			check:         bloom.CheckSplitBlock,
+			fileBacked:    fileBacked,
 		}, nil
 	case *format.BloomFilterGzip:
 		// Decompress lazily on the first Check call so that opening a file with
 		// PrefetchBloomFilters(false) does not perform any extra I/O at open time.
-		codec := lookupCompressionCodec(codecs, format.Gzip)
-		compressedSize := int64(header.NumBytes)
-		var (
-			once         sync.Once
-			decompressed []byte
-			decompErr    error
-		)
-		lazyCheck := func(_ io.ReaderAt, _ int64, x uint64) (bool, error) {
-			once.Do(func() {
-				// NumBytes is an int32 from the bloom header. Check it
-				// against the bytes still in the file before make.
-				n, err := allocFileRange(offset, fileSize, compressedSize, "bloom filter")
-				if err != nil {
-					decompErr = fmt.Errorf("reading compressed bloom filter: %w", err)
-					return
-				}
-				buf := make([]byte, n)
-				if _, err := file.ReadAt(buf, offset); err != nil {
-					decompErr = fmt.Errorf("reading compressed bloom filter: %w", err)
-					return
-				}
-				decompressed, decompErr = decodeCodecLimit(codec, nil, buf, maxBloomFilterDecodedSize)
-				if decompErr != nil {
-					decompErr = fmt.Errorf("decompressing bloom filter: %w", decompErr)
-				}
-			})
-			if decompErr != nil {
-				return false, decompErr
-			}
-			return bloom.CheckSplitBlock(bytes.NewReader(decompressed), int64(len(decompressed)), x)
-		}
 		return &FileBloomFilter{
-			SectionReader: *io.NewSectionReader(file, offset, compressedSize),
+			SectionReader: *io.NewSectionReader(file, offset, int64(header.NumBytes)),
 			hash:          bloom.XXH64{},
-			check:         lazyCheck,
+			fileBacked:    fileBacked,
+			gzip: &gzipBloomFilter{
+				codec:    lookupCompressionCodec(codecs, format.Gzip),
+				fileSize: fileSize,
+			},
 		}, nil
 	default:
 		return nil, nil
@@ -163,7 +198,6 @@ func newBloomFilterFromBytes(header *format.BloomFilterHeader, bits []byte, code
 		return &FileBloomFilter{
 			SectionReader: *io.NewSectionReader(r, 0, int64(len(bits))),
 			hash:          bloom.XXH64{},
-			check:         bloom.CheckSplitBlock,
 		}
 	case *format.BloomFilterGzip:
 		decompressed, err := decodeCodecLimit(lookupCompressionCodec(codecs, format.Gzip), nil, bits, maxBloomFilterDecodedSize)
@@ -174,7 +208,6 @@ func newBloomFilterFromBytes(header *format.BloomFilterHeader, bits []byte, code
 		return &FileBloomFilter{
 			SectionReader: *io.NewSectionReader(r, 0, int64(len(decompressed))),
 			hash:          bloom.XXH64{},
-			check:         bloom.CheckSplitBlock,
 		}
 	default:
 		return nil

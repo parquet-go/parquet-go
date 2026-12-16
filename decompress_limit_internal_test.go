@@ -200,7 +200,7 @@ func TestGzipBloomFilterDecodedSizeLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 		header.NumBytes = int32(len(compressed))
-		filter, err := newBloomFilter(bytes.NewReader(compressed), 0, int64(len(compressed)), header, nil)
+		filter, err := newBloomFilter(bytes.NewReader(compressed), 0, int64(len(compressed)), header, nil, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -227,7 +227,7 @@ func TestGzipBloomFilterDecodedSizeLimit(t *testing.T) {
 
 		var checkErr error
 		alloc := allocatedBytes(func() {
-			filter, err := newBloomFilter(bytes.NewReader(compressed), 0, int64(len(compressed)), header, nil)
+			filter, err := newBloomFilter(bytes.NewReader(compressed), 0, int64(len(compressed)), header, nil, false)
 			if err != nil {
 				checkErr = err
 				return

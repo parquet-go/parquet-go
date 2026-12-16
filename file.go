@@ -321,13 +321,13 @@ func OpenFile(r io.ReaderAt, size int64, options ...FileOption) (*File, error) {
 							return nil, fmt.Errorf("reading bloom filter data: %w", err)
 						}
 						// Create bloom filter using in-memory data.
-						bf, err := newBloomFilter(bytes.NewReader(bloomData), 0, int64(len(bloomData)), &header, f.compressionCodecs())
+						bf, err := newBloomFilter(bytes.NewReader(bloomData), 0, int64(len(bloomData)), &header, f.compressionCodecs(), false)
 						if err != nil {
 							return nil, fmt.Errorf("reading bloom filter: %w", err)
 						}
 						cc.bloomFilter.Store(bf)
 					} else {
-						bf, err := newBloomFilter(f, offset, size, &header, f.compressionCodecs())
+						bf, err := newBloomFilter(f, offset, size, &header, f.compressionCodecs(), true)
 						if err != nil {
 							return nil, fmt.Errorf("reading bloom filter: %w", err)
 						}
@@ -487,12 +487,19 @@ func (f *File) ReadPageIndex() ([]format.ColumnIndex, []format.OffsetIndex, erro
 	}
 
 	// pageIndexKey returns the AES key used to decrypt this column's
-	// page-index modules, or nil for plaintext columns.  We resolve keys here
-	// (instead of relying on FileRowGroup.init) because ReadPageIndex runs
-	// before makeFileRowGroups during OpenFile.
-	pageIndexKey := func(c *format.ColumnChunk) ([]byte, error) {
+	// page-index modules, or nil for plaintext columns. Once OpenFile has
+	// built f.rowGroups, reuse the keys already resolved on each chunk so
+	// post-open ReadPageIndex calls do not re-invoke f.decryption.Keys.
+	pageIndexKey := func(rgIdx, colIdx int, c *format.ColumnChunk) ([]byte, error) {
 		if f.decryption == nil {
 			return nil, nil
+		}
+		if len(f.rowGroups) > 0 {
+			cc := f.rowGroups[rgIdx].(*FileRowGroup).columns[colIdx].(*FileColumnChunk)
+			if cc.missingKey {
+				return nil, ErrKeyNotFound
+			}
+			return cc.decryptionKey, nil
 		}
 		switch crypto := c.CryptoMetadata.Value.(type) {
 		case *format.EncryptionWithFooterKey:
@@ -550,7 +557,7 @@ func (f *File) ReadPageIndex() ([]format.ColumnIndex, []format.OffsetIndex, erro
 					}
 				}
 			}
-			key, err := pageIndexKey(c)
+			key, err := pageIndexKey(i, j, c)
 			if err != nil {
 				if errors.Is(err, ErrKeyNotFound) {
 					return nil
@@ -783,6 +790,58 @@ func (f *File) Lookup(key string) (value string, ok bool) {
 	return lookupKeyValueMetadata(f.metadata.KeyValueMetadata, key)
 }
 
+// WithReaderAt returns a copy of f that reads from r instead of the reader f
+// was opened with, without re-reading the file footer or re-decoding metadata,
+// page indexes, or decryption keys.
+//
+// The returned File shares immutable metadata, configuration, and
+// already-loaded page indexes with f, while rebinding all row groups, column
+// chunks, columns, file-derived schema, and reader-backed bloom filters to r.
+// f is not modified and remains safe to use concurrently alongside any copies
+// returned by WithReaderAt.
+//
+// WithReaderAt returns nil if f is nil, and panics if r is nil.
+func (f *File) WithReaderAt(r io.ReaderAt) *File {
+	if f == nil {
+		return nil
+	}
+	if r == nil {
+		panic("parquet: (*File).WithReaderAt called with nil reader")
+	}
+	clone := &File{
+		metadata:          f.metadata,
+		protocol:          f.protocol,
+		reader:            r,
+		size:              f.size,
+		schema:            f.schema,
+		columnIndexes:     f.columnIndexes,
+		offsetIndexes:     f.offsetIndexes,
+		config:            f.config,
+		decryption:        f.decryption,
+		footerKeyMetadata: f.footerKeyMetadata,
+		fileUnique:        f.fileUnique,
+		aadPrefix:         f.aadPrefix,
+		ctrPages:          f.ctrPages,
+	}
+	clone.legacyModules.Store(f.legacyModules.Load())
+	var leafColumns []*Column
+	if f.root != nil {
+		clone.root = cloneColumns(f.root, clone)
+		leafColumns = makeLeafColumns(clone.root)
+		if f.config == nil || f.config.Schema == nil {
+			clone.schema = NewSchema(clone.root.Name(), clone.root)
+		}
+	}
+	if len(f.rowGroups) > 0 {
+		fileRowGroups := make([]FileRowGroup, len(f.rowGroups))
+		for i, rg := range f.rowGroups {
+			fileRowGroups[i].cloneFrom(rg.(*FileRowGroup), clone, leafColumns)
+		}
+		clone.rowGroups = makeRowGroups(fileRowGroups)
+	}
+	return clone
+}
+
 var _ io.ReaderAt = (*File)(nil)
 
 func sortKeyValueMetadata(keyValueMetadata []format.KeyValue) {
@@ -891,7 +950,7 @@ func (g *FileRowGroup) init(file *File, columns []*Column, rowGroup *format.RowG
 			break
 		}
 		g.sorting[i] = &fileSortingColumn{
-			column:     column,
+			path:       column.Path(),
 			descending: sorting.Descending,
 			nullsFirst: sorting.NullsFirst,
 		}
@@ -901,6 +960,38 @@ func (g *FileRowGroup) init(file *File, columns []*Column, rowGroup *format.RowG
 
 // File returns the file that this row group belongs to.
 func (g *FileRowGroup) File() *File { return g.file }
+
+func (g *FileRowGroup) cloneFrom(src *FileRowGroup, file *File, leafColumns []*Column) {
+	g.file = file
+	g.rowGroup = src.rowGroup
+	g.sorting = src.sorting
+	g.columns = make([]ColumnChunk, len(src.columns))
+	chunks := make([]FileColumnChunk, len(src.columns))
+	for i, col := range src.columns {
+		c := col.(*FileColumnChunk)
+		chunks[i] = FileColumnChunk{
+			file:            file,
+			column:          leafColumns[i],
+			rowGroup:        c.rowGroup,
+			chunk:           c.chunk,
+			compression:     c.compression,
+			decryptionKey:   c.decryptionKey,
+			missingKey:      c.missingKey,
+			columnOrdinal:   c.columnOrdinal,
+			rowGroupOrdinal: c.rowGroupOrdinal,
+		}
+		if idx := c.columnIndex.Load(); idx != nil {
+			chunks[i].columnIndex.Store(idx)
+		}
+		if idx := c.offsetIndex.Load(); idx != nil {
+			chunks[i].offsetIndex.Store(idx)
+		}
+		if bf := c.bloomFilter.Load(); bf != nil {
+			chunks[i].bloomFilter.Store(bf.withReaderAt(file))
+		}
+		g.columns[i] = &chunks[i]
+	}
+}
 
 // Schema returns the schema of the row group.
 func (g *FileRowGroup) Schema() *Schema { return g.file.schema }
@@ -931,12 +1022,12 @@ func (g *FileRowGroup) Rows() Rows {
 func (g *FileRowGroup) chunkTransparentRowGroup() {}
 
 type fileSortingColumn struct {
-	column     *Column
+	path       []string
 	descending bool
 	nullsFirst bool
 }
 
-func (s *fileSortingColumn) Path() []string   { return s.column.Path() }
+func (s *fileSortingColumn) Path() []string   { return s.path }
 func (s *fileSortingColumn) Descending() bool { return s.descending }
 func (s *fileSortingColumn) NullsFirst() bool { return s.nullsFirst }
 func (s *fileSortingColumn) String() string {
@@ -1345,7 +1436,7 @@ func (c *FileColumnChunk) readBloomFilter(reader io.ReaderAt) (*FileBloomFilter,
 		sectionPos, _ := section.Seek(0, io.SeekCurrent)
 		dataOffset := offset + sectionPos - int64(rbuf.Buffered())
 		var err error
-		filter, err = newBloomFilter(reader, dataOffset, c.file.size, &header, c.file.compressionCodecs())
+		filter, err = newBloomFilter(reader, dataOffset, c.file.size, &header, c.file.compressionCodecs(), true)
 		if err != nil {
 			return nil, fmt.Errorf("reading bloom filter: %w", err)
 		}
