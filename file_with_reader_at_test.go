@@ -39,15 +39,22 @@ func (t *trackingReaderAt) ReadAt(p []byte, off int64) (int, error) {
 type countingKeyRetriever struct {
 	inner parquet.KeyRetriever
 	calls atomic.Int64
+	fail  atomic.Bool
 }
 
 func (c *countingKeyRetriever) FooterKey(meta []byte) ([]byte, error) {
 	c.calls.Add(1)
+	if c.fail.Load() {
+		return nil, errors.New("unexpected post-open FooterKey call")
+	}
 	return c.inner.FooterKey(meta)
 }
 
 func (c *countingKeyRetriever) ColumnKey(path []string, meta []byte) ([]byte, error) {
 	c.calls.Add(1)
+	if c.fail.Load() {
+		return nil, errors.New("unexpected post-open ColumnKey call")
+	}
 	return c.inner.ColumnKey(path, meta)
 }
 
@@ -358,36 +365,51 @@ func TestFileWithReaderAtEncrypted(t *testing.T) {
 
 			origReads, keyCallsBefore := orig.reads.Load(), keys.calls.Load()
 			orig.poisoned.Store(true)
+			keys.fail.Store(true)
 
-			f2 := f.WithReaderAt(newTrackingReaderAt(data))
+			fresh := newTrackingReaderAt(data)
+			f2 := f.WithReaderAt(fresh)
 			if _, _, err := f2.ReadPageIndex(); err != nil {
 				t.Fatalf("f2.ReadPageIndex: %v", err)
 			}
 
-			rg := f2.RowGroups()[0]
-			chunks := rg.ColumnChunks()
-			if n, err := copyPages(chunks[0].Pages()); err != nil || n != int64(len(want)) {
-				t.Fatalf("name pages = (%d, %v), want (%d, nil)", n, err, len(want))
-			}
-			if _, err := chunks[0].ColumnIndex(); err != nil {
-				t.Fatalf("name ColumnIndex: %v", err)
-			}
-			if _, err := chunks[0].OffsetIndex(); err != nil {
-				t.Fatalf("name OffsetIndex: %v", err)
-			}
-			if ok, err := chunks[0].BloomFilter().Check(parquet.ValueOf("alice")); err != nil || !ok {
-				t.Fatalf("name BloomFilter.Check(alice) = (%v, %v), want (true, nil)", ok, err)
-			}
-
-			if tc.wantMiss {
-				pages := chunks[1].Pages()
-				_, err := pages.ReadPage()
-				pages.Close()
-				if !errors.Is(err, parquet.ErrKeyNotFound) {
-					t.Fatalf("value ReadPage err = %v, want ErrKeyNotFound", err)
+			r := parquet.NewReader(f2)
+			defer r.Close()
+			for _, src := range []struct {
+				name string
+				rgs  []parquet.RowGroup
+			}{
+				{name: "File.RowGroups", rgs: f2.RowGroups()},
+				{name: "Reader.File.RowGroups", rgs: r.File().RowGroups()},
+			} {
+				if len(src.rgs) == 0 {
+					t.Fatalf("%s returned empty slice", src.name)
 				}
-			} else if got, err := readAllRowsFromRowGroup[encryptionTestRow](rg); err != nil || !reflect.DeepEqual(got, want) {
-				t.Fatalf("read rows = (%+v, %v), want (%+v, nil)", got, err, want)
+				rg := src.rgs[0]
+				chunks := rg.ColumnChunks()
+				if n, err := copyPages(chunks[0].Pages()); err != nil || n != int64(len(want)) {
+					t.Fatalf("%s: name pages = (%d, %v), want (%d, nil)", src.name, n, err, len(want))
+				}
+				if _, err := chunks[0].ColumnIndex(); err != nil {
+					t.Fatalf("%s: name ColumnIndex: %v", src.name, err)
+				}
+				if _, err := chunks[0].OffsetIndex(); err != nil {
+					t.Fatalf("%s: name OffsetIndex: %v", src.name, err)
+				}
+				if ok, err := chunks[0].BloomFilter().Check(parquet.ValueOf("alice")); err != nil || !ok {
+					t.Fatalf("%s: name BloomFilter.Check(alice) = (%v, %v), want (true, nil)", src.name, ok, err)
+				}
+
+				if tc.wantMiss {
+					pages := chunks[1].Pages()
+					_, err := pages.ReadPage()
+					pages.Close()
+					if !errors.Is(err, parquet.ErrKeyNotFound) {
+						t.Fatalf("%s: value ReadPage err = %v, want ErrKeyNotFound", src.name, err)
+					}
+				} else if got, err := readAllRowsFromRowGroup[encryptionTestRow](rg); err != nil || !reflect.DeepEqual(got, want) {
+					t.Fatalf("%s: read rows = (%+v, %v), want (%+v, nil)", src.name, got, err, want)
+				}
 			}
 
 			if keys.calls.Load() != keyCallsBefore {
@@ -395,6 +417,9 @@ func TestFileWithReaderAtEncrypted(t *testing.T) {
 			}
 			if orig.reads.Load() != origReads {
 				t.Fatalf("original reader received reads after WithReaderAt")
+			}
+			if fresh.reads.Load() == 0 {
+				t.Fatalf("expected reads on clone reader, got 0")
 			}
 		})
 	}
@@ -467,4 +492,66 @@ func TestFileWithReaderAtConcurrent(t *testing.T) {
 	if keys.calls.Load() != keyCallsBefore {
 		t.Fatalf("concurrent ReadPageIndex invoked KeyRetriever %d times, want 0", keys.calls.Load()-keyCallsBefore)
 	}
+}
+
+func TestFileWithReaderAtSingleRowGroupReaderFileViewConcurrent(t *testing.T) {
+	data, want := buildWithReaderAtTestFile(t, 1, parquet.BloomFilterCompression(&parquet.Gzip))
+	orig := newTrackingReaderAt(data)
+	f, err := parquet.OpenFile(orig, int64(len(data)), parquet.SkipPageIndex(true), parquet.SkipBloomFilters(true))
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+
+	checkLazyMeta := func(label string, rg parquet.RowGroup) {
+		for _, cc := range rg.ColumnChunks() {
+			if _, err := cc.ColumnIndex(); err != nil {
+				t.Errorf("%s ColumnIndex: %v", label, err)
+			}
+			if _, err := cc.OffsetIndex(); err != nil {
+				t.Errorf("%s OffsetIndex: %v", label, err)
+			}
+			if bf := cc.BloomFilter(); bf != nil {
+				if ok, err := bf.Check(parquet.ValueOf("a")); err != nil || !ok {
+					t.Errorf("%s BloomFilter.Check(a) = (%v, %v), want (true, nil)", label, ok, err)
+				}
+			}
+		}
+	}
+
+	const workers = 4
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(workers * 2)
+
+	for range workers {
+		go func() {
+			defer wg.Done()
+			<-start
+			checkLazyMeta("orig", f.RowGroups()[0])
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			fresh := newTrackingReaderAt(data)
+			clone := f.WithReaderAt(fresh)
+			r := parquet.NewReader(clone)
+			defer r.Close()
+			rgs := r.File().RowGroups()
+			if len(rgs) != 1 {
+				t.Errorf("NewReader(clone).File().RowGroups() len = %d, want 1", len(rgs))
+				return
+			}
+			got, err := readAllRowsFromRowGroup[withReaderAtRow](rgs[0])
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Errorf("clone FileView rows err=%v len=%d", err, len(got))
+			}
+			checkLazyMeta("clone FileView", rgs[0])
+			if fresh.reads.Load() == 0 {
+				t.Errorf("expected reads on clone reader, got 0")
+			}
+		}()
+	}
+
+	close(start)
+	wg.Wait()
 }

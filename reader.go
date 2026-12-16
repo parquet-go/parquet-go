@@ -726,7 +726,7 @@ func makeFileRowGroups(file *File, columns []*Column) ([]FileRowGroup, error) {
 
 	fileRowGroups := make([]FileRowGroup, len(rowGroups))
 	for i := range fileRowGroups {
-		if err := fileRowGroups[i].init(file, columns, &rowGroups[i]); err != nil {
+		if err := fileRowGroups[i].init(file, columns, &rowGroups[i], i); err != nil {
 			return nil, err
 		}
 	}
@@ -753,9 +753,10 @@ func validateRowGroupOrdinals(rowGroups []format.RowGroup) error {
 	// If all ordinals are zero, the writer omitted the optional Ordinal field
 	// (or there is a single row group at index 0).  Back-fill sequential values
 	// so callers — including AAD construction for encryption — can rely on
-	// rg.Ordinal == slice index.
+	// rg.Ordinal == slice index.  Skip index 0 (already 0) so post-open calls
+	// on a single-row-group file never write to shared metadata.
 	if allZero {
-		for i := range rowGroups {
+		for i := 1; i < len(rowGroups); i++ {
 			rowGroups[i].Ordinal = int16(i)
 		}
 		return nil
