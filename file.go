@@ -232,11 +232,12 @@ func OpenFile(r io.ReaderAt, size int64, options ...FileOption) (*File, error) {
 		return nil, ErrMissingRootColumn
 	}
 
-	// In plaintext-footer mode with encryption, column metadata is stored as
-	// EncryptedColumnMetadata. Decrypt it into MetaData before reading the page
-	// index — column index/offset index offsets live in MetaData and would
-	// otherwise be zero, silently losing the page index for every encrypted
-	// plaintext-footer file.
+	// Plaintext-footer files store the full column metadata in
+	// EncryptedColumnMetadata. The plaintext MetaData is present but has no
+	// statistics. Files written before that layout stored only the encrypted
+	// blob, with MetaData empty. Decrypt the blob over MetaData before reading
+	// the page index: column index and offset index offsets live in MetaData,
+	// and on the old layout those offsets are zero until the blob is decoded.
 	if f.decryption != nil {
 		if err := f.decryptAllColumnMetadata(); err != nil {
 			return nil, err
