@@ -7,13 +7,17 @@ package parquet_test
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"math/rand"
+	"os"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/parquet-go/parquet-go"
+	"github.com/parquet-go/parquet-go/variant"
 )
 
 func BenchmarkColumnChunkScan(b *testing.B) {
@@ -114,11 +118,10 @@ func testColumnChunkScan[Row generator[Row]](t *testing.T) {
 		}
 
 		numPages := offsetIndex.NumPages()
-		dictSize := 0
 
 		allocPerRun := allocBytesPerRun(runs, func() {
 			// Iterate through all pages and return them to the pool.
-			// Value/offsetbuffers should be reused each run.
+			// Value/offset buffers should be reused each run.
 			pages := cc.Pages()
 			defer pages.Close()
 			for {
@@ -129,23 +132,15 @@ func testColumnChunkScan[Row generator[Row]](t *testing.T) {
 				if err != nil {
 					panic(err)
 				}
-				// This isn't accessible earlier through public interfaces,
-				// so for now we remember the last dictionary size here.
-				if dict := page.Dictionary(); dict != nil {
-					dictSize = int(dict.Size())
-				}
 				parquet.Release(page)
 			}
 		})
 
-		// Non-dictionary alloc averaged across runs and pages.
-		// For now, dictionary buffers are allocated fresh per row group
-		// and there is one per run in this test.
-		// The remaining alloc consists of format.PageHeader, bufferedPage, FilePages, etc.
+		// Remaining alloc consists of format.PageHeader, bufferedPage, FilePages, etc.
 		// Note: With Null[T] types for optional fields, PageHeader is slightly larger
 		// (~328 bytes) because it embeds values inline instead of using pointers,
 		// but this eliminates heap allocations during thrift decoding.
-		avgAllocPerPage := (allocPerRun - uint64(dictSize*runs)) / uint64(numPages)
+		avgAllocPerPage := allocPerRun / uint64(numPages)
 
 		// NaNCount adds 32 bytes to PageHeader through the two embedded statistics structs.
 		if int(avgAllocPerPage) > 1200 {
@@ -203,4 +198,169 @@ func allocBytesPerRun(runs int, f func()) (avg uint64) {
 
 	// Average the mallocs over the runs (not counting the warm-up).
 	return (memstats.TotalAlloc - start) / uint64(runs)
+}
+
+func TestDictionaryPoolReuseAllocs(t *testing.T) {
+	if os.Getenv("PARQUETGODEBUG") != "" {
+		t.Skip("buffer pool reuse checks require PARQUETGODEBUG unset")
+	}
+
+	const (
+		cardinality = 512
+		numRows     = 4096
+		runs        = 20
+	)
+
+	t.Run("NonEscapingReadPage", func(t *testing.T) {
+		type wideDictRow struct {
+			Str string `parquet:"str,dict"`
+			I64 int64  `parquet:"i64,dict"`
+		}
+		rows := make([]wideDictRow, numRows)
+		pad := strings.Repeat("x", 120)
+		for i := range rows {
+			k := i % cardinality
+			rows[i] = wideDictRow{Str: fmt.Sprintf("%s-%04d", pad, k), I64: int64(100000 + k)}
+		}
+		f := openParquet(t, writeParquet(t, rows, parquet.Compression(&parquet.Zstd)))
+		for colIdx, col := range f.Metadata().RowGroups[0].Columns {
+			if col.MetaData.DictionaryPageOffset == 0 {
+				t.Fatalf("col %d expected dictionary page", colIdx)
+			}
+		}
+		for colIdx, cc := range f.RowGroups()[0].ColumnChunks() {
+			avg := allocBytesPerRun(runs, func() {
+				pages := cc.Pages()
+				for {
+					p, err := pages.ReadPage()
+					if err == io.EOF {
+						break
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					parquet.Release(p)
+				}
+				if err := pages.Close(); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if avg > 4096 {
+				t.Errorf("col %d avg alloc = %d B/run, want <= 4096", colIdx, avg)
+			}
+		}
+	})
+
+	t.Run("NumericGenericReader", func(t *testing.T) {
+		type numDictRow struct {
+			A int64   `parquet:"a,dict"`
+			B int64   `parquet:"b,dict"`
+			C float64 `parquet:"c,dict"`
+			D int32   `parquet:"d,dict"`
+		}
+		const numRGs = 8
+		rows := make([]numDictRow, numRGs*numRows)
+		for rg := range numRGs {
+			for i := range numRows {
+				k := i % cardinality
+				rows[rg*numRows+i] = numDictRow{
+					A: int64(rg*10000 + k),
+					B: int64(rg*20000 + k*7),
+					C: float64(rg*1000+k) * 0.5,
+					D: int32(rg*1000 + k*3),
+				}
+			}
+		}
+		f := openParquet(t, writeParquet(t, rows,
+			parquet.Compression(&parquet.Zstd),
+			parquet.MaxRowsPerRowGroup(numRows),
+		))
+		if len(f.RowGroups()) != numRGs {
+			t.Fatalf("row groups = %d, want %d", len(f.RowGroups()), numRGs)
+		}
+		for rgIdx, rg := range f.Metadata().RowGroups {
+			for colIdx, col := range rg.Columns {
+				if col.MetaData.DictionaryPageOffset == 0 {
+					t.Fatalf("rg %d col %d expected dictionary page", rgIdx, colIdx)
+				}
+			}
+		}
+		out := make([]numDictRow, 256)
+		// 8 row groups x 4 numeric dictionaries = ~115 KiB of dictionary buffers
+		// alone when unpooled (~199 KiB/run total); pooled reuse drops it to ~84 KiB/run.
+		avg := allocBytesPerRun(runs, func() {
+			r := parquet.NewGenericReader[numDictRow](f)
+			for {
+				_, err := r.Read(out)
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if avg > 120_000 {
+			t.Errorf("numeric GenericReader (%d row groups) avg alloc = %d B/run, want <= 120000", numRGs, avg)
+		}
+	})
+
+	t.Run("VariantReader", func(t *testing.T) {
+		pad := strings.Repeat("v", 120)
+		vals := make([]*variant.Value, numRows)
+		for i := range vals {
+			k := i % cardinality
+			v := variant.MakeObject([]variant.Field{
+				{Name: "s", Value: variant.String(fmt.Sprintf("%s-%04d", pad, k))},
+				{Name: "n", Value: variant.Int64(int64(k))},
+			})
+			vals[i] = &v
+		}
+		schema := parquet.Group{
+			"s": parquet.Encoded(parquet.String(), &parquet.RLEDictionary),
+			"n": parquet.Encoded(parquet.Int(64), &parquet.RLEDictionary),
+		}
+		f := openParquet(t, buildVariantFile(t, schema, vals))
+		dictCols := 0
+		for _, col := range f.Metadata().RowGroups[0].Columns {
+			if col.MetaData.DictionaryPageOffset > 0 {
+				dictCols++
+			}
+		}
+		if dictCols < 2 {
+			t.Fatalf("expected at least 2 dictionary-encoded columns, got %d", dictCols)
+		}
+		const numRGs = 16
+		rgs := make([]parquet.RowGroup, numRGs)
+		for i := range rgs {
+			rgs[i] = f.RowGroups()[0]
+		}
+		multi := parquet.MultiRowGroup(rgs...)
+		avg := allocBytesPerRun(5, func() {
+			r, err := parquet.NewVariantReader(multi, "var")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = r.Path("s")
+			_ = r.Path("n")
+			for {
+				_, err := r.Next(256)
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if avg > 400_000 {
+			t.Errorf("VariantReader (%d row groups) avg alloc = %d B/run, want <= 400000", numRGs, avg)
+		}
+	})
 }
