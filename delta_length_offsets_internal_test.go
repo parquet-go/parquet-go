@@ -47,10 +47,7 @@ func TestDeltaLengthPageOffsets(t *testing.T) {
 				t.Run("larger_header", func(t *testing.T) {
 					// The header count is not the allocation size. The page
 					// still exposes the values the payload decoded to.
-					header := int32(len(tc.values)) + 50
-					if header < 50 {
-						header = 50
-					}
+					header := max(int32(len(tc.values))+50, 50)
 					page, err := pageKind.read(t, payload, header)
 					if err != nil {
 						t.Fatal(err)
