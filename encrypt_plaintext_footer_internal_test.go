@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"reflect"
 	"testing"
 
 	"github.com/parquet-go/parquet-go/encoding/thrift"
 	"github.com/parquet-go/parquet-go/format"
+	geom "github.com/twpayne/go-geom"
 )
 
 // plaintextFooterColumnKeyConfig is the encrypted-footer column-key setup with
@@ -440,6 +443,7 @@ type plainFooterProbeMeta struct {
 	BloomFilterOffset     int64                                  `thrift:"14,optional"`
 	BloomFilterLength     int32                                  `thrift:"15,optional"`
 	SizeStatistics        format.SizeStatistics                  `thrift:"16,optional"`
+	GeospatialStatistics  *format.GeospatialStatistics           `thrift:"17,optional"`
 }
 
 func decodePlaintextFooterProbe(t *testing.T, data []byte) plainFooterProbe {
@@ -528,6 +532,9 @@ func assertPlaintextFooterChunk(t *testing.T, footer []byte, chunk plainFooterPr
 	if meta.EncodingStats != nil {
 		t.Errorf("row group %d column %s: plaintext encoding stats are set (%+v)", rowGroup, spec.path, meta.EncodingStats)
 	}
+	if meta.GeospatialStatistics != nil {
+		t.Errorf("row group %d column %s: plaintext geospatial statistics are set (%+v)", rowGroup, spec.path, meta.GeospatialStatistics)
+	}
 	if columnPathString(meta.PathInSchema) != spec.path || meta.Type != spec.typ {
 		t.Errorf("row group %d column %s: path=%v type=%v", rowGroup, spec.path, meta.PathInSchema, meta.Type)
 	}
@@ -552,7 +559,7 @@ func assertPlaintextFooterChunk(t *testing.T, footer []byte, chunk plainFooterPr
 		key = spec.key
 	}
 	full := decryptPlainColumnMetadata(t, chunk.EncryptedColumnMetadata, key, cfg.AadPrefix, cfg.FileIdentifier, rowGroup, column)
-	if err := sameColumnPayload(*restored, full, true); err != nil || restored.BloomFilterOffset != full.BloomFilterOffset || restored.DictionaryPageOffset != full.DictionaryPageOffset || restored.DataPageOffset != full.DataPageOffset {
+	if err := sameColumnPayload(*restored, full, true); err != nil || restored.BloomFilterOffset != full.BloomFilterOffset || restored.DictionaryPageOffset != full.DictionaryPageOffset || restored.DataPageOffset != full.DataPageOffset || !reflect.DeepEqual(restored.GeospatialStatistics, full.GeospatialStatistics) {
 		t.Errorf("row group %d column %s: reader metadata differs from sealed metadata: %v (bloom %d/%d dict %d/%d data %d/%d)",
 			rowGroup, spec.path, err, restored.BloomFilterOffset, full.BloomFilterOffset, restored.DictionaryPageOffset, full.DictionaryPageOffset, restored.DataPageOffset, full.DataPageOffset)
 	}
@@ -710,19 +717,30 @@ func TestPlaintextFooterViewOmitsZeroStatistics(t *testing.T) {
 			Encoding: format.Plain,
 			Count:    1,
 		}},
+		GeospatialStatistics: format.GeospatialStatistics{
+			BBox:            format.BoundingBox{XMin: 10, XMax: 30, YMin: 20, YMax: 40},
+			GeoSpatialTypes: thrift.Slice[int32]{1},
+		},
 	}
 	probe := decodeColumnMetaProbe(t, meta)
 	if probe.Statistics == nil || probe.Statistics.NullCount != 1 || len(probe.EncodingStats) != 1 {
 		t.Fatalf("non-zero statistics were omitted: %+v encoding stats %v", probe.Statistics, probe.EncodingStats)
 	}
+	if probe.GeospatialStatistics == nil || probe.GeospatialStatistics.BBox.XMin != 10 || probe.GeospatialStatistics.BBox.YMax != 40 {
+		t.Fatalf("non-zero geospatial statistics were omitted: %+v", probe.GeospatialStatistics)
+	}
 	meta.Statistics = format.Statistics{}
 	meta.EncodingStats = nil
+	meta.GeospatialStatistics = format.GeospatialStatistics{}
 	probe = decodeColumnMetaProbe(t, meta)
 	if probe.Statistics != nil {
 		t.Fatalf("zero statistics were written: %+v", probe.Statistics)
 	}
 	if probe.EncodingStats != nil {
 		t.Fatalf("nil encoding stats were written: %+v", probe.EncodingStats)
+	}
+	if probe.GeospatialStatistics != nil {
+		t.Fatalf("zero geospatial statistics were written: %+v", probe.GeospatialStatistics)
 	}
 	if probe.NumValues != 2 || probe.DataPageOffset != 4 {
 		t.Fatalf("offsets did not survive redaction: %+v", probe)
@@ -740,6 +758,262 @@ func decodeColumnMetaProbe(t *testing.T, meta plaintextFooterColumnMeta) plainFo
 		t.Fatal(err)
 	}
 	return probe
+}
+
+// geoPlainRow is a geometry column plus a footer-key id. Geom is optional so
+// an all-null group is distinct from a group that has coordinates.
+type geoPlainRow struct {
+	ID   int64  `parquet:"id"`
+	Geom geom.T `parquet:"geom,optional,geometry(OGC:CRS84)"`
+}
+
+func geoPoint(x, y float64) geom.T {
+	return geom.NewPointFlat(geom.XY, []float64{x, y})
+}
+
+type geoPlainKeys struct {
+	footer  []byte
+	columns map[string][]byte
+}
+
+func (k geoPlainKeys) FooterKey([]byte) ([]byte, error) { return k.footer, nil }
+
+func (k geoPlainKeys) ColumnKey(path []string, _ []byte) ([]byte, error) {
+	if key, ok := k.columns[columnPathString(path)]; ok {
+		return key, nil
+	}
+	return nil, fmt.Errorf("column key withheld for %s: %w", columnPathString(path), ErrKeyNotFound)
+}
+
+// TestPlaintextFooterRedactsGeospatialStatistics checks that a geometry
+// column's bounding box is not in the plaintext footer. The sealed metadata
+// still has it, and OpenFile restores it. Zero rows write no column chunk.
+// One row, many rows, nulls, a footer-key geometry column, and a deferred
+// bloom filter are covered.
+func TestPlaintextFooterRedactsGeospatialStatistics(t *testing.T) {
+	footerKey := bytes.Repeat([]byte{0x51}, 16)
+	geomKey := bytes.Repeat([]byte{0x52}, 16)
+	fileID := []byte{0xC0, 0x1A, 0xE7, 0xA1, 0xD0, 0xF0, 0x07, 0x03}
+	prefix := []byte("plain-geo")
+
+	cases := []struct {
+		name      string
+		columnKey bool
+		groups    [][]geoPlainRow
+		deferred  bool
+	}{
+		{name: "zero rows", columnKey: true},
+		{name: "empty slice", columnKey: true, groups: [][]geoPlainRow{{}}},
+		{name: "one point column key", columnKey: true, groups: [][]geoPlainRow{{{ID: 1, Geom: geoPoint(10, 20)}}}},
+		{name: "one point footer key", columnKey: false, groups: [][]geoPlainRow{{{ID: 1, Geom: geoPoint(10, 20)}}}},
+		{name: "one null", columnKey: true, groups: [][]geoPlainRow{{{ID: 1}}}},
+		{
+			name:      "many groups column key deferred bloom",
+			columnKey: true,
+			deferred:  true,
+			groups: [][]geoPlainRow{
+				{{ID: 1, Geom: geoPoint(10, 20)}, {ID: 2, Geom: geoPoint(30, 40)}},
+				{{ID: 3}, {ID: 4, Geom: geoPoint(-5, 7)}},
+			},
+		},
+		{
+			name:      "many footer key",
+			columnKey: false,
+			groups: [][]geoPlainRow{
+				{{ID: 1, Geom: geoPoint(1, 2)}, {ID: 2, Geom: geoPoint(3, 4)}, {ID: 3, Geom: geoPoint(8, 9)}},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &EncryptionConfig{
+				FooterKey:       footerKey,
+				EncryptedFooter: false,
+				FileIdentifier:  fileID,
+				AadPrefix:       prefix,
+			}
+			keys := geoPlainKeys{footer: footerKey}
+			if tc.columnKey {
+				cfg.ColumnKeys = map[string][]byte{"geom": geomKey}
+				keys.columns = cfg.ColumnKeys
+			}
+			var buf bytes.Buffer
+			opts := []WriterOption{WithEncryption(cfg)}
+			if tc.deferred {
+				opts = append(opts,
+					BloomFilters(SplitBlockFilter(10, "id"), SplitBlockFilter(10, "geom")),
+					DeferBloomFiltersWithBuffers(NewBufferPool()),
+				)
+			}
+			w := NewGenericWriter[geoPlainRow](&buf, opts...)
+			for i, rows := range tc.groups {
+				if _, err := w.Write(rows); err != nil {
+					t.Fatal(err)
+				}
+				if i+1 < len(tc.groups) {
+					if err := w.Flush(); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			data := buf.Bytes()
+			assertGeoPlainFooter(t, data, cfg, keys, tc.groups)
+		})
+	}
+}
+
+func assertGeoPlainFooter(t *testing.T, data []byte, cfg *EncryptionConfig, keys geoPlainKeys, groups [][]geoPlainRow) {
+	t.Helper()
+	f, err := OpenFile(bytes.NewReader(data), int64(len(data)), WithDecryption(keys))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	var want []geoPlainRow
+	var nonEmpty [][]geoPlainRow
+	for _, g := range groups {
+		if len(g) == 0 {
+			continue
+		}
+		nonEmpty = append(nonEmpty, g)
+		want = append(want, g...)
+	}
+	if f.NumRows() != int64(len(want)) {
+		t.Fatalf("rows = %d, want %d", f.NumRows(), len(want))
+	}
+	got := readGeoPlainRows(t, f)
+	if len(got) != len(want) {
+		t.Fatalf("read %d rows, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i].ID != want[i].ID || !sameGeo(got[i].Geom, want[i].Geom) {
+			t.Fatalf("row %d = {id:%d geom:%v}, want {id:%d geom:%v}", i, got[i].ID, got[i].Geom, want[i].ID, want[i].Geom)
+		}
+	}
+	probe := decodePlaintextFooterProbe(t, data)
+	if len(probe.RowGroups) != len(nonEmpty) {
+		t.Fatalf("row groups = %d, want %d", len(probe.RowGroups), len(nonEmpty))
+	}
+	plain, _ := plaintextFooterAndSignature(t, data)
+	redacted := append([]byte(nil), plain...)
+	for i, rg := range probe.RowGroups {
+		if len(rg.Columns) != 2 {
+			t.Fatalf("row group %d columns = %d", i, len(rg.Columns))
+		}
+		for j, column := range rg.Columns {
+			redacted = bytes.ReplaceAll(redacted, column.EncryptedColumnMetadata, nil)
+			if column.MetaData == nil {
+				t.Fatalf("row group %d column %d: meta_data is unset", i, j)
+			}
+			if column.MetaData.GeospatialStatistics != nil || column.MetaData.Statistics != nil {
+				t.Errorf("row group %d column %d: plaintext sensitive stats geo=%+v stats=%+v", i, j, column.MetaData.GeospatialStatistics, column.MetaData.Statistics)
+			}
+			key := cfg.FooterKey
+			if _, ok := column.CryptoMetadata.Value.(*format.EncryptionWithColumnKey); ok {
+				key = cfg.ColumnKeys["geom"]
+			}
+			full := decryptPlainColumnMetadata(t, column.EncryptedColumnMetadata, key, cfg.AadPrefix, cfg.FileIdentifier, int16(i), int16(j))
+			restored := f.Metadata().RowGroups[i].Columns[j].MetaData
+			if !reflect.DeepEqual(restored.GeospatialStatistics, full.GeospatialStatistics) {
+				t.Errorf("row group %d column %d: reader geospatial %+v, sealed %+v", i, j, restored.GeospatialStatistics, full.GeospatialStatistics)
+			}
+			if j != 1 {
+				continue
+			}
+			bbox := bboxOf(nonEmpty[i])
+			gotBox := full.GeospatialStatistics.BBox
+			if bbox == nil {
+				if gotBox.XMin != 0 || gotBox.XMax != 0 || gotBox.YMin != 0 || gotBox.YMax != 0 || len(full.GeospatialStatistics.GeoSpatialTypes) != 0 {
+					t.Errorf("row group %d all-null geometry sealed bbox %+v types %v", i, gotBox, full.GeospatialStatistics.GeoSpatialTypes)
+				}
+				continue
+			}
+			if gotBox.XMin != bbox[0] || gotBox.XMax != bbox[1] || gotBox.YMin != bbox[2] || gotBox.YMax != bbox[3] {
+				t.Errorf("row group %d sealed bbox %+v, want %v", i, gotBox, bbox)
+			}
+			if len(full.GeospatialStatistics.GeoSpatialTypes) != 1 || full.GeospatialStatistics.GeoSpatialTypes[0] != 1 {
+				t.Errorf("row group %d geospatial types %v, want [1]", i, full.GeospatialStatistics.GeoSpatialTypes)
+			}
+		}
+	}
+	for _, rows := range nonEmpty {
+		for _, row := range rows {
+			if row.Geom == nil {
+				continue
+			}
+			for _, coord := range row.Geom.FlatCoords() {
+				var le [8]byte
+				binary.LittleEndian.PutUint64(le[:], math.Float64bits(coord))
+				if bytes.Contains(redacted, le[:]) {
+					t.Errorf("plaintext footer contains coordinate %v", coord)
+				}
+			}
+		}
+	}
+}
+
+func bboxOf(rows []geoPlainRow) *[4]float64 {
+	var box [4]float64
+	seen := false
+	for _, row := range rows {
+		if row.Geom == nil {
+			continue
+		}
+		coords := row.Geom.FlatCoords()
+		for i := 0; i+1 < len(coords); i += 2 {
+			x, y := coords[i], coords[i+1]
+			if !seen {
+				box = [4]float64{x, x, y, y}
+				seen = true
+				continue
+			}
+			if x < box[0] {
+				box[0] = x
+			}
+			if x > box[1] {
+				box[1] = x
+			}
+			if y < box[2] {
+				box[2] = y
+			}
+			if y > box[3] {
+				box[3] = y
+			}
+		}
+	}
+	if !seen {
+		return nil
+	}
+	return &box
+}
+
+func sameGeo(a, b geom.T) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.Layout() == b.Layout() && reflect.DeepEqual(a.FlatCoords(), b.FlatCoords())
+}
+
+func readGeoPlainRows(t *testing.T, f *File) []geoPlainRow {
+	t.Helper()
+	r := NewGenericReader[geoPlainRow](f)
+	defer r.Close()
+	var out []geoPlainRow
+	buf := make([]geoPlainRow, 4)
+	for {
+		n, err := r.Read(buf)
+		for _, row := range buf[:n] {
+			out = append(out, row)
+		}
+		if errors.Is(err, io.EOF) {
+			return out
+		}
+		if err != nil {
+			t.Fatalf("read rows: %v", err)
+		}
+	}
 }
 
 func decryptPlainColumnMetadata(t *testing.T, blob, key, prefix, fileID []byte, rowGroup, column int16) format.ColumnMetaData {

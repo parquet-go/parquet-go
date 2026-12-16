@@ -1517,8 +1517,10 @@ func (w *writer) writeDeferredBloomFilters() error {
 // Encryption.md section 5.4: an encrypted footer keeps meta_data for columns
 // that use the footer key, and leaves it unset for columns that have their
 // own key. Section 5.5: a plaintext footer sets meta_data on every column and
-// strips statistics (and, matching parquet-mr and arrow, encoding stats) from
-// columns whose data is encrypted. Section 5.3: those columns also carry the
+// strips statistics, encoding stats, and geospatial statistics from columns
+// whose data is encrypted. parquet-mr and arrow omit the first two.
+// GeospatialStatistics is bounds on the values, so it is stripped as well.
+// Section 5.3: those columns also carry the
 // full ColumnMetaData in encrypted_column_metadata. A plaintext footer is not
 // encrypted, so this includes columns that use the footer key.
 type columnMetadataLayout uint8
@@ -2180,10 +2182,12 @@ func (w *writer) writeRowGroup(rg *ConcurrentRowGroupWriter, rowGroupSchema *Sch
 		case columnMetaRedacted:
 			// Detach slices the column writer will reuse, then drop the fields
 			// Encryption.md section 5.5 strips from the plaintext footer.
-			// parquet-mr and arrow also omit encoding stats.
+			// parquet-mr and arrow also omit encoding stats. Geospatial
+			// statistics are a bounding box, so they are omitted too.
 			meta := cloneColumnMetaData(c.MetaData)
 			meta.Statistics = format.Statistics{}
 			meta.EncodingStats = nil
+			meta.GeospatialStatistics = format.GeospatialStatistics{}
 			c.MetaData = meta
 			continue
 		}
