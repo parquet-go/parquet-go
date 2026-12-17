@@ -483,6 +483,33 @@ func (r *Reader) Read(row any) error {
 		}
 	}
 
+	if r.read.pooled {
+		return r.readPooled(row)
+	}
+
+	if err := r.read.SeekToRow(r.rowIndex); err != nil {
+		if errors.Is(err, io.ErrClosedPipe) {
+			return io.EOF
+		}
+		return fmt.Errorf("seeking reader to row %d: %w", r.rowIndex, err)
+	}
+
+	if cap(r.rowbuf) == 0 {
+		r.rowbuf = make([]Row, 1)
+	} else {
+		r.rowbuf = r.rowbuf[:1]
+	}
+
+	n, err := r.read.ReadRows(r.rowbuf[:])
+	if n == 0 {
+		return err
+	}
+
+	r.rowIndex++
+	return r.read.schema.Reconstruct(row, r.rowbuf[0])
+}
+
+func (r *Reader) readPooled(row any) error {
 	if r.read.deferred != nil && r.rowIndex != r.read.rowIndex {
 		clearPooledRows(r.rowbuf)
 	}

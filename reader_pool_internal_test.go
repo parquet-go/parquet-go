@@ -581,3 +581,72 @@ func TestExternalSharedRowsNotPooled(t *testing.T) {
 		t.Fatalf("Reader.ReadRows row corrupted after schema switch on shared Rows: got %q, want %q", got, wantRaw)
 	}
 }
+
+func TestReaderFirstRowPooledCleanup(t *testing.T) {
+	type repRow struct {
+		Tags []string `parquet:"tags,plain"`
+	}
+
+	tags := make([]string, 32)
+	for i := range tags {
+		tags[i] = fmt.Sprintf("tag-%02d-%s", i, strings.Repeat("x", 32))
+	}
+
+	var buf bytes.Buffer
+	if err := Write(&buf, []repRow{{Tags: tags}}, PageBufferSize(128)); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	f, err := OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+
+	// Row 0 spans multiple pages, so page 0 is deferred during the first Read
+	// call even though r.read.deferred starts nil before rows are opened.
+	r := NewReader(f)
+	defer r.Close()
+	if !r.read.pooled || r.read.deferred != nil {
+		t.Fatalf("unexpected initial state: pooled=%v deferred=%v", r.read.pooled, r.read.deferred != nil)
+	}
+	var got repRow
+	if err := r.Read(&got); err != nil {
+		t.Fatalf("Read(0): %v", err)
+	}
+	if r.read.deferred == nil || len(*r.read.deferred) != 0 {
+		t.Fatalf("expected deferred pages released after row 0, deferred=%v", r.read.deferred)
+	}
+	if len(r.rowbuf[0]) != 0 {
+		t.Fatalf("expected rowbuf cleared after row 0 deferred release, got len=%d", len(r.rowbuf[0]))
+	}
+	if len(got.Tags) != len(tags) || got.Tags[0] != tags[0] || got.Tags[len(tags)-1] != tags[len(tags)-1] {
+		t.Fatalf("unexpected row 0 tags: len=%d", len(got.Tags))
+	}
+
+	// A Reconstruct error on row 0 must also clear r.rowbuf.
+	type badJSONWriteRow struct {
+		Doc string `parquet:"doc,json,plain"`
+	}
+	type badJSONReadRow struct {
+		Doc map[string]any `parquet:"doc,json"`
+	}
+	var badBuf bytes.Buffer
+	if err := Write(&badBuf, []badJSONWriteRow{{Doc: "{not-json"}}); err != nil {
+		t.Fatalf("Write bad json: %v", err)
+	}
+	badFile, err := OpenFile(bytes.NewReader(badBuf.Bytes()), int64(badBuf.Len()))
+	if err != nil {
+		t.Fatalf("OpenFile bad json: %v", err)
+	}
+	r2 := NewReader(badFile)
+	defer r2.Close()
+	var bad badJSONReadRow
+	if err := r2.Read(&bad); err == nil {
+		t.Fatalf("expected Reconstruct error on row 0")
+	}
+	if len(r2.rowbuf) > 0 && len(r2.rowbuf[0]) != 0 {
+		t.Fatalf("expected rowbuf cleared after row 0 Reconstruct error, got len=%d", len(r2.rowbuf[0]))
+	}
+	if r2.read.deferred != nil && len(*r2.read.deferred) != 0 {
+		t.Fatalf("expected deferred pages released after row 0 error, got %d", len(*r2.read.deferred))
+	}
+}
