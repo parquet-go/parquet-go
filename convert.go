@@ -1884,6 +1884,12 @@ func (c *convertedRows) setPooled(pooled bool) *[]Page {
 	return nil
 }
 
+func (c *convertedRows) releaseDeferred() {
+	if c.pooledRows != nil {
+		c.pooledRows.releaseDeferred()
+	}
+}
+
 func canPoolConversion(conv Conversion) bool {
 	switch conv.(type) {
 	case *conversion, identity:

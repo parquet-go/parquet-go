@@ -245,25 +245,22 @@ func (r *rowGroupRows) clear() {
 }
 
 func (r *rowGroupRows) Reset() {
+	r.clear()
 	for i := range r.columns {
 		r.columns[i].reader.Reset()
 	}
 	releaseDeferredPages(r.deferred)
-	r.clear()
 }
 
 func (r *rowGroupRows) Close() error {
 	var errs []error
+	r.clear()
 	for i := range r.columns {
-		c := &r.columns[i]
-		c.offset = 0
-		c.length = 0
-		if err := c.reader.Close(); err != nil {
+		if err := r.columns[i].reader.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	releaseDeferredPages(r.deferred)
-	r.clear()
 	r.closed = true
 	return errors.Join(errs...)
 }
@@ -273,7 +270,7 @@ func (r *rowGroupRows) SeekToRow(rowIndex int64) error {
 		return io.ErrClosedPipe
 	}
 	if rowIndex != r.rowIndex {
-		releaseDeferredPages(r.deferred)
+		r.releaseDeferred()
 		for i := range r.columns {
 			if err := r.columns[i].reader.SeekToRow(rowIndex); err != nil {
 				return err
@@ -292,6 +289,7 @@ func (r *rowGroupRows) SeekToRow(rowIndex int64) error {
 // until the caller finishes copying values out of the returned rows.
 type pooledRows interface {
 	setPooled(bool) *[]Page
+	releaseDeferred()
 }
 
 func (r *rowGroupRows) setPooled(pooled bool) *[]Page {
@@ -307,7 +305,7 @@ func (r *rowGroupRows) setPooled(pooled bool) *[]Page {
 		}
 		deferred = r.deferred
 	} else {
-		releaseDeferredPages(r.deferred)
+		r.releaseDeferred()
 	}
 	for i := range r.columns {
 		c := &r.columns[i].reader
@@ -320,6 +318,22 @@ func (r *rowGroupRows) setPooled(pooled bool) *[]Page {
 		}
 	}
 	return deferred
+}
+
+func (r *rowGroupRows) releaseDeferred() {
+	if r.deferred == nil || len(*r.deferred) == 0 {
+		return
+	}
+	for i := range r.columns {
+		c := &r.columns[i]
+		if !c.reader.detach {
+			continue
+		}
+		b := r.buffer(i)
+		clear(b[:c.offset])
+		clear(b[c.length:])
+	}
+	releaseDeferredPages(r.deferred)
 }
 
 func releaseDeferredPages(deferred *[]Page) {
@@ -367,19 +381,12 @@ readColumnValues:
 
 			for {
 				if c.offset == c.length {
-					prevLength := c.length
 					n, err := c.reader.ReadValues(b)
 					c.offset = 0
 					c.length = int32(n)
-					if c.length < prevLength {
-						clear(b[c.length:prevLength])
-					}
 
 					if n == 0 {
 						if err == io.EOF {
-							if columnIndex == 0 {
-								clearRows(rows[rowCount:])
-							}
 							// The column has no values left: the slots
 							// after this one cannot be filled, so move on
 							// to the next column instead of asking the

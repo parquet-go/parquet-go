@@ -8,22 +8,29 @@ import (
 	"testing"
 )
 
-func TestRowGroupRowsClearsStaleTailSlotsOnShortRefill(t *testing.T) {
+func TestRowGroupRowsReleaseDeferredClearsStaleBufferSlots(t *testing.T) {
 	type row struct {
 		S string `parquet:"s,plain"`
 	}
 
-	// Write enough rows for a full defaultValueBufferSize (170) refill followed
-	// by a short refill (11 rows) and then EOF (0 rows).
+	// Write enough rows to cross a page boundary and leave both consumed
+	// prefix slots and an unused tail after a short refill.
 	const totalRows = defaultValueBufferSize + 11
 	rows := make([]row, totalRows)
 	for i := range rows {
-		rows[i] = row{S: fmt.Sprintf("val-%04d", i)}
+		rows[i] = row{S: fmt.Sprintf("val-%04d-%s", i, strings.Repeat("x", 32))}
 	}
 
 	var buf bytes.Buffer
-	if err := Write(&buf, rows); err != nil {
-		t.Fatalf("Write: %v", err)
+	w := NewGenericWriter[row](&buf, PageBufferSize(defaultValueBufferSize*41))
+	if _, err := w.Write(rows[:defaultValueBufferSize]); err != nil {
+		t.Fatalf("Write page 1: %v", err)
+	}
+	if _, err := w.Write(rows[defaultValueBufferSize:]); err != nil {
+		t.Fatalf("Write page 2: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
 	f, err := OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
 	if err != nil {
@@ -32,39 +39,181 @@ func TestRowGroupRowsClearsStaleTailSlotsOnShortRefill(t *testing.T) {
 
 	rr := f.RowGroups()[0].Rows().(*rowGroupRows)
 	defer rr.Close()
+	deferred := rr.setPooled(true)
 
-	// Consume the first full buffer.
+	// Consume the first full buffer (entire page 1).
 	out := make([]Row, defaultValueBufferSize)
 	n, err := rr.ReadRows(out)
 	if err != nil || n != defaultValueBufferSize {
 		t.Fatalf("first ReadRows: n=%d err=%v", n, err)
 	}
 
-	// Trigger the short refill (11 rows) by reading 5 rows.
+	// Reading 5 more rows finishes page 1 (deferring it) and refills 11 rows from page 2,
+	// leaving stale page-1 values in slots [11:170].
 	n, err = rr.ReadRows(out[:5])
 	if err != nil || n != 5 {
 		t.Fatalf("second ReadRows: n=%d err=%v", n, err)
 	}
+	if len(*deferred) == 0 {
+		t.Fatalf("expected at least one deferred page before releaseDeferred")
+	}
 	colBuf := rr.buffer(0)
-	if rr.columns[0].length != 11 {
-		t.Fatalf("expected short refill length=11, got %d", rr.columns[0].length)
+	if rr.columns[0].offset != 5 || rr.columns[0].length != 11 {
+		t.Fatalf("expected offset=5 length=11, got offset=%d length=%d", rr.columns[0].offset, rr.columns[0].length)
+	}
+	if colBuf[11] == (Value{}) {
+		t.Fatalf("expected stale page-1 Value at slot 11 before releaseDeferred")
+	}
+	rr.releaseDeferred()
+	if len(*deferred) != 0 {
+		t.Fatalf("expected deferred queue empty after releaseDeferred, got %d", len(*deferred))
+	}
+
+	for i := 0; i < 5; i++ {
+		if colBuf[i] != (Value{}) {
+			t.Fatalf("stale consumed Value left at slot %d after releaseDeferred: %#v", i, colBuf[i])
+		}
+	}
+	for i := 5; i < 11; i++ {
+		if colBuf[i] == (Value{}) {
+			t.Fatalf("unread Value at slot %d was unexpectedly cleared", i)
+		}
 	}
 	for i := 11; i < len(colBuf); i++ {
 		if colBuf[i] != (Value{}) {
-			t.Fatalf("stale Value left at slot %d after short refill: %#v", i, colBuf[i])
+			t.Fatalf("stale tail Value left at slot %d after releaseDeferred: %#v", i, colBuf[i])
 		}
 	}
 
-	// Drain remaining 6 rows and hit EOF; all buffer slots must be cleared.
+	// Remaining 6 rows still read accurately; releasing the final deferred page clears the buffer.
 	n, err = rr.ReadRows(out[:10])
 	if err != io.EOF || n != 6 {
 		t.Fatalf("EOF ReadRows: n=%d err=%v", n, err)
 	}
-	for i := range colBuf {
-		if colBuf[i] != (Value{}) {
-			t.Fatalf("stale Value left at slot %d after EOF: %#v", i, colBuf[i])
+	for i := range n {
+		got := out[i][0].String()
+		want := rows[defaultValueBufferSize+5+i].S
+		if got != want {
+			t.Fatalf("remaining row %d = %q, want %q", i, got, want)
 		}
 	}
+	rr.releaseDeferred()
+	if len(*deferred) != 0 {
+		t.Fatalf("expected deferred queue empty after final releaseDeferred, got %d", len(*deferred))
+	}
+	for i := range colBuf {
+		if colBuf[i] != (Value{}) {
+			t.Fatalf("stale Value left at slot %d after final releaseDeferred: %#v", i, colBuf[i])
+		}
+	}
+}
+
+func TestPooledRowBufClearsCapacityTail(t *testing.T) {
+	assertRowBufCleared := func(t *testing.T, rowbuf []Row) {
+		t.Helper()
+		for i, r := range rowbuf {
+			full := r[:cap(r)]
+			for j, v := range full {
+				if v != (Value{}) {
+					t.Fatalf("stale Value in rowbuf[%d][%d] (len=%d cap=%d): %#v", i, j, len(r), cap(r), v)
+				}
+			}
+		}
+	}
+
+	t.Run("ClassicReaderShrinkingRepeatedRow", func(t *testing.T) {
+		type repRow struct {
+			Items []string `parquet:"items,plain"`
+		}
+		var buf bytes.Buffer
+		w := NewGenericWriter[repRow](&buf, PageBufferSize(4096))
+		longItems := make([]string, 8)
+		for i := range longItems {
+			longItems[i] = fmt.Sprintf("long-%d-%s", i, strings.Repeat("a", 24))
+		}
+		// Keep both rows on the same page so first Read leaves r.rowbuf[0]
+		// un-cleared at len=8, second Read shrinks it to len=1 with stale
+		// values in [1:8], and EOF triggers finishPooledRow.
+		if _, err := w.Write([]repRow{{Items: longItems}, {Items: []string{"short"}}}); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		r := NewReader(bytes.NewReader(buf.Bytes()))
+		defer r.Close()
+
+		var first, second, third repRow
+		if err := r.Read(&first); err != nil {
+			t.Fatalf("first Read: %v", err)
+		}
+		if err := r.Read(&second); err != nil {
+			t.Fatalf("second Read: %v", err)
+		}
+		if len(second.Items) != 1 || second.Items[0] != "short" {
+			t.Fatalf("second = %#v, want [short]", second)
+		}
+		if err := r.Read(&third); err != io.EOF {
+			t.Fatalf("third Read: err=%v, want io.EOF", err)
+		}
+		if cap(r.rowbuf[0]) < len(longItems) {
+			t.Fatalf("expected rowbuf[0] cap >= %d, got %d", len(longItems), cap(r.rowbuf[0]))
+		}
+		assertRowBufCleared(t, r.rowbuf)
+	})
+
+	t.Run("GenericConvertedShrinkingRow", func(t *testing.T) {
+		// Shredded variant with 2 typed string fields has 4 leaf columns
+		// (metadata, value, typed_value.x, typed_value.y) and converts down
+		// to a 2-column unshredded variant within a single ReadRows call.
+		shredded, err := ShreddedVariant(Group{
+			"x": String(),
+			"y": String(),
+		})
+		if err != nil {
+			t.Fatalf("ShreddedVariant: %v", err)
+		}
+		srcSchema := NewSchema("src", Group{"v": shredded})
+		type dstRow struct {
+			V any `parquet:"v,variant"`
+		}
+		var buf bytes.Buffer
+		w := NewGenericWriter[any](&buf, srcSchema)
+		if _, err := w.Write([]any{
+			map[string]any{"v": map[string]any{"x": "alpha", "y": "beta"}},
+		}); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		r := NewGenericReader[dstRow](bytes.NewReader(buf.Bytes()))
+		defer r.Close()
+
+		dst := make([]dstRow, 1)
+		n, err := r.Read(dst)
+		if (err != nil && err != io.EOF) || n != 1 {
+			t.Fatalf("Read: n=%d err=%v", n, err)
+		}
+		if cap(r.base.rowbuf[0]) < 4 {
+			t.Fatalf("expected converted rowbuf[0] cap >= 4, got %d", cap(r.base.rowbuf[0]))
+		}
+		assertRowBufCleared(t, r.base.rowbuf)
+	})
+
+	t.Run("NonPooledRowBufPreservesExternalCapacityTail", func(t *testing.T) {
+		slab := []Value{ByteArrayValue([]byte("row0")), ByteArrayValue([]byte("row1"))}
+		r := &Reader{rowbuf: []Row{slab[:1]}}
+		r.Reset()
+		if slab[0] != (Value{}) {
+			t.Fatalf("expected slab[0] cleared, got %#v", slab[0])
+		}
+		if slab[1].String() != "row1" {
+			t.Fatalf("non-pooled clearRowBuf clobbered external capacity tail: %#v", slab[1])
+		}
+	})
 }
 
 type testCustomType struct{ Type }
@@ -131,6 +280,13 @@ func TestNodeCopiesAssignedValues(t *testing.T) {
 	})
 	if canPoolReader(scalarOnly, nil) {
 		t.Fatalf("expected scalar-only schema to skip pooled reads")
+	}
+	fixedOnly := NewSchema("fixed_only", Group{
+		"f": Leaf(FixedLenByteArrayType(8)),
+		"u": UUID(),
+	})
+	if canPoolReader(fixedOnly, nil) {
+		t.Fatalf("expected FixedLenByteArray-only schema to skip pooled reads")
 	}
 	if !canPoolReader(builtIn, nil) {
 		t.Fatalf("expected built-in byte-array schema to enable pooled reads")

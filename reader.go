@@ -244,10 +244,8 @@ func (r *GenericReader[T]) readRowsPooled(rows []T) (int, error) {
 				}
 			}
 		}
-		if err != nil {
-			clearRows(batch)
-		}
-		releaseDeferredPages(r.base.file.deferred)
+		clearPooledRows(batch)
+		r.base.file.releaseDeferred()
 		nTotal += n
 		if n == 0 || nTotal == nRequest || err != nil {
 			break
@@ -463,10 +461,10 @@ func sizeOf(r io.ReaderAt) (int64, error) {
 
 // Reset repositions the reader at the beginning of the underlying parquet file.
 func (r *Reader) Reset() {
+	r.clearRowBuf()
 	r.file.Reset()
 	r.read.Reset()
 	r.rowIndex = 0
-	clearRows(r.rowbuf)
 }
 
 // Read reads the next row from r. The type of the row must match the schema
@@ -485,6 +483,9 @@ func (r *Reader) Read(row any) error {
 		}
 	}
 
+	if r.read.deferred != nil && r.rowIndex != r.read.rowIndex {
+		clearPooledRows(r.rowbuf)
+	}
 	if err := r.read.SeekToRow(r.rowIndex); err != nil {
 		if r.read.deferred != nil {
 			r.finishPooledRow()
@@ -521,12 +522,28 @@ func (r *Reader) Read(row any) error {
 }
 
 func (r *Reader) finishPooledRow() {
-	clearRows(r.rowbuf)
-	releaseDeferredPages(r.read.deferred)
+	clearPooledRows(r.rowbuf)
+	r.read.releaseDeferred()
+}
+
+func clearPooledRows(rows []Row) {
+	for i, values := range rows {
+		clear(values[:cap(values)])
+		rows[i] = values[:0]
+	}
+}
+
+func (r *Reader) clearRowBuf() {
+	if r.file.pooled || r.read.pooled {
+		clearPooledRows(r.rowbuf)
+	} else {
+		clearRows(r.rowbuf)
+	}
 }
 
 func (r *Reader) updateReadSchema(rowType reflect.Type) error {
 	schema := schemaOf(rowType)
+	r.clearRowBuf()
 
 	if EqualNodes(schema, r.file.schema) {
 		r.read.init(schema, r.file.rowGroup)
@@ -538,7 +555,6 @@ func (r *Reader) updateReadSchema(rowType reflect.Type) error {
 		r.read.init(schema, ConvertRowGroup(r.file.rowGroup, conv))
 	}
 
-	clearRows(r.rowbuf)
 	r.seen = rowType
 	pooled := canPoolRowGroup(r.file.rowGroup) && canPoolReader(r.read.schema, r.read.rowGroup)
 	if r.read.pooled != pooled {
@@ -593,6 +609,7 @@ func (r *Reader) SeekToRow(rowIndex int64) error {
 	if r.openErr != nil {
 		return r.openErr
 	}
+	r.clearRowBuf()
 	if err := r.file.SeekToRow(rowIndex); err != nil {
 		return err
 	}
@@ -602,7 +619,7 @@ func (r *Reader) SeekToRow(rowIndex int64) error {
 
 // Close closes the reader, preventing more rows from being read.
 func (r *Reader) Close() error {
-	clearRows(r.rowbuf)
+	r.clearRowBuf()
 	if err := r.read.Close(); err != nil {
 		return err
 	}
@@ -662,6 +679,15 @@ func (r *reader) setPooled(pooled bool) {
 		r.deferred = pr.setPooled(pooled)
 	} else {
 		r.deferred = nil
+	}
+}
+
+func (r *reader) releaseDeferred() {
+	if r.deferred == nil || len(*r.deferred) == 0 {
+		return
+	}
+	if pr, ok := r.rows.(pooledRows); ok {
+		pr.releaseDeferred()
 	}
 }
 
@@ -741,7 +767,7 @@ func nodePoolInfo(node Node) (copies, hasBytes bool) {
 			return false, false
 		}
 		kind := t.Kind()
-		return true, kind == ByteArray || kind == FixedLenByteArray
+		return true, kind == ByteArray
 	}
 	for _, field := range node.Fields() {
 		fc, fb := nodePoolInfo(field)
