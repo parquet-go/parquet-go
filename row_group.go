@@ -240,6 +240,7 @@ func (r *rowGroupRows) clear() {
 	for i := range r.columns {
 		r.columns[i].offset = 0
 		r.columns[i].length = 0
+		r.columns[i].reader.pageDeferred = false
 	}
 	clear(r.buffers)
 }
@@ -326,9 +327,10 @@ func (r *rowGroupRows) releaseDeferred() {
 	}
 	for i := range r.columns {
 		c := &r.columns[i]
-		if !c.reader.detach {
+		if !c.reader.pageDeferred {
 			continue
 		}
+		c.reader.pageDeferred = false
 		b := r.buffer(i)
 		clear(b[:c.offset])
 		clear(b[c.length:])

@@ -214,6 +214,117 @@ func TestPooledRowBufClearsCapacityTail(t *testing.T) {
 			t.Fatalf("non-pooled clearRowBuf clobbered external capacity tail: %#v", slab[1])
 		}
 	})
+
+	t.Run("OversizedRepeatedRowDropsCapacityAfterClearing", func(t *testing.T) {
+		type repRow struct {
+			Items []string `parquet:"items,plain"`
+		}
+		longItems := make([]string, 100)
+		for i := range longItems {
+			longItems[i] = fmt.Sprintf("item-%03d", i)
+		}
+		var buf bytes.Buffer
+		if err := Write(&buf, []repRow{
+			{Items: longItems},
+			{Items: []string{"small-1"}},
+			{Items: []string{"small-2"}},
+		}); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+
+		r := NewGenericReader[repRow](bytes.NewReader(buf.Bytes()))
+		defer r.Close()
+
+		dst := make([]repRow, 1)
+		if n, err := r.Read(dst); err != nil || n != 1 {
+			t.Fatalf("first Read: n=%d err=%v", n, err)
+		}
+		spike := r.base.rowbuf[0][:cap(r.base.rowbuf[0])]
+		if len(spike) < len(longItems) {
+			t.Fatalf("expected initial rowbuf cap >= %d, got %d", len(longItems), len(spike))
+		}
+
+		if n, err := r.Read(dst); err != nil || n != 1 {
+			t.Fatalf("second Read: n=%d err=%v", n, err)
+		}
+		for i, v := range spike {
+			if v != (Value{}) {
+				t.Fatalf("stale Value left in dropped spike buffer at %d: %#v", i, v)
+			}
+		}
+		if r.base.rowbuf[0] != nil {
+			t.Fatalf("expected oversized rowbuf[0] dropped to nil, got cap=%d", cap(r.base.rowbuf[0]))
+		}
+
+		if n, err := r.Read(dst); (err != nil && err != io.EOF) || n != 1 || len(dst[0].Items) != 1 || dst[0].Items[0] != "small-2" {
+			t.Fatalf("third Read: n=%d err=%v got=%#v", n, err, dst[0])
+		}
+		if cap(r.base.rowbuf[0]) >= len(longItems) {
+			t.Fatalf("expected small replacement buffer, got cap=%d", cap(r.base.rowbuf[0]))
+		}
+	})
+}
+
+func TestRowGroupRowsReleaseDeferredSkipsNonDeferredColumns(t *testing.T) {
+	type row struct {
+		Long  string `parquet:"long,plain"`
+		Short string `parquet:"short,plain"`
+	}
+
+	const totalRows = defaultValueBufferSize + 11
+	rows := make([]row, totalRows)
+	for i := range rows {
+		rows[i] = row{
+			Long:  fmt.Sprintf("val-%04d-%s", i, strings.Repeat("x", 32)),
+			Short: "ok",
+		}
+	}
+
+	var buf bytes.Buffer
+	w := NewGenericWriter[row](&buf, PageBufferSize(defaultValueBufferSize*41))
+	if _, err := w.Write(rows[:defaultValueBufferSize]); err != nil {
+		t.Fatalf("Write page 1: %v", err)
+	}
+	if _, err := w.Write(rows[defaultValueBufferSize:]); err != nil {
+		t.Fatalf("Write page 2: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	f, err := OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+
+	rr := f.RowGroups()[0].Rows().(*rowGroupRows)
+	defer rr.Close()
+	deferred := rr.setPooled(true)
+
+	out := make([]Row, defaultValueBufferSize)
+	if n, err := rr.ReadRows(out); err != nil || n != defaultValueBufferSize {
+		t.Fatalf("first ReadRows: n=%d err=%v", n, err)
+	}
+	if n, err := rr.ReadRows(out[:5]); err != nil || n != 5 {
+		t.Fatalf("second ReadRows: n=%d err=%v", n, err)
+	}
+	if len(*deferred) == 0 || !rr.columns[0].reader.pageDeferred || rr.columns[1].reader.pageDeferred {
+		t.Fatalf("expected only column 0 deferred, got deferred=%d col0=%v col1=%v",
+			len(*deferred), rr.columns[0].reader.pageDeferred, rr.columns[1].reader.pageDeferred)
+	}
+
+	rr.releaseDeferred()
+	if rr.columns[0].reader.pageDeferred {
+		t.Fatalf("expected column 0 pageDeferred reset after releaseDeferred")
+	}
+	col0 := rr.buffer(0)
+	for i := range 5 {
+		if col0[i] != (Value{}) {
+			t.Fatalf("expected deferred column 0 slot %d cleared, got %#v", i, col0[i])
+		}
+	}
+	if col1 := rr.buffer(1); col1[0] == (Value{}) {
+		t.Fatalf("expected non-deferred column 1 buffer untouched by releaseDeferred")
+	}
 }
 
 type testCustomType struct{ Type }
