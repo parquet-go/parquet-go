@@ -69,7 +69,7 @@ func TestRowGroupRowsReleaseDeferredClearsStaleBufferSlots(t *testing.T) {
 		t.Fatalf("expected deferred queue empty after releaseDeferred, got %d", len(*deferred))
 	}
 
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		if colBuf[i] != (Value{}) {
 			t.Fatalf("stale consumed Value left at slot %d after releaseDeferred: %#v", i, colBuf[i])
 		}
