@@ -244,11 +244,7 @@ func (r *GenericReader[T]) readRowsPooled(rows []T) (int, error) {
 				}
 			}
 		}
-		if err == nil {
-			clearPooledRows(batch[:n])
-		} else {
-			clearPooledRows(batch)
-		}
+		clearPooledRows(batch)
 		r.base.file.releaseDeferred()
 		nTotal += n
 		if n == 0 || nTotal == nRequest || err != nil {
@@ -533,7 +529,7 @@ func (r *Reader) finishPooledRow() {
 func clearPooledRows(rows []Row) {
 	for i, values := range rows {
 		clear(values[:cap(values)])
-		if cap(values) > 64 && cap(values) > len(values)*4 {
+		if len(values) > 0 && cap(values) > 64 && cap(values) > len(values)*4 {
 			rows[i] = nil
 		} else {
 			rows[i] = values[:0]

@@ -244,6 +244,13 @@ func TestPooledRowBufClearsCapacityTail(t *testing.T) {
 			t.Fatalf("expected initial rowbuf cap >= %d, got %d", len(longItems), len(spike))
 		}
 
+		if err := r.SeekToRow(1); err != nil {
+			t.Fatalf("SeekToRow: %v", err)
+		}
+		if cap(r.base.rowbuf[0]) != len(spike) {
+			t.Fatalf("expected SeekToRow on empty-length buffer to keep cap=%d, got %d", len(spike), cap(r.base.rowbuf[0]))
+		}
+
 		if n, err := r.Read(dst); err != nil || n != 1 {
 			t.Fatalf("second Read: n=%d err=%v", n, err)
 		}
