@@ -82,18 +82,17 @@ func NewColumnChunkValueReader(column ColumnChunk) ColumnChunkValueReader {
 }
 
 type columnChunkValueReader struct {
-	pages           Pages
-	page            Page
-	values          ValueReader
-	deferred        *[]Page
-	detach          bool
-	pageExposed     bool
-	hasBytePointers bool
+	pages       Pages
+	page        Page
+	values      ValueReader
+	deferred    *[]Page
+	detach      bool
+	pageExposed bool
 }
 
 func (r *columnChunkValueReader) clear() {
 	if r.page != nil {
-		if r.detach || r.pageExposed {
+		if r.pageExposed {
 			releaseAndDetachValues(r.page)
 		} else {
 			Release(r.page)

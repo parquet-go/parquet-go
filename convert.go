@@ -1841,8 +1841,8 @@ func (c *convertedRowGroup) SortingColumns() []SortingColumn { return c.sorting 
 func (c *convertedRowGroup) Rows() Rows {
 	rows := c.rowGroup.Rows()
 	var pr pooledRows
-	if canPoolConversion(c.conv) && nodeCopiesAssignedValues(c.rowGroup.Schema()) {
-		pr, _ = rows.(pooledRows)
+	if p, ok := rows.(pooledRows); ok && canPoolConversion(c.conv) && nodeCopiesAssignedValues(c.rowGroup.Schema()) {
+		pr = p
 	}
 	return &convertedRows{
 		Closer:     rows,
@@ -1877,28 +1877,11 @@ func (c *convertedRows) ReadRows(rows []Row) (int, error) {
 	return n, err
 }
 
-func (c *convertedRows) readRowsPooled(rows []Row) (int, error) {
-	var n int
-	var err error
+func (c *convertedRows) setPooled(pooled bool) *[]Page {
 	if c.pooledRows != nil {
-		n, err = c.pooledRows.readRowsPooled(rows)
-	} else {
-		n, err = c.rows.ReadRows(rows)
+		return c.pooledRows.setPooled(pooled)
 	}
-	if n > 0 {
-		var convErr error
-		n, convErr = c.conv.Convert(rows[:n])
-		if convErr != nil {
-			err = convErr
-		}
-	}
-	return n, err
-}
-
-func (c *convertedRows) finishPooledBatch() {
-	if c.pooledRows != nil {
-		c.pooledRows.finishPooledBatch()
-	}
+	return nil
 }
 
 func canPoolConversion(conv Conversion) bool {

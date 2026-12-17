@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"strings"
 	"testing"
 )
 
@@ -136,13 +137,6 @@ func TestNodeCopiesAssignedValues(t *testing.T) {
 	}
 }
 
-type customSchemaRowGroup struct {
-	RowGroup
-	schema *Schema
-}
-
-func (g customSchemaRowGroup) Schema() *Schema { return g.schema }
-
 func TestConvertedRowGroupCustomSourceSchemaDisablesPooling(t *testing.T) {
 	type srcRow struct {
 		N int32  `parquet:"n"`
@@ -165,7 +159,12 @@ func TestConvertedRowGroupCustomSourceSchemaDisablesPooling(t *testing.T) {
 		"s": String(),
 		"n": Leaf(testCustomType{Type: Int32Type}),
 	})
-	srcRG := customSchemaRowGroup{RowGroup: f.RowGroups()[0], schema: customSrcSchema}
+	base := f.RowGroups()[0]
+	srcRG := &rowGroup{
+		schema:  customSrcSchema,
+		numRows: base.NumRows(),
+		columns: base.ColumnChunks(),
+	}
 
 	r := NewGenericRowGroupReader[dstRow](srcRG)
 	defer r.Close()
@@ -189,8 +188,122 @@ func TestConvertedRowGroupCustomSourceSchemaDisablesPooling(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected underlying *rowGroupRows, got %T", cr.rows)
 	}
-	if rr.pooled != pooledOff || !rr.columns[1].reader.detach || rr.columns[1].reader.deferred != nil {
-		t.Fatalf("expected underlying rowGroupRows to remain detached/non-pooled (pooled=%v detach=%v deferred=%v)",
-			rr.pooled, rr.columns[1].reader.detach, rr.columns[1].reader.deferred != nil)
+	if !rr.columns[1].reader.detach || rr.columns[1].reader.deferred != nil {
+		t.Fatalf("expected underlying rowGroupRows to remain detached/non-pooled (detach=%v deferred=%v)",
+			rr.columns[1].reader.detach, rr.columns[1].reader.deferred != nil)
+	}
+}
+
+type sharedRowsRowGroup struct {
+	RowGroup
+	rows Rows
+}
+
+func (g *sharedRowsRowGroup) Rows() Rows {
+	if g.rows == nil {
+		g.rows = g.RowGroup.Rows()
+	}
+	return g.rows
+}
+
+func TestExternalSharedRowsNotPooled(t *testing.T) {
+	type fullRow struct {
+		S string `parquet:"s,plain"`
+		N int32  `parquet:"n"`
+	}
+	type projRow struct {
+		S string `parquet:"s,plain"`
+	}
+
+	makeRows := func(prefix string, n int) []fullRow {
+		out := make([]fullRow, n)
+		for i := range out {
+			out[i] = fullRow{
+				S: fmt.Sprintf("%s-%05d-%s", prefix, i, strings.Repeat("x", 48)),
+				N: int32(i),
+			}
+		}
+		return out
+	}
+
+	var buf1, buf2 bytes.Buffer
+	wantRows := makeRows("keep", 512)
+	if err := Write(&buf1, wantRows, PageBufferSize(2048)); err != nil {
+		t.Fatalf("Write file1: %v", err)
+	}
+	if err := Write(&buf2, makeRows("clobber", 512), PageBufferSize(2048)); err != nil {
+		t.Fatalf("Write file2: %v", err)
+	}
+	f1, err := OpenFile(bytes.NewReader(buf1.Bytes()), int64(buf1.Len()))
+	if err != nil {
+		t.Fatalf("OpenFile 1: %v", err)
+	}
+	f2, err := OpenFile(bytes.NewReader(buf2.Bytes()), int64(buf2.Len()))
+	if err != nil {
+		t.Fatalf("OpenFile 2: %v", err)
+	}
+
+	rg := &sharedRowsRowGroup{RowGroup: f1.RowGroups()[0]}
+	r := NewRowGroupReader(rg)
+
+	var first fullRow
+	if err := r.Read(&first); err != nil {
+		t.Fatalf("Read(0): %v", err)
+	}
+	if first.S != wantRows[0].S {
+		t.Fatalf("row 0 = %q, want %q", first.S, wantRows[0].S)
+	}
+
+	// Switch to a projected schema so updateReadSchema builds a convertedRowGroup
+	// while retaining the external shared Rows via Reset().
+	var projected projRow
+	if err := r.Read(&projected); err != nil {
+		t.Fatalf("Read(1) projected: %v", err)
+	}
+	if r.read.pooled || r.read.deferred != nil {
+		t.Fatalf("expected external shared Rows to stay non-pooled after schema switch (pooled=%v deferred=%v)",
+			r.read.pooled, r.read.deferred != nil)
+	}
+
+	// Read raw rows directly through the shared Rows handle and through r.ReadRows.
+	directRaw := make([]Row, 1)
+	if n, err := rg.Rows().ReadRows(directRaw); err != nil || n != 1 {
+		t.Fatalf("direct ReadRows: n=%d err=%v", n, err)
+	}
+	wantDirect := strings.Clone(directRaw[0][0].String())
+	if !strings.HasPrefix(wantDirect, "keep-") {
+		t.Fatalf("unexpected direct raw row: %q", wantDirect)
+	}
+	raw := make([]Row, 1)
+	if n, err := r.ReadRows(raw); err != nil || n != 1 {
+		t.Fatalf("Reader.ReadRows: n=%d err=%v", n, err)
+	}
+	wantRaw := strings.Clone(raw[0][0].String())
+	if !strings.HasPrefix(wantRaw, "keep-") {
+		t.Fatalf("unexpected Reader.ReadRows row: %q", wantRaw)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Drain another file to reuse any pooled page buffers that were not detached.
+	r2 := NewGenericReader[fullRow](f2)
+	tmp := make([]fullRow, 64)
+	for {
+		_, err := r2.Read(tmp)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("clobber Read: %v", err)
+		}
+	}
+	_ = r2.Close()
+
+	if got := directRaw[0][0].String(); got != wantDirect {
+		t.Fatalf("direct raw row corrupted after schema switch on shared Rows: got %q, want %q", got, wantDirect)
+	}
+	if got := raw[0][0].String(); got != wantRaw {
+		t.Fatalf("Reader.ReadRows row corrupted after schema switch on shared Rows: got %q, want %q", got, wantRaw)
 	}
 }

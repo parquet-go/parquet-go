@@ -229,7 +229,10 @@ func (r *GenericReader[T]) readRowsPooled(rows []T) (int, error) {
 		if err = r.base.file.SeekToRow(r.base.rowIndex); err != nil {
 			return nTotal, err
 		}
-		n, err = r.base.file.readRowsPooled(batch)
+		if !r.base.file.pooled {
+			r.base.file.setPooled(true)
+		}
+		n, err = r.base.file.ReadRows(batch)
 		r.base.rowIndex += int64(n)
 		if n > 0 {
 			schema := r.base.Schema()
@@ -244,7 +247,7 @@ func (r *GenericReader[T]) readRowsPooled(rows []T) (int, error) {
 		if err != nil {
 			clearRows(batch)
 		}
-		r.base.file.finishPooledBatch()
+		releaseDeferredPages(r.base.file.deferred)
 		nTotal += n
 		if n == 0 || nTotal == nRequest || err != nil {
 			break
@@ -314,12 +317,11 @@ func readFuncOf[T any](t reflect.Type, pooled bool) readFunc[T] {
 // For programs building with Go 1.18 or later, the GenericReader[T] type
 // supersedes this one.
 type Reader struct {
-	seen       reflect.Type
-	file       reader
-	read       reader
-	rowIndex   int64
-	rowbuf     []Row
-	readPooled bool
+	seen     reflect.Type
+	file     reader
+	read     reader
+	rowIndex int64
+	rowbuf   []Row
 	// We don't error when creating a reader on malformed input,
 	// but carry the error here so the first read call can fail instead
 	openErr error
@@ -372,7 +374,7 @@ func NewReader(input io.ReaderAt, options ...ReaderOption) *Reader {
 	}
 
 	r.read.init(r.file.schema, r.file.rowGroup)
-	r.readPooled = canPoolReader(r.read.schema, r.read.rowGroup)
+	r.read.pooled = canPoolReader(r.read.schema, r.read.rowGroup)
 	return r
 }
 
@@ -421,7 +423,7 @@ func NewRowGroupReader(rowGroup RowGroup, options ...ReaderOption) *Reader {
 	}
 
 	r.read.init(r.file.schema, r.file.rowGroup)
-	r.readPooled = canPoolReader(r.read.schema, r.read.rowGroup)
+	r.read.pooled = canPoolReader(r.read.schema, r.read.rowGroup)
 	return r
 }
 
@@ -484,6 +486,9 @@ func (r *Reader) Read(row any) error {
 	}
 
 	if err := r.read.SeekToRow(r.rowIndex); err != nil {
+		if r.read.deferred != nil {
+			r.finishPooledRow()
+		}
 		if errors.Is(err, io.ErrClosedPipe) {
 			return io.EOF
 		}
@@ -496,32 +501,28 @@ func (r *Reader) Read(row any) error {
 		r.rowbuf = r.rowbuf[:1]
 	}
 
-	if !r.readPooled {
-		n, err := r.read.ReadRows(r.rowbuf[:])
-		if n == 0 {
-			return err
-		}
-		r.rowIndex++
-		return r.read.schema.Reconstruct(row, r.rowbuf[0])
-	}
-	return r.readPooledRow(row)
-}
-
-func (r *Reader) readPooledRow(row any) error {
-	n, err := r.read.readRowsPooled(r.rowbuf[:])
+	n, err := r.read.ReadRows(r.rowbuf[:])
 	if n == 0 {
-		clearRows(r.rowbuf[:1])
-		r.read.finishPooledBatch()
+		if r.read.deferred != nil {
+			r.finishPooledRow()
+		}
 		return err
 	}
 
 	r.rowIndex++
-	err = r.read.schema.Reconstruct(row, r.rowbuf[0])
-	if err != nil {
-		clearRows(r.rowbuf[:1])
+	if r.read.deferred == nil {
+		return r.read.schema.Reconstruct(row, r.rowbuf[0])
 	}
-	r.read.finishPooledBatch()
+	err = r.read.schema.Reconstruct(row, r.rowbuf[0])
+	if err != nil || len(*r.read.deferred) > 0 {
+		r.finishPooledRow()
+	}
 	return err
+}
+
+func (r *Reader) finishPooledRow() {
+	clearRows(r.rowbuf)
+	releaseDeferredPages(r.read.deferred)
 }
 
 func (r *Reader) updateReadSchema(rowType reflect.Type) error {
@@ -537,8 +538,12 @@ func (r *Reader) updateReadSchema(rowType reflect.Type) error {
 		r.read.init(schema, ConvertRowGroup(r.file.rowGroup, conv))
 	}
 
+	clearRows(r.rowbuf)
 	r.seen = rowType
-	r.readPooled = canPoolReader(r.read.schema, r.read.rowGroup)
+	pooled := canPoolRowGroup(r.file.rowGroup) && canPoolReader(r.read.schema, r.read.rowGroup)
+	if r.read.pooled != pooled {
+		r.read.setPooled(pooled)
+	}
 	return nil
 }
 
@@ -554,6 +559,9 @@ func (r *Reader) ReadRows(rows []Row) (int, error) {
 	}
 	if err := r.file.SeekToRow(r.rowIndex); err != nil {
 		return 0, err
+	}
+	if r.file.pooled {
+		r.file.setPooled(false)
 	}
 	n, err := r.file.ReadRows(rows)
 	r.rowIndex += int64(n)
@@ -610,12 +618,13 @@ func (r *Reader) Close() error {
 // read rows into Go values, potentially doing partial reads on a subset of the
 // columns due to using a converted row group view.
 type reader struct {
-	file       *File
-	schema     *Schema
-	rowGroup   RowGroup
-	rows       Rows
-	pooledRows pooledRows
-	rowIndex   int64
+	file     *File
+	schema   *Schema
+	rowGroup RowGroup
+	rows     Rows
+	deferred *[]Page
+	pooled   bool
+	rowIndex int64
 }
 
 func (r *reader) init(schema *Schema, rowGroup RowGroup) {
@@ -643,13 +652,24 @@ func (r *reader) Reset() {
 	if r.rows != nil {
 		r.rows.Close()
 		r.rows = nil
-		r.pooledRows = nil
+		r.deferred = nil
+	}
+}
+
+func (r *reader) setPooled(pooled bool) {
+	r.pooled = pooled
+	if pr, ok := r.rows.(pooledRows); ok {
+		r.deferred = pr.setPooled(pooled)
+	} else {
+		r.deferred = nil
 	}
 }
 
 func (r *reader) openRows() error {
 	r.rows = r.rowGroup.Rows()
-	r.pooledRows, _ = r.rows.(pooledRows)
+	if r.pooled {
+		r.setPooled(true)
+	}
 	if r.rowIndex > 0 {
 		if err := r.rows.SeekToRow(r.rowIndex); err != nil {
 			return err
@@ -672,33 +692,21 @@ func (r *reader) ReadRows(rows []Row) (int, error) {
 	return n, err
 }
 
-func (r *reader) readRowsPooled(rows []Row) (int, error) {
-	if r.rowGroup == nil {
-		return 0, io.EOF
-	}
-	if r.rows == nil {
-		if err := r.openRows(); err != nil {
-			return 0, err
-		}
-	}
-	var n int
-	var err error
-	if r.pooledRows != nil {
-		n, err = r.pooledRows.readRowsPooled(rows)
-	} else {
-		n, err = r.rows.ReadRows(rows)
-	}
-	r.rowIndex += int64(n)
-	return n, err
-}
-
-func (r *reader) finishPooledBatch() {
-	if r.pooledRows != nil {
-		r.pooledRows.finishPooledBatch()
+func canPoolRowGroup(rg RowGroup) bool {
+	switch g := rg.(type) {
+	case *FileRowGroup, *multiRowGroup, *rowRangeRowGroup, *rowGroup:
+		return true
+	case *convertedRowGroup:
+		return canPoolConversion(g.conv) && nodeCopiesAssignedValues(g.rowGroup.Schema()) && canPoolRowGroup(g.rowGroup)
+	default:
+		return false
 	}
 }
 
 func canPoolReader(schema *Schema, rowGroup RowGroup) bool {
+	if rowGroup != nil && !canPoolRowGroup(rowGroup) {
+		return false
+	}
 	copies, hasBytes := nodePoolInfo(schema)
 	if !copies {
 		return false
@@ -782,7 +790,7 @@ func (r *reader) SeekToRow(rowIndex int64) error {
 
 func (r *reader) Close() (err error) {
 	r.rowGroup = nil
-	r.pooledRows = nil
+	r.deferred = nil
 	if r.rows != nil {
 		err = r.rows.Close()
 	}

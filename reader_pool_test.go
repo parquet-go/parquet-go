@@ -514,10 +514,6 @@ func (g failSeekRowGroup) ColumnChunks() []parquet.ColumnChunk {
 	return cols
 }
 
-func (g failSeekRowGroup) Rows() parquet.Rows {
-	return parquet.NewRowGroupRowReader(g)
-}
-
 func TestGenericReaderPartialSeekFailureNoUAF(t *testing.T) {
 	type twoCol struct {
 		A string `parquet:"a,plain"`
@@ -539,11 +535,12 @@ func TestGenericReaderPartialSeekFailureNoUAF(t *testing.T) {
 
 	t.Run("MidFile", func(t *testing.T) {
 		f := openParquet(t, rawA)
-		rg := failSeekRowGroup{
-			RowGroup: parquet.MultiRowGroup(f.RowGroups()...),
+		rgs := f.RowGroups()
+		rg := parquet.MultiRowGroup(rgs[0], failSeekRowGroup{
+			RowGroup: rgs[1],
 			failCol:  1,
-			failOn:   150,
-		}
+			failOn:   50,
+		})
 		r := parquet.NewGenericRowGroupReader[twoCol](rg)
 		defer r.Close()
 
@@ -582,11 +579,12 @@ func TestGenericReaderPartialSeekFailureNoUAF(t *testing.T) {
 
 	t.Run("Column0EarlyEOFClearsScratchTail", func(t *testing.T) {
 		f := openParquet(t, rawA)
-		rg := failSeekRowGroup{
-			RowGroup: parquet.MultiRowGroup(f.RowGroups()...),
+		rgs := f.RowGroups()
+		rg := parquet.MultiRowGroup(rgs[0], failSeekRowGroup{
+			RowGroup: rgs[1],
 			failCol:  1,
-			failOn:   198,
-		}
+			failOn:   98,
+		})
 		r := parquet.NewGenericRowGroupReader[twoCol](rg)
 		defer r.Close()
 
