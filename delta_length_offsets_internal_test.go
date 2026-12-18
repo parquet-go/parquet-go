@@ -394,6 +394,76 @@ func TestByteArrayOffsetsBounds(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("delta_byte_array/reuses_pooled_offsets", func(t *testing.T) {
+		many := make([][]byte, 300)
+		for i := range many {
+			many[i] = []byte("prefix-value-" + string(rune('a'+i%26)))
+		}
+		cases := []struct {
+			name   string
+			values [][]byte
+		}{
+			{name: "zero", values: nil},
+			{name: "one", values: [][]byte{[]byte("alpha")}},
+			{name: "multi_block", values: many},
+		}
+
+		for _, tc := range cases {
+			payload := encodeByteArrayPayload(t, &DeltaByteArray, tc.values)
+			numValues := int32(len(tc.values))
+
+			for _, r := range byteArrayDataReaders {
+				t.Run(tc.name+"/"+r.name, func(t *testing.T) {
+					page, err := r.read(t, format.DeltaByteArray, payload, numValues)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer Release(page)
+					assertByteArrays(t, page, tc.values)
+
+					bp, ok := page.(*bufferedPage)
+					if !ok {
+						t.Fatalf("page type = %T, want *bufferedPage", page)
+					}
+					if bp.offsets == nil {
+						t.Fatal("bufferedPage.offsets is nil, want pooled offset buffer")
+					}
+					bap, ok := bp.Page.(*byteArrayPage)
+					if !ok {
+						t.Fatalf("inner page type = %T, want *byteArrayPage", bp.Page)
+					}
+					if !sameUint32Backing(bap.offsets.Slice(), bp.offsets.data.Slice()) {
+						t.Fatal("byteArrayPage offsets do not share pooled buffer backing array")
+					}
+				})
+			}
+
+			t.Run(tc.name+"/dictionary_pooled", func(t *testing.T) {
+				col := byteArrayColumnForTest()
+				dict, vbuf, obuf, err := col.decodeDictionaryBuffers(DictionaryPageHeader{header: &format.DictionaryPageHeader{
+					NumValues: numValues,
+					Encoding:  format.DeltaByteArray,
+				}}, newBuffer(bytes.Clone(payload)), -1, true)
+				defer bufferUnref(vbuf)
+				defer bufferUnref(obuf)
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertByteArrays(t, dict.Page(), tc.values)
+				if obuf == nil {
+					t.Fatal("dictionary obuf is nil, want pooled offset buffer")
+				}
+				bad, ok := dict.(*byteArrayDictionary)
+				if !ok {
+					t.Fatalf("dictionary type = %T, want *byteArrayDictionary", dict)
+				}
+				if !sameUint32Backing(bad.offsets.Slice(), obuf.data.Slice()) {
+					t.Fatal("byteArrayDictionary offsets do not share pooled buffer backing array")
+				}
+			})
+		}
+	})
 }
 
 func assertSmallAlloc(t *testing.T, fn func()) {

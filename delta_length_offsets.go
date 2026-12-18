@@ -17,20 +17,23 @@ import (
 // exact pre-allocation for valid pages.
 func byteArrayOffsets(enc format.Encoding, numValues int, data []byte, pooled bool) (*buffer[uint32], []uint32, error) {
 	var n int
+	var ok bool
+	var err error
 	switch enc {
 	case format.Plain:
 		n = min(numValues, len(data)/plain.ByteArrayLengthSize)
+		ok = true
 	case format.DeltaLengthByteArray:
-		var ok bool
-		var err error
 		n, ok, err = deltalength.ValueCount(data)
-		if err != nil {
-			return nil, nil, fmt.Errorf("%w: %w", err, ErrCorrupted)
-		}
-		if !ok {
-			return nil, nil, nil
-		}
+	case format.DeltaByteArray:
+		n, ok, err = deltalength.ByteArrayValueCount(data)
 	default:
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: %w", err, ErrCorrupted)
+	}
+	if !ok {
 		return nil, nil, nil
 	}
 	count, err := byteArrayOffsetCount(n)
