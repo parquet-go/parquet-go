@@ -6,10 +6,13 @@ import (
 	"errors"
 	"io"
 	"math"
+	"reflect"
 	"runtime"
+	"strconv"
 	"testing"
 
 	"github.com/parquet-go/parquet-go/encoding"
+	"github.com/parquet-go/parquet-go/encoding/thrift"
 	"github.com/parquet-go/parquet-go/format"
 	"github.com/parquet-go/parquet-go/internal/deltalength"
 	"github.com/parquet-go/parquet-go/internal/memory"
@@ -601,6 +604,557 @@ func zeroWidthDeltaPayload(total int) []byte {
 func encodeEmptyDeltaLengths() []byte {
 	// DELTA_BINARY_PACKED header: block size 128, 4 mini blocks, 0 values, first value 0.
 	return []byte{0x80, 0x01, 0x04, 0x00, 0x00}
+}
+
+// wideDeltaValues is a zero-width stream large enough that its offset buffer
+// is bigger than the smallest pooled size class. NumValues of 0 or 1 must
+// not pre-allocate that buffer.
+const wideDeltaValues = 100_000
+
+func TestDeltaOffsetPreallocBoundedByNumValues(t *testing.T) {
+	many := [][]byte{{}, []byte("a"), nil, []byte("hello"), {9, 9}, []byte("zz"), {}, []byte("world")}
+	encodings := []encoding.Encoding{&DeltaLengthByteArray, &DeltaByteArray}
+
+	payloads := []struct {
+		name   string
+		values [][]byte
+		wide   int
+	}{
+		{name: "zero", values: nil},
+		{name: "one_empty", values: [][]byte{{}}},
+		{name: "one", values: [][]byte{[]byte("a")}},
+		{name: "many", values: many},
+		{name: "zero_width_many", wide: wideDeltaValues},
+	}
+
+	for _, enc := range encodings {
+		for _, pc := range payloads {
+			payload, count := deltaPayloadForTest(t, enc, pc.values, pc.wide)
+			// The wide stream is only checked with a short header. Sizing it
+			// at the stream count would allocate the buffer this test bounds.
+			headers := []int{0, 1, count, count + 50}
+			if pc.wide > 0 {
+				headers = []int{0, 1}
+			}
+			seen := map[int]struct{}{}
+			for _, numValues := range headers {
+				if _, ok := seen[numValues]; ok {
+					continue
+				}
+				seen[numValues] = struct{}{}
+				for _, pooled := range []bool{false, true} {
+					name := enc.String() + "/" + pc.name + "/numValues=" + strconv.Itoa(numValues) + "/pooled=" + boolName(pooled)
+					t.Run(name, func(t *testing.T) {
+						buf, offsets, err := byteArrayOffsets(enc.Encoding(), numValues, payload, pooled)
+						if buf != nil {
+							defer buf.unref()
+						}
+						if err != nil {
+							t.Fatal(err)
+						}
+						want := min(numValues, count) + 1
+						if len(offsets) != want {
+							t.Fatalf("len(offsets) = %d, want %d (numValues=%d stream=%d)", len(offsets), want, numValues, count)
+						}
+						if pooled {
+							if buf == nil || !sameUint32Backing(offsets, buf.data.Slice()) {
+								t.Fatal("pooled offsets do not share the buffer backing array")
+							}
+						} else if buf != nil {
+							t.Fatal("unpooled call returned a buffer")
+						}
+						// Size-class capacity can exceed the requested length.
+						// It must not be large enough for the unbounded stream
+						// when the header is shorter.
+						if pc.wide > 0 && numValues < count && cap(offsets) >= count+1 {
+							t.Fatalf("cap(offsets) = %d covers stream count %d", cap(offsets), count)
+						}
+					})
+				}
+			}
+		}
+	}
+
+	t.Run("untrusted_source_allocates_nothing", func(t *testing.T) {
+		sources := []struct {
+			name    string
+			payload []byte
+		}{
+			{name: "empty", payload: nil},
+			{name: "truncated", payload: []byte{0xff}},
+		}
+		for _, enc := range encodings {
+			for _, src := range sources {
+				for _, pooled := range []bool{false, true} {
+					t.Run(enc.String()+"/"+src.name+"/pooled="+boolName(pooled), func(t *testing.T) {
+						buf, offsets, err := byteArrayOffsets(enc.Encoding(), 1, src.payload, pooled)
+						if buf != nil {
+							buf.unref()
+						}
+						if buf != nil || offsets != nil || err != nil {
+							t.Fatalf("got (%v, %v, %v), want (nil, nil, nil)", buf, offsets, err)
+						}
+					})
+				}
+			}
+		}
+	})
+
+	t.Run("unsupported_encoding_allocates_nothing", func(t *testing.T) {
+		payload := encodeByteArrayPayload(t, &Plain, many)
+		for _, numValues := range []int{0, 1, len(many)} {
+			for _, pooled := range []bool{false, true} {
+				buf, offsets, err := byteArrayOffsets(format.RLE, numValues, payload, pooled)
+				if buf != nil {
+					buf.unref()
+				}
+				if buf != nil || offsets != nil || err != nil {
+					t.Fatalf("numValues=%d pooled=%v: got (%v, %v, %v), want (nil, nil, nil)", numValues, pooled, buf, offsets, err)
+				}
+			}
+		}
+	})
+}
+
+func TestDeltaShortHeaderDecodesAndValidPagesReuseOffsets(t *testing.T) {
+	many := [][]byte{{}, []byte("a"), nil, []byte("hello"), {9, 9}, []byte("zz"), {}, []byte("world")}
+	modestWide := 130
+	encodings := []encoding.Encoding{&DeltaLengthByteArray, &DeltaByteArray}
+	cases := []struct {
+		name   string
+		values [][]byte
+		wide   int
+	}{
+		{name: "zero", values: nil},
+		{name: "one_empty", values: [][]byte{{}}},
+		{name: "one", values: [][]byte{[]byte("a")}},
+		{name: "many", values: many},
+		{name: "zero_width", wide: modestWide},
+	}
+
+	for _, enc := range encodings {
+		for _, tc := range cases {
+			payload, count := deltaPayloadForTest(t, enc, tc.values, tc.wide)
+			values := tc.values
+			if tc.wide > 0 {
+				values = make([][]byte, tc.wide)
+			}
+			headers := []int{0, 1, count, count + 7}
+			seen := map[int]bool{}
+			for _, numValues := range headers {
+				if seen[numValues] {
+					continue
+				}
+				seen[numValues] = true
+				t.Run(enc.String()+"/"+tc.name+"/numValues="+strconv.Itoa(numValues), func(t *testing.T) {
+					assertDeltaPageHeader(t, enc.Encoding(), payload, values, int32(numValues), 0)
+				})
+			}
+		}
+	}
+
+	t.Run("v2_nulls", func(t *testing.T) {
+		nulls := []int32{0, 1, 5}
+		bodies := []struct {
+			name   string
+			values [][]byte
+		}{
+			{name: "zero", values: nil},
+			{name: "one_empty", values: [][]byte{{}}},
+			{name: "one", values: [][]byte{[]byte("a")}},
+			{name: "many", values: many},
+		}
+		for _, enc := range encodings {
+			for _, body := range bodies {
+				payload := encodeByteArrayPayload(t, enc, body.values)
+				for _, n := range nulls {
+					t.Run(enc.String()+"/"+body.name+"/nulls="+strconv.Itoa(int(n)), func(t *testing.T) {
+						assertDeltaPageHeader(t, enc.Encoding(), payload, body.values, int32(len(body.values)), n)
+					})
+				}
+			}
+		}
+	})
+}
+
+func TestValidWrittenDeltaPagesValueCountWithinHeader(t *testing.T) {
+	encodings := []struct {
+		name string
+		enc  format.Encoding
+		opt  WriterOption
+	}{
+		{name: "delta_length", enc: format.DeltaLengthByteArray},
+		{name: "delta_byte_array", enc: format.DeltaByteArray, opt: DefaultEncodingFor(ByteArray, &DeltaByteArray)},
+	}
+	versions := []int{1, 2}
+
+	type written struct {
+		name    string
+		nonNull int
+		nulls   int
+		write   func(t *testing.T, opts ...WriterOption) []byte
+	}
+	sp := func(s string) *string { return &s }
+	optRows := []struct {
+		name string
+		rows []optByteArrayRow
+	}{
+		{name: "zero", rows: nil},
+		{name: "one_null", rows: []optByteArrayRow{{}}},
+		{name: "one_empty", rows: []optByteArrayRow{{V: sp("")}}},
+		{name: "one", rows: []optByteArrayRow{{V: sp("a")}}},
+		{name: "many_mixed", rows: []optByteArrayRow{{}, {V: sp("")}, {V: sp("a")}, {}, {V: sp("hello")}, {V: sp("")}}},
+		{name: "many_null", rows: []optByteArrayRow{{}, {}, {}}},
+		{name: "many", rows: []optByteArrayRow{{V: sp("a")}, {V: sp("")}, {V: sp("bb")}, {V: sp("ccc")}}},
+	}
+	reqRows := []struct {
+		name string
+		rows []reqByteArrayRow
+	}{
+		{name: "zero", rows: nil},
+		{name: "one_empty", rows: []reqByteArrayRow{{}}},
+		{name: "one", rows: []reqByteArrayRow{{V: "a"}}},
+		{name: "many_mixed", rows: []reqByteArrayRow{{}, {V: "a"}, {V: ""}, {V: "hello"}, {}}},
+		{name: "many", rows: []reqByteArrayRow{{V: "a"}, {V: "bb"}, {V: "ccc"}}},
+	}
+
+	var cases []written
+	for _, tc := range optRows {
+		rows := tc.rows
+		nonNull, nulls := 0, 0
+		for _, row := range rows {
+			if row.V == nil {
+				nulls++
+			} else {
+				nonNull++
+			}
+		}
+		cases = append(cases, written{
+			name:    "optional/" + tc.name,
+			nonNull: nonNull,
+			nulls:   nulls,
+			write: func(t *testing.T, opts ...WriterOption) []byte {
+				t.Helper()
+				return writeByteArrayRows(t, rows, opts...)
+			},
+		})
+	}
+	for _, tc := range reqRows {
+		rows := tc.rows
+		cases = append(cases, written{
+			name:    "required/" + tc.name,
+			nonNull: len(rows),
+			write: func(t *testing.T, opts ...WriterOption) []byte {
+				t.Helper()
+				return writeByteArrayRows(t, rows, opts...)
+			},
+		})
+	}
+
+	for _, enc := range encodings {
+		for _, version := range versions {
+			for _, tc := range cases {
+				t.Run(enc.name+"/v"+strconv.Itoa(version)+"/"+tc.name, func(t *testing.T) {
+					opts := []WriterOption{DataPageVersion(version)}
+					if enc.opt != nil {
+						opts = append(opts, enc.opt)
+					}
+					data := tc.write(t, opts...)
+					assertWrittenDeltaValueCount(t, data, enc.enc, tc.nonNull, tc.nulls)
+				})
+			}
+		}
+	}
+}
+
+type optByteArrayRow struct {
+	V *string `parquet:"v,optional"`
+}
+
+type reqByteArrayRow struct {
+	V string `parquet:"v"`
+}
+
+func assertDeltaPageHeader(t *testing.T, enc format.Encoding, payload []byte, values [][]byte, numValues, numNulls int32) {
+	t.Helper()
+	count := len(values)
+	stream, ok, err := deltaStreamCount(enc, payload)
+	if err != nil || !ok || stream != count {
+		t.Fatalf("stream count = %d, %v, %v; want %d, true, nil", stream, ok, err, count)
+	}
+
+	readers := append(append([]byteArrayPageReader(nil), byteArrayDataReaders...), byteArrayDictReaders...)
+	if numNulls > 0 {
+		readers = []byteArrayPageReader{{name: "data_v2_nulls", read: func(t *testing.T, enc format.Encoding, payload []byte, numValues int32) (Page, error) {
+			return readByteArrayDataV2Nulls(t, enc, payload, numValues, numNulls)
+		}}}
+	}
+	for _, r := range readers {
+		t.Run(r.name, func(t *testing.T) {
+			page, readErr := r.read(t, enc, payload, numValues)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			defer Release(page)
+
+			want := values
+			switch {
+			case r.name == "dictionary" || r.name == "dictionary_pooled":
+				// A dictionary page's length follows the decoded offsets.
+			case int(numValues) < count:
+				if numValues <= 0 {
+					want = nil
+				} else {
+					want = values[:numValues]
+				}
+			}
+			assertByteArrays(t, page, want)
+
+			// A header at least as long as the stream passes that stream's
+			// count (V2 subtracts NumNulls first), so Decode keeps the pooled
+			// buffer.
+			if r.name != "dictionary" && r.name != "dictionary_pooled" && int(numValues) >= count {
+				assertPooledDataPageOffsets(t, page)
+			}
+			if r.name == "dictionary_pooled" && int(numValues) >= count {
+				assertPooledDictionaryOffsets(t, enc, payload, numValues)
+			}
+		})
+	}
+}
+
+func assertPooledDataPageOffsets(t *testing.T, page Page) {
+	t.Helper()
+	bp, ok := page.(*bufferedPage)
+	if !ok {
+		t.Fatalf("page type = %T, want *bufferedPage", page)
+	}
+	if bp.offsets == nil {
+		t.Fatal("bufferedPage.offsets is nil, want pooled offset buffer")
+	}
+	bap, ok := bp.Page.(*byteArrayPage)
+	if !ok {
+		t.Fatalf("inner page type = %T, want *byteArrayPage", bp.Page)
+	}
+	if !sameUint32Backing(bap.offsets.Slice(), bp.offsets.data.Slice()) {
+		t.Fatal("byteArrayPage offsets do not share pooled buffer backing array")
+	}
+}
+
+func assertPooledDictionaryOffsets(t *testing.T, enc format.Encoding, payload []byte, numValues int32) {
+	t.Helper()
+	col := byteArrayColumnForTest()
+	dict, vbuf, obuf, err := col.decodeDictionaryBuffers(DictionaryPageHeader{header: &format.DictionaryPageHeader{
+		NumValues: numValues,
+		Encoding:  enc,
+	}}, newBuffer(bytes.Clone(payload)), -1, true)
+	defer bufferUnref(vbuf)
+	defer bufferUnref(obuf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obuf == nil {
+		t.Fatal("dictionary obuf is nil, want pooled offset buffer")
+	}
+	bad, ok := dict.(*byteArrayDictionary)
+	if !ok {
+		t.Fatalf("dictionary type = %T, want *byteArrayDictionary", dict)
+	}
+	if !sameUint32Backing(bad.offsets.Slice(), obuf.data.Slice()) {
+		t.Fatal("byteArrayDictionary offsets do not share pooled buffer backing array")
+	}
+}
+
+func readByteArrayDataV2Nulls(t *testing.T, enc format.Encoding, payload []byte, numValues, numNulls int32) (Page, error) {
+	t.Helper()
+	col := byteArrayColumnForTest()
+	return col.DecodeDataPageV2(DataPageHeaderV2{header: &format.DataPageHeaderV2{
+		NumValues: numValues + numNulls,
+		NumNulls:  numNulls,
+		NumRows:   numValues + numNulls,
+		Encoding:  enc,
+	}}, bytes.Clone(payload), nil)
+}
+
+func writeByteArrayRows[T any](t *testing.T, rows []T, opts ...WriterOption) []byte {
+	t.Helper()
+	buf := new(bytes.Buffer)
+	w := NewGenericWriter[T](buf, opts...)
+	if len(rows) > 0 {
+		if _, err := w.Write(rows); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data := buf.Bytes()
+
+	r := NewGenericReader[T](bytes.NewReader(data))
+	defer r.Close()
+	got := make([]T, len(rows))
+	n, err := r.Read(got)
+	if len(rows) == 0 {
+		if n != 0 || (err != nil && err != io.EOF) {
+			t.Fatalf("empty read = %d, %v", n, err)
+		}
+		return data
+	}
+	if err != nil && err != io.EOF {
+		t.Fatal(err)
+	}
+	if n != len(rows) || !reflect.DeepEqual(got[:n], rows) {
+		t.Fatalf("read %d rows\ngot:  %#v\nwant: %#v", n, got[:n], rows)
+	}
+	return data
+}
+
+func assertWrittenDeltaValueCount(t *testing.T, data []byte, wantEnc format.Encoding, nonNull, nulls int) {
+	t.Helper()
+	f, err := OpenFile(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Root().Columns()) != 1 {
+		t.Fatalf("columns = %d, want 1", len(f.Root().Columns()))
+	}
+	col := f.Root().Columns()[0]
+	var gotValues, gotNulls int
+	for _, rg := range f.Metadata().RowGroups {
+		for _, chunk := range rg.Columns {
+			offset := chunk.MetaData.DataPageOffset
+			if chunk.MetaData.DictionaryPageOffset != 0 {
+				offset = chunk.MetaData.DictionaryPageOffset
+			}
+			end := offset + chunk.MetaData.TotalCompressedSize
+			body := data[offset:end]
+			r := bytes.NewReader(body)
+			var protocol thrift.CompactProtocol
+			decoder := thrift.NewDecoder(protocol.NewReader(r))
+			for r.Len() > 0 {
+				var header format.PageHeader
+				if err := decoder.Decode(&header); err != nil {
+					t.Fatal(err)
+				}
+				page := make([]byte, header.CompressedPageSize)
+				if _, err := io.ReadFull(r, page); err != nil {
+					t.Fatal(err)
+				}
+				payload, adjusted, nullCount, enc := deltaPagePayload(t, col, header, page)
+				if enc != wantEnc {
+					t.Fatalf("page encoding = %s, want %s", enc, wantEnc)
+				}
+				n, ok, err := deltaStreamCount(enc, payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !ok {
+					// A page with no non-null values can carry an empty body.
+					// Every other untrusted stream is a broken page.
+					if len(payload) != 0 || adjusted != 0 {
+						t.Fatalf("stream count = %d, ok=%v, header values after nulls = %d, payload=%d bytes", n, ok, adjusted, len(payload))
+					}
+					n = 0
+				}
+				if n > adjusted {
+					t.Fatalf("stream count = %d, header values after nulls = %d", n, adjusted)
+				}
+				gotValues += n
+				gotNulls += nullCount
+			}
+		}
+	}
+	if gotValues != nonNull || gotNulls != nulls {
+		t.Fatalf("pages decoded %d values and %d nulls, want %d values and %d nulls", gotValues, gotNulls, nonNull, nulls)
+	}
+}
+
+func deltaPagePayload(t *testing.T, col *Column, header format.PageHeader, page []byte) (payload []byte, adjusted, nulls int, enc format.Encoding) {
+	t.Helper()
+	switch header.Type {
+	case format.DictionaryPage:
+		h := header.DictionaryPageHeader.V
+		return page, int(h.NumValues), 0, h.Encoding
+	case format.DataPage:
+		h := header.DataPageHeader.V
+		adjusted = int(h.NumValues)
+		payload = page
+		if col.MaxRepetitionLevel() > 0 {
+			levels, rest, err := decodeLevelsV1(lookupLevelEncoding(h.RepetitionLevelEncoding, byte(col.MaxRepetitionLevel())), adjusted, payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			levels.unref()
+			payload = rest
+		}
+		if col.MaxDefinitionLevel() > 0 {
+			levels, rest, err := decodeLevelsV1(lookupLevelEncoding(h.DefinitionLevelEncoding, byte(col.MaxDefinitionLevel())), adjusted, payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			nulls = countLevelsNotEqual(levels.data.Slice(), byte(col.MaxDefinitionLevel()))
+			levels.unref()
+			adjusted -= nulls
+			payload = rest
+		}
+		return payload, adjusted, nulls, h.Encoding
+	case format.DataPageV2:
+		h := header.DataPageHeaderV2.V
+		rep := int(h.RepetitionLevelsByteLength)
+		def := int(h.DefinitionLevelsByteLength)
+		if rep < 0 || def < 0 || rep+def > len(page) {
+			t.Fatalf("level lengths rep=%d def=%d page=%d", rep, def, len(page))
+		}
+		nulls = int(h.NumNulls)
+		return page[rep+def:], int(h.NumValues) - nulls, nulls, h.Encoding
+	default:
+		t.Fatalf("page type %s", header.Type)
+		return nil, 0, 0, 0
+	}
+}
+
+func deltaPayloadForTest(t *testing.T, enc encoding.Encoding, values [][]byte, wide int) ([]byte, int) {
+	t.Helper()
+	if wide > 0 {
+		payload := zeroWidthDeltaStreams(enc.Encoding(), wide)
+		n, ok, err := deltaStreamCount(enc.Encoding(), payload)
+		if err != nil || !ok || n != wide {
+			t.Fatalf("zero-width %s count = %d, %v, %v; want %d", enc, n, ok, err, wide)
+		}
+		return payload, wide
+	}
+	payload := encodeByteArrayPayload(t, enc, values)
+	n, ok, err := deltaStreamCount(enc.Encoding(), payload)
+	if err != nil || !ok || n != len(values) {
+		t.Fatalf("%s count = %d, %v, %v; want %d", enc, n, ok, err, len(values))
+	}
+	return payload, len(values)
+}
+
+func deltaStreamCount(enc format.Encoding, data []byte) (int, bool, error) {
+	switch enc {
+	case format.DeltaLengthByteArray:
+		return deltalength.ValueCount(data)
+	case format.DeltaByteArray:
+		return deltalength.ByteArrayValueCount(data)
+	default:
+		return 0, false, errors.New("not a delta byte array encoding")
+	}
+}
+
+func zeroWidthDeltaStreams(enc format.Encoding, total int) []byte {
+	stream := zeroWidthDeltaPayload(total)
+	if enc != format.DeltaByteArray {
+		return stream
+	}
+	return append(stream, zeroWidthDeltaPayload(total)...)
+}
+
+func boolName(v bool) string {
+	if v {
+		return "true"
+	}
+	return "false"
 }
 
 func assertByteArrays(t *testing.T, page Page, want [][]byte) {
