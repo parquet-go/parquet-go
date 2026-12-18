@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/parquet-go/parquet-go/encoding"
 )
@@ -16,6 +17,8 @@ type testPages struct {
 	pageIndex int
 	pages     []Page
 
+	reads  atomic.Int64
+	onRead chan int
 	retErr atomic.Bool
 }
 
@@ -29,8 +32,16 @@ func (p *testPages) ReadPage() (Page, error) {
 	if p.pageIndex >= len(p.pages) {
 		return nil, io.EOF
 	}
-	page := p.pages[p.pageIndex]
+	idx := p.pageIndex
+	page := p.pages[idx]
 	p.pageIndex++
+	p.reads.Add(1)
+	if p.onRead != nil {
+		select {
+		case p.onRead <- idx:
+		default:
+		}
+	}
 	return page, nil
 }
 
@@ -237,5 +248,121 @@ func TestByteArrayPageReadValuesAllocs(t *testing.T) {
 		}
 	}); allocs != 0 {
 		t.Fatalf("ReadValues allocated %g times per page, want 0", allocs)
+	}
+}
+
+func makeInt32TestPages(n int, onRead chan int) *testPages {
+	tp := &testPages{
+		pages:  make([]Page, n),
+		onRead: onRead,
+	}
+	for i := range tp.pages {
+		tp.pages[i] = newInt32Page(int32Type{}, 0, 1, encoding.Int32Values([]int32{int32(i)}))
+	}
+	return tp
+}
+
+func waitReadIndex(t *testing.T, ch <-chan int, want int) {
+	t.Helper()
+	select {
+	case got := <-ch:
+		if got != want {
+			t.Fatalf("expected underlying ReadPage index %d, got %d", want, got)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for underlying ReadPage index %d", want)
+	}
+}
+
+func TestAsyncPagesIdempotent(t *testing.T) {
+	tp := makeInt32TestPages(5, nil)
+	p1 := AsyncPages(tp)
+	defer p1.Close()
+
+	p2 := AsyncPages(p1)
+	if p1 != p2 {
+		t.Fatalf("expected AsyncPages(AsyncPages(p)) to return the same instance")
+	}
+
+	for i := range 5 {
+		expectInt(t, int32(i), p2)
+	}
+}
+
+func TestAsyncPagesAdaptivePrefetch(t *testing.T) {
+	onRead := make(chan int, 32)
+	tp := makeInt32TestPages(20, onRead)
+
+	ap := AsyncPages(tp)
+	defer ap.Close()
+
+	// Initial SeekToRow before first ReadPage preserves eager prefetching
+	// (important for rowGroupRows.ReadRows which issues SeekToRow(0) first).
+	if err := ap.SeekToRow(0); err != nil {
+		t.Fatalf("SeekToRow(0): %v", err)
+	}
+	expectInt(t, 0, ap)
+	waitReadIndex(t, onRead, 0)
+	// Page 1 should be eagerly prefetched in the background.
+	waitReadIndex(t, onRead, 1)
+
+	// A subsequent SeekToRow switches to lazy mode (no speculative next-page read).
+	if err := ap.SeekToRow(2); err != nil {
+		t.Fatalf("SeekToRow(2): %v", err)
+	}
+	expectInt(t, 2, ap)
+	waitReadIndex(t, onRead, 2)
+
+	// Repeated seeks should each issue strictly one underlying ReadPage.
+	before := tp.reads.Load()
+	for i := 3; i < 10; i++ {
+		if err := ap.SeekToRow(int64(i)); err != nil {
+			t.Fatalf("SeekToRow(%d): %v", i, err)
+		}
+		expectInt(t, int32(i), ap)
+		waitReadIndex(t, onRead, i)
+	}
+	if got := tp.reads.Load() - before; got != 7 {
+		t.Fatalf("expected 7 underlying reads across 7 seeks in lazy mode, got %d", got)
+	}
+
+	// Resuming sequential ReadPage without SeekToRow restores eager prefetching.
+	expectInt(t, 10, ap)
+	waitReadIndex(t, onRead, 10)
+	// Page 11 should now be prefetched automatically in the background.
+	waitReadIndex(t, onRead, 11)
+	expectInt(t, 11, ap)
+}
+
+func TestAsyncPagesLazyCloseAndConsecutiveSeeks(t *testing.T) {
+	tp := makeInt32TestPages(10, nil)
+	ap := AsyncPages(tp)
+
+	// Enter lazy mode.
+	if err := ap.SeekToRow(0); err != nil {
+		t.Fatalf("SeekToRow(0): %v", err)
+	}
+	expectInt(t, 0, ap)
+	if err := ap.SeekToRow(1); err != nil {
+		t.Fatalf("SeekToRow(1): %v", err)
+	}
+	expectInt(t, 1, ap)
+
+	// Consecutive seeks while parked in lazy mode should deliver the last seek.
+	if err := ap.SeekToRow(2); err != nil {
+		t.Fatalf("SeekToRow(2): %v", err)
+	}
+	if err := ap.SeekToRow(5); err != nil {
+		t.Fatalf("SeekToRow(5): %v", err)
+	}
+	expectInt(t, 5, ap)
+
+	// Closing while parked in lazy mode should return cleanly, and subsequent
+	// ReadPage calls must return io.EOF without blocking.
+	if err := ap.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := ap.ReadPage(); err != io.EOF {
+		t.Fatalf("ReadPage after Close: got %v, want io.EOF", err)
 	}
 }

@@ -1297,6 +1297,71 @@ type benchRow struct {
 	V []string `parquet:",snappy,list"`
 }
 
+// TestAsyncPagesSeekReadCount verifies that seeking forward in small steps with
+// ReadModeAsync avoids repeatedly re-reading pages and resetting the read buffer.
+func TestAsyncPagesSeekReadCount(t *testing.T) {
+	const numRows int64 = 2_000
+	data := makeSeekBenchFile(t, numRows)
+
+	countReads := func(stepSize int64) int64 {
+		ctr := &countingReaderAt{ra: bytes.NewReader(data)}
+		f, err := parquet.OpenFile(ctr, int64(len(data)),
+			parquet.SkipBloomFilters(true),
+			parquet.FileReadMode(parquet.ReadModeAsync),
+			parquet.ReadBufferSize(90*1024),
+		)
+		if err != nil {
+			t.Fatalf("open file: %v", err)
+		}
+		ctr.reads.Store(0)
+
+		for _, rg := range f.RowGroups() {
+			pages := rg.ColumnChunks()[1].Pages()
+			if stepSize == 0 {
+				for {
+					p, err := pages.ReadPage()
+					if errors.Is(err, io.EOF) {
+						break
+					}
+					if err != nil {
+						t.Fatalf("read page: %v", err)
+					}
+					parquet.Release(p)
+				}
+			} else {
+				for pos := int64(0); pos < rg.NumRows(); pos += stepSize {
+					if err := pages.SeekToRow(pos); err != nil {
+						t.Fatalf("seek page %d: %v", pos, err)
+					}
+					p, err := pages.ReadPage()
+					if errors.Is(err, io.EOF) {
+						break
+					}
+					if err != nil {
+						t.Fatalf("read page %d: %v", pos, err)
+					}
+					parquet.Release(p)
+				}
+			}
+			if err := pages.Close(); err != nil {
+				t.Fatalf("close pages: %v", err)
+			}
+		}
+		return ctr.reads.Load()
+	}
+
+	seqReads := countReads(0)
+	// Allow at most a small constant overhead per row group for the initial
+	// transition from eager prefetch to lazy seek mode.
+	maxExpected := seqReads + 10
+	for _, step := range []int64{7, 29, 61} {
+		seekReads := countReads(step)
+		if seekReads > maxExpected {
+			t.Errorf("step=%d: got %d ReadAt calls, want <= %d (sequential scan: %d)", step, seekReads, maxExpected, seqReads)
+		}
+	}
+}
+
 // BenchmarkSeekThroughFile reads / seeks through the whole file while tracking the number of reads.
 // Hypothesis: seeking through the whole file should always require equal or fewer reads than reading
 // the whole file.
