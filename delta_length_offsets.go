@@ -11,10 +11,12 @@ import (
 )
 
 // byteArrayOffsets allocates an offset buffer for a byte array page or
-// dictionary, bounded by what data can actually decode under enc. Untrusted
-// headers can declare huge NumValues on a tiny payload; bounding against data
-// avoids multi-gigabyte pre-allocations before Decode runs while preserving
-// exact pre-allocation for valid pages.
+// dictionary. The size is the smaller of numValues and the number of values
+// data can decode under enc. A header can name a huge NumValues on a tiny
+// payload, and a delta stream can name more values than the header. Bounding
+// both ways keeps this pre-allocation small until Decode runs, and exact for
+// a valid page. Decode grows the buffer when the header is shorter than the
+// stream.
 func byteArrayOffsets(enc format.Encoding, numValues int, data []byte, pooled bool) (*buffer[uint32], []uint32, error) {
 	var n int
 	var ok bool
@@ -36,6 +38,9 @@ func byteArrayOffsets(enc format.Encoding, numValues int, data []byte, pooled bo
 	if !ok {
 		return nil, nil, nil
 	}
+	// Data pages pass the non-null count (V2 has already subtracted NumNulls).
+	// Dictionary pages pass NumValues. A valid stream is no longer than that.
+	n = min(numValues, n)
 	count, err := byteArrayOffsetCount(n)
 	if err != nil {
 		return nil, nil, err
