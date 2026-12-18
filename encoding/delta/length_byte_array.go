@@ -92,6 +92,9 @@ func (e *LengthByteArrayEncoding) DecodeByteArray(dst []byte, src []byte, offset
 }
 
 func (e *LengthByteArrayEncoding) EstimateDecodeByteArraySize(src []byte) int {
+	if _, _, err := deltalength.ValueCount(src); err != nil {
+		return 0
+	}
 	length := getInt32Buffer()
 	defer putInt32Buffer(length)
 	payload, err := length.decode(src)

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/parquet-go/parquet-go/encoding"
 	"github.com/parquet-go/parquet-go/internal/deltalength"
 )
 
@@ -111,21 +112,40 @@ func TestDeltaLengthByteArrayOffsetCountOverflow(t *testing.T) {
 	if _, ok := deltalength.OffsetLen(total); ok {
 		t.Skip("offset buffer fits in int")
 	}
-	src := zeroWidthLengthPayload(total)
-	var before, after runtime.MemStats
-	runtime.GC()
-	runtime.ReadMemStats(&before)
-	enc := &LengthByteArrayEncoding{}
-	got, offsets, err := enc.DecodeByteArray(nil, src, nil)
-	runtime.ReadMemStats(&after)
-	if err == nil {
-		t.Fatal("expected overflow error")
+	overflow := zeroWidthLengthPayload(total)
+	asymmetricSuffix := append(encodeInt32(nil, nil), overflow...)
+
+	cases := []struct {
+		name string
+		enc  encoding.Encoding
+		src  []byte
+	}{
+		{name: "DELTA_LENGTH_BYTE_ARRAY", enc: &LengthByteArrayEncoding{}, src: overflow},
+		{name: "DELTA_BYTE_ARRAY/prefix", enc: &ByteArrayEncoding{}, src: overflow},
+		{name: "DELTA_BYTE_ARRAY/suffix", enc: &ByteArrayEncoding{}, src: asymmetricSuffix},
 	}
-	if len(got) != 0 || len(offsets) != 0 {
-		t.Fatalf("got %d bytes and %d offsets", len(got), len(offsets))
-	}
-	if delta := after.TotalAlloc - before.TotalAlloc; delta > 1<<20 {
-		t.Fatalf("decode allocated %d bytes", delta)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			est := tc.enc.EstimateDecodeByteArraySize(tc.src)
+			got, offsets, err := tc.enc.DecodeByteArray(nil, tc.src, nil)
+			runtime.ReadMemStats(&after)
+			if est != 0 {
+				t.Fatalf("EstimateDecodeByteArraySize = %d, want 0", est)
+			}
+			if err == nil {
+				t.Fatal("expected overflow error")
+			}
+			if len(got) != 0 || len(offsets) != 0 {
+				t.Fatalf("got %d bytes and %d offsets", len(got), len(offsets))
+			}
+			if delta := after.TotalAlloc - before.TotalAlloc; delta > 1<<20 {
+				t.Fatalf("decode allocated %d bytes", delta)
+			}
+		})
 	}
 }
 

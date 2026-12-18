@@ -5,28 +5,31 @@ import (
 	"unsafe"
 
 	"github.com/parquet-go/parquet-go/encoding"
+	"github.com/parquet-go/parquet-go/encoding/plain"
+	"github.com/parquet-go/parquet-go/format"
 	"github.com/parquet-go/parquet-go/internal/deltalength"
 )
 
-// declaredByteArrayOffsets allocates n+1 offsets for a byte array page whose
-// value count comes from the page header. n+1 and (n+1)*4 must fit in an int;
-// on a 32-bit platform the product overflows for counts at or above
-// math.MaxInt/4 and used to panic inside the buffer pool.
-func declaredByteArrayOffsets(numValues int, pooled bool) (*buffer[uint32], []uint32, error) {
-	count, err := byteArrayOffsetCount(numValues)
-	if err != nil {
-		return nil, nil, err
+// byteArrayOffsets allocates an offset buffer for a byte array page or
+// dictionary, bounded by what data can actually decode under enc. Untrusted
+// headers can declare huge NumValues on a tiny payload; bounding against data
+// avoids multi-gigabyte pre-allocations before Decode runs while preserving
+// exact pre-allocation for valid pages.
+func byteArrayOffsets(enc format.Encoding, numValues int, data []byte, pooled bool) (*buffer[uint32], []uint32, error) {
+	var n int
+	var ok bool
+	var err error
+	switch enc {
+	case format.Plain:
+		n = min(numValues, len(data)/plain.ByteArrayLengthSize)
+		ok = true
+	case format.DeltaLengthByteArray:
+		n, ok, err = deltalength.ValueCount(data)
+	case format.DeltaByteArray:
+		n, ok, err = deltalength.ByteArrayValueCount(data)
+	default:
+		return nil, nil, nil
 	}
-	return allocByteArrayOffsets(count, pooled)
-}
-
-// deltaLengthOffsets allocates one offset per decoded length, plus the
-// closing offset. The page header's NumValues is not used: a header can name
-// hundreds of millions of values while the payload holds a short length list.
-// When the payload's count cannot be trusted, the returned buffers are nil
-// and the decoder sizes the offsets after it has decoded the lengths.
-func deltaLengthOffsets(data []byte, pooled bool) (*buffer[uint32], []uint32, error) {
-	n, ok, err := deltalength.ValueCount(data)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %w", err, ErrCorrupted)
 	}
