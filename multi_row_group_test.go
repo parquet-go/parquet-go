@@ -752,3 +752,143 @@ func TestMultiOffsetIndexMergedRowGroups(t *testing.T) {
 		prevRowIndex = rowIndex
 	}
 }
+
+type trackingRowGroup struct {
+	parquet.RowGroup
+	opens  *atomic.Int64
+	closes *atomic.Int64
+}
+
+func (g *trackingRowGroup) ColumnChunks() []parquet.ColumnChunk {
+	base := g.RowGroup.ColumnChunks()
+	chunks := make([]parquet.ColumnChunk, len(base))
+	for i, c := range base {
+		chunks[i] = &trackingColumnChunk{ColumnChunk: c, opens: g.opens, closes: g.closes}
+	}
+	return chunks
+}
+
+type trackingColumnChunk struct {
+	parquet.ColumnChunk
+	opens  *atomic.Int64
+	closes *atomic.Int64
+}
+
+func (c *trackingColumnChunk) Pages() parquet.Pages {
+	c.opens.Add(1)
+	return &trackingPages{Pages: c.ColumnChunk.Pages(), closes: c.closes}
+}
+
+type trackingPages struct {
+	parquet.Pages
+	closes *atomic.Int64
+}
+
+func (p *trackingPages) Close() error {
+	p.closes.Add(1)
+	return p.Pages.Close()
+}
+
+func TestMultiPagesSeekReusesActiveChunk(t *testing.T) {
+	type Record struct {
+		ID int64 `parquet:"id"`
+	}
+
+	makeRG := func(start, count int64) parquet.RowGroup {
+		buf := new(bytes.Buffer)
+		w := parquet.NewGenericWriter[Record](buf, parquet.PageBufferSize(64))
+		for i := range count {
+			if _, err := w.Write([]Record{{ID: start + i}}); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("close writer: %v", err)
+		}
+		f, err := parquet.OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+		if err != nil {
+			t.Fatalf("open file: %v", err)
+		}
+		if count == 0 {
+			return parquet.NewGenericBuffer[Record]()
+		}
+		return f.RowGroups()[0]
+	}
+
+	var opens, closes atomic.Int64
+	// Include a 0-row group between populated groups to verify target indexing.
+	rgs := []parquet.RowGroup{
+		&trackingRowGroup{RowGroup: makeRG(0, 10), opens: &opens, closes: &closes},
+		&trackingRowGroup{RowGroup: makeRG(0, 0), opens: &opens, closes: &closes},
+		&trackingRowGroup{RowGroup: makeRG(10, 20), opens: &opens, closes: &closes},
+		&trackingRowGroup{RowGroup: makeRG(30, 15), opens: &opens, closes: &closes},
+	}
+
+	multiRG := parquet.MultiRowGroup(rgs...)
+	pages := multiRG.ColumnChunks()[0].Pages()
+	defer pages.Close()
+
+	readOne := func(row int64) {
+		t.Helper()
+		if err := pages.SeekToRow(row); err != nil {
+			t.Fatalf("SeekToRow(%d): %v", row, err)
+		}
+		p, err := pages.ReadPage()
+		if err != nil {
+			t.Fatalf("ReadPage at row %d: %v", row, err)
+		}
+		defer parquet.Release(p)
+		vals := make([]parquet.Value, 1)
+		n, err := p.Values().ReadValues(vals)
+		if err != nil && !errors.Is(err, io.EOF) {
+			t.Fatalf("ReadValues at row %d: %v", row, err)
+		}
+		if n != 1 || vals[0].Int64() != row {
+			t.Fatalf("row %d: got n=%d val=%v, want %d", row, n, vals[0], row)
+		}
+	}
+
+	checkCounts := func(wantOpens, wantCloses int64) {
+		t.Helper()
+		if got := opens.Load(); got != wantOpens {
+			t.Fatalf("Pages() opens = %d, want %d", got, wantOpens)
+		}
+		if got := closes.Load(); got != wantCloses {
+			t.Fatalf("Pages.Close() closes = %d, want %d", got, wantCloses)
+		}
+	}
+
+	// First seek opens chunk 0; repeated forward and backward seeks within chunk 0 reuse it.
+	readOne(3)
+	checkCounts(1, 0)
+	readOne(7)
+	readOne(0)
+	readOne(9)
+	checkCounts(1, 0)
+
+	// Crossing into chunk 2 (past the 0-row chunk 1) closes chunk 0 and opens chunk 2.
+	readOne(15)
+	checkCounts(2, 1)
+	readOne(10)
+	readOne(29)
+	checkCounts(2, 1)
+
+	// Seeking backward to chunk 0 closes chunk 2 and reopens chunk 0.
+	readOne(5)
+	checkCounts(3, 2)
+
+	// Seeking past EOF closes the active chunk and returns io.EOF on ReadPage.
+	if err := pages.SeekToRow(45); err != nil {
+		t.Fatalf("SeekToRow(45): %v", err)
+	}
+	checkCounts(3, 3)
+	if _, err := pages.ReadPage(); !errors.Is(err, io.EOF) {
+		t.Fatalf("ReadPage past EOF: got %v, want io.EOF", err)
+	}
+
+	// Seeking back to a valid row after EOF opens chunk 3.
+	readOne(35)
+	checkCounts(4, 3)
+	readOne(44)
+	checkCounts(4, 3)
+}
