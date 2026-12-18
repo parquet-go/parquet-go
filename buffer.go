@@ -840,6 +840,23 @@ func releaseAndDetachValues(page Page) {
 	}
 }
 
+// pageValues returns a ValueReader for page without detaching pooled
+// dictionary buffers. Callers must ensure no returned Value outlives the
+// page's Release.
+func pageValues(page Page) ValueReader {
+	switch p := page.(type) {
+	case *bufferedPage:
+		return p.Page.Values()
+	case *convertedPage:
+		return &convertedValueReader{
+			reader:            pageValues(p.page),
+			targetColumnIndex: p.targetColumnIndex,
+		}
+	default:
+		return page.Values()
+	}
+}
+
 func pageDictionary(page Page) Dictionary {
 	for {
 		switch p := page.(type) {

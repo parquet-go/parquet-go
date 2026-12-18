@@ -1840,10 +1840,15 @@ func (c *convertedRowGroup) Schema() *Schema                 { return c.conv.Sch
 func (c *convertedRowGroup) SortingColumns() []SortingColumn { return c.sorting }
 func (c *convertedRowGroup) Rows() Rows {
 	rows := c.rowGroup.Rows()
+	var pr pooledRows
+	if p, ok := rows.(pooledRows); ok && canPoolConversion(c.conv) && nodeCopiesAssignedValues(c.rowGroup.Schema()) {
+		pr = p
+	}
 	return &convertedRows{
-		Closer: rows,
-		rows:   rows,
-		conv:   c.conv,
+		Closer:     rows,
+		rows:       rows,
+		pooledRows: pr,
+		conv:       c.conv,
 	}
 }
 
@@ -1855,8 +1860,9 @@ func ConvertRowReader(rows RowReader, conv Conversion) RowReaderWithSchema {
 
 type convertedRows struct {
 	io.Closer
-	rows RowReadSeeker
-	conv Conversion
+	rows       RowReadSeeker
+	pooledRows pooledRows
+	conv       Conversion
 }
 
 func (c *convertedRows) ReadRows(rows []Row) (int, error) {
@@ -1869,6 +1875,28 @@ func (c *convertedRows) ReadRows(rows []Row) (int, error) {
 		}
 	}
 	return n, err
+}
+
+func (c *convertedRows) setPooled(pooled bool) *[]Page {
+	if c.pooledRows != nil {
+		return c.pooledRows.setPooled(pooled)
+	}
+	return nil
+}
+
+func (c *convertedRows) releaseDeferred() {
+	if c.pooledRows != nil {
+		c.pooledRows.releaseDeferred()
+	}
+}
+
+func canPoolConversion(conv Conversion) bool {
+	switch conv.(type) {
+	case *conversion, identity:
+		return nodeCopiesAssignedValues(conv.Schema())
+	default:
+		return false
+	}
 }
 
 func (c *convertedRows) Schema() *Schema {
