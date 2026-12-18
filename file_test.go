@@ -1362,6 +1362,76 @@ func TestAsyncPagesSeekReadCount(t *testing.T) {
 	}
 }
 
+// TestGenericReaderSeekReadCount verifies that seeking forward in small steps
+// across a multi-row-group file via GenericReader reuses the active chunk's
+// page reader in both sync and async modes.
+func TestGenericReaderSeekReadCount(t *testing.T) {
+	const numRows int64 = 2_000
+	data := makeSeekBenchFile(t, numRows)
+
+	for _, mode := range []parquet.ReadMode{parquet.ReadModeSync, parquet.ReadModeAsync} {
+		t.Run(readModeToString(mode), func(t *testing.T) {
+			countReads := func(stepSize int64) int64 {
+				ctr := &countingReaderAt{ra: bytes.NewReader(data)}
+				f, err := parquet.OpenFile(ctr, int64(len(data)),
+					parquet.SkipBloomFilters(true),
+					parquet.FileReadMode(mode),
+					parquet.ReadBufferSize(90*1024),
+				)
+				if err != nil {
+					t.Fatalf("open file: %v", err)
+				}
+				ctr.reads.Store(0)
+
+				r := parquet.NewGenericReader[benchRow](f)
+				row := make([]benchRow, 1)
+				if stepSize == 0 {
+					for {
+						_, err := r.Read(row)
+						if errors.Is(err, io.EOF) {
+							break
+						}
+						if err != nil {
+							t.Fatalf("read row: %v", err)
+						}
+					}
+				} else {
+					for pos := int64(0); pos < numRows; pos += stepSize {
+						if err := r.SeekToRow(pos); err != nil {
+							t.Fatalf("seek row %d: %v", pos, err)
+						}
+						_, err := r.Read(row)
+						if errors.Is(err, io.EOF) {
+							break
+						}
+						if err != nil {
+							t.Fatalf("read row %d: %v", pos, err)
+						}
+					}
+				}
+				if err := r.Close(); err != nil {
+					t.Fatalf("close reader: %v", err)
+				}
+				return ctr.reads.Load()
+			}
+
+			seqReads := countReads(0)
+			// Sync mode should never exceed a sequential scan; async mode can
+			// have a modest overhead at page boundaries on repeated columns.
+			maxExpected := seqReads
+			if mode == parquet.ReadModeAsync {
+				maxExpected = seqReads * 2
+			}
+			for _, step := range []int64{7, 29, 61} {
+				seekReads := countReads(step)
+				if seekReads > maxExpected {
+					t.Errorf("step=%d: got %d ReadAt calls, want <= %d (sequential scan: %d)", step, seekReads, maxExpected, seqReads)
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkSeekThroughFile reads / seeks through the whole file while tracking the number of reads.
 // Hypothesis: seeking through the whole file should always require equal or fewer reads than reading
 // the whole file.
