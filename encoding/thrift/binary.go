@@ -231,6 +231,12 @@ func (r *binaryReader) read(n int) ([]byte, error) {
 }
 
 func (r *binaryReader) readFull(b []byte) (int, error) {
+	// A bytes.Reader with enough input fills b in one read.
+	if src, ok := r.r.(*bytes.Reader); ok && len(b) > 0 && len(b) <= src.Len() {
+		n, err := src.Read(b)
+		r.n += n
+		return n, err
+	}
 	n, err := io.ReadFull(r.r, b)
 	r.n += n
 	return n, err

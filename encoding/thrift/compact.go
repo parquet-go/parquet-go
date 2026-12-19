@@ -200,7 +200,18 @@ func (r *compactReader) ReadByte() (byte, error) {
 var _, errVarintOverflow = binary.ReadUvarint(bytes.NewReader(bytes.Repeat([]byte{0x80}, binary.MaxVarintLen64)))
 
 func (r *compactReader) readVarintBits() (uint64, error) {
-	if src, ok := r.Reader().(*bufio.Reader); ok {
+	switch src := r.Reader().(type) {
+	case *bytes.Reader:
+		b, err := src.ReadByte()
+		if err != nil {
+			return 0, err
+		}
+		if b < 0x80 {
+			r.binary.n++
+			return uint64(b), nil
+		}
+		return r.readVarintBytes(uint64(b&0x7f), 1)
+	case *bufio.Reader:
 		// Peek only at bytes already buffered so we never wait for
 		// input beyond the varint. Fall back for refills and overflow.
 		if n := src.Buffered(); n > 0 {
@@ -228,12 +239,10 @@ func (r *compactReader) readVarintBits() (uint64, error) {
 			}
 		}
 	}
-	return r.readVarintBytes()
+	return r.readVarintBytes(0, 0)
 }
 
-func (r *compactReader) readVarintBytes() (uint64, error) {
-	var u uint64
-	var n int
+func (r *compactReader) readVarintBytes(u uint64, n int) (uint64, error) {
 	var last byte
 	var err error
 	// As in binary.ReadUvarint, accumulate continuation bytes even on
