@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"math"
 	"reflect"
 	"testing"
 
@@ -267,4 +268,75 @@ func TestUnsupportedColumnOrderIgnoresStatisticsAndIndex(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestIEEE754TotalOrderChunkBounds(t *testing.T) {
+	type row struct {
+		D float64
+		F float32
+		H [2]byte
+	}
+	negZero := float32(math.Copysign(0, -1))
+	rows := []row{
+		{-1.5, negZero, [2]byte{0, 0xfc}}, // -Inf in binary16
+		{math.NaN(), 0, [2]byte{}},
+		{2.5, 0, [2]byte{0, 0x7c}}, // +Inf in binary16
+	}
+	var buf bytes.Buffer
+	if err := parquet.Write(&buf, rows, parquet.DataPageStatistics(false)); err != nil {
+		t.Fatal(err)
+	}
+	order := testColumnOrder{Value: &testIEEE754TotalOrder{}}
+	bounds := []struct {
+		min, max []byte
+		nans     int64
+	}{
+		{parquet.DoubleValue(-1.5).Bytes(), parquet.DoubleValue(2.5).Bytes(), 1},
+		{parquet.FloatValue(negZero).Bytes(), parquet.FloatValue(0).Bytes(), 0},
+		{rows[0].H[:], rows[2].H[:], 0},
+	}
+	data := withColumnOrders(t, buf.Bytes(), []testColumnOrder{order, order, order}, func(m *format.FileMetaData) {
+		m.Schema[3].LogicalType.Value = new(format.Float16Type)
+		for i, b := range bounds {
+			stats := &m.RowGroups[0].Columns[i].MetaData.Statistics
+			stats.NaNCount.Set(b.nans)
+			stats.MinValue, stats.MaxValue = b.min, b.max
+		}
+	})
+	f, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, chunk := range f.RowGroups()[0].ColumnChunks() {
+		min, max, ok := chunk.(*parquet.FileColumnChunk).Bounds()
+		if !ok || !bytes.Equal(min.Bytes(), bounds[i].min) || !bytes.Equal(max.Bytes(), bounds[i].max) {
+			t.Errorf("column %d Bounds() = (%v, %v, %t), want (%x, %x, true)", i, min, max, ok, bounds[i].min, bounds[i].max)
+		}
+		if _, err := chunk.ColumnIndex(); !errors.Is(err, parquet.ErrMissingColumnIndex) {
+			t.Errorf("column %d ColumnIndex() error = %v, want ErrMissingColumnIndex", i, err)
+		}
+	}
+
+	// Keep the decoded footer but invalidate one statistic at a time.
+	chunk := f.RowGroups()[0].ColumnChunks()[1].(*parquet.FileColumnChunk)
+	stats := &f.Metadata().RowGroups[0].Columns[1].MetaData.Statistics
+	original := *stats
+	for _, tc := range []struct {
+		name   string
+		change func()
+	}{
+		{"missing NaN count", func() { stats.NaNCount.Reset() }},
+		{"negative NaN count", func() { stats.NaNCount.Set(-1) }},
+		{"invalid null count", func() { stats.NullCount = 4 }},
+		{"all NaN or null", func() { stats.NaNCount.Set(2); stats.NullCount = 1 }},
+		{"NaN endpoint", func() { stats.MaxValue = parquet.FloatValue(float32(math.NaN())).Bytes() }},
+		{"reversed zeros", func() { stats.MinValue, stats.MaxValue = stats.MaxValue, stats.MinValue }},
+		{"short min", func() { stats.MinValue = stats.MinValue[:2] }},
+	} {
+		*stats = original
+		tc.change()
+		if min, max, ok := chunk.Bounds(); ok {
+			t.Errorf("%s: Bounds() = (%v, %v, true), want ok=false", tc.name, min, max)
+		}
+	}
 }

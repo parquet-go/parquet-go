@@ -56,6 +56,14 @@ func (c *Column) usesInt96TimestampOrder() bool {
 	return ok
 }
 
+func (c *Column) usesIEEE754TotalOrder() bool {
+	if c.order == nil {
+		return false
+	}
+	_, ok := c.order.Value.(*format.IEEE754TotalOrder)
+	return ok
+}
+
 func (c *Column) supportsBounds() bool {
 	return !c.ignoreOrder || c.usesInt96TimestampOrder()
 }
@@ -433,6 +441,12 @@ func (cl *columnLoader) open(file *File, metadata *format.FileMetaData, columnIn
 				if !c.ignoreOrder {
 					c.order = order
 				}
+			case *format.IEEE754TotalOrder:
+				if !c.ignoreOrder {
+					c.order = order
+				}
+				// Only footer bounds are supported, not page indexes or row sorting.
+				c.ignoreOrder = true
 			case *format.Int96TimestampOrder:
 				if !c.ignoreOrder && c.typ.Kind() == Int96 {
 					c.order = order

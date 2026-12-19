@@ -997,13 +997,20 @@ func (c *FileColumnChunk) Column() int { return int(c.column.Index()) }
 // ok is false when either statistic is missing, when the column order is
 // undefined or unsupported, or when a FLOAT or DOUBLE statistic is NaN.
 //
-// Bounds honor TYPE_ORDER and, for INT96, INT96_TIMESTAMP_ORDER. Under
+// Under IEEE_754_TOTAL_ORDER, Bounds returns the non-NaN extrema of FLOAT,
+// DOUBLE and FLOAT16 columns, preserving signed zeros. It requires nan_count
+// and returns ok=false when there are no non-NaN values.
+//
+// Bounds also honor TYPE_ORDER and, for INT96, INT96_TIMESTAMP_ORDER. Under
 // TYPE_ORDER a floating-point minimum of +0 also admits -0, and a maximum
 // of -0 also admits +0. Bounds
 // returns the stored endpoints with their signs unchanged, so callers that
 // need both zeros covered widen a +0 minimum to -0 and a -0 maximum to +0.
 func (c *FileColumnChunk) Bounds() (min, max Value, ok bool) {
 	if !c.column.supportsBounds() {
+		if c.column.usesIEEE754TotalOrder() {
+			return c.ieee754Bounds()
+		}
 		return min, max, false
 	}
 	stats := &c.chunk.MetaData.Statistics
@@ -1033,6 +1040,42 @@ func (c *FileColumnChunk) Bounds() (min, max Value, ok bool) {
 		}
 	}
 	return min, max, ok
+}
+
+func (c *FileColumnChunk) ieee754Bounds() (min, max Value, ok bool) {
+	stats := &c.chunk.MetaData.Statistics
+	nans, present := stats.NaNCount.Get()
+	if !present || nans < 0 || stats.NullCount < 0 || stats.NullCount > c.NumValues() {
+		return min, max, false
+	}
+	// When all non-null values are NaNs, even valid extrema are NaNs.
+	if nans >= c.NumValues()-stats.NullCount {
+		return min, max, false
+	}
+
+	var lo, hi float64
+	switch c.Type().(type) {
+	case floatType:
+		if len(stats.MinValue) != 4 || len(stats.MaxValue) != 4 {
+			return min, max, false
+		}
+		min, max = Float.Value(stats.MinValue), Float.Value(stats.MaxValue)
+		lo, hi = float64(min.Float()), float64(max.Float())
+	case doubleType:
+		if len(stats.MinValue) != 8 || len(stats.MaxValue) != 8 {
+			return min, max, false
+		}
+		min, max = Double.Value(stats.MinValue), Double.Value(stats.MaxValue)
+		lo, hi = min.Double(), max.Double()
+	case float16Type:
+		min, max = FixedLenByteArray.Value(stats.MinValue), FixedLenByteArray.Value(stats.MaxValue)
+		lo, hi = float64(float16ToFloat32(stats.MinValue)), float64(float16ToFloat32(stats.MaxValue))
+	default:
+		return min, max, false
+	}
+	// A NaN endpoint is not a numeric bound. Total order also puts -0 before +0.
+	reversedZeros := lo == 0 && hi == 0 && !math.Signbit(lo) && math.Signbit(hi)
+	return min, max, lo <= hi && !reversedZeros
 }
 
 // Pages returns a page reader for the column chunk.
