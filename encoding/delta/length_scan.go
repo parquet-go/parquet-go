@@ -44,10 +44,7 @@ func newInt32BlockReader(src []byte) (*int32BlockReader, error) {
 	if err := checkBinaryPackedSize(totalValues, blockSize, numMiniBlocks, len(rest), 0, 4); err != nil {
 		return nil, err
 	}
-	scratchLen := blockSize
-	if scratchLen < 1 {
-		scratchLen = 1
-	}
+	scratchLen := max(blockSize, 1)
 	return &int32BlockReader{
 		src:           rest,
 		blockSize:     blockSize,
