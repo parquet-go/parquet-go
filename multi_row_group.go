@@ -176,8 +176,8 @@ func (c *multiColumnChunk) ColumnIndex() (ColumnIndex, error) {
 			return nil, err
 		}
 		// A combined index compares boundaries using the column type. It
-		// cannot combine timestamp-ordered bounds with that comparison.
-		if columnIndexUsesInt96TimestampOrder(index) {
+		// cannot combine bounds ordered by a different comparator.
+		if columnIndexUsesNonDefaultOrder(index) {
 			return nil, ErrMissingColumnIndex
 		}
 		indexes[i] = index

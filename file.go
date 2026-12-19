@@ -867,7 +867,7 @@ func (g *FileRowGroup) init(file *File, columns []*Column, rowGroup *format.RowG
 		if chunk.CryptoMetadata.Value == nil || fileColumnChunks[i].decryptionKey != nil {
 			j := (int(rowGroup.Ordinal) * len(columns)) + i
 			if columns[i].supportsBounds() && len(file.columnIndexes) > 0 && chunk.ColumnIndexOffset > 0 {
-				if index, ok := makeFileColumnIndex(&file.columnIndexes[j], columns[i]); ok {
+				if index, ok := fileColumnChunks[i].makeColumnIndex(&file.columnIndexes[j]); ok {
 					fileColumnIndexes[i] = index
 					fileColumnChunks[i].columnIndex.Store(&fileColumnIndexes[i])
 				}
@@ -1007,10 +1007,14 @@ func (c *FileColumnChunk) Column() int { return int(c.column.Index()) }
 // returns the stored endpoints with their signs unchanged, so callers that
 // need both zeros covered widen a +0 minimum to -0 and a -0 maximum to +0.
 func (c *FileColumnChunk) Bounds() (min, max Value, ok bool) {
-	if !c.column.supportsBounds() {
-		if c.column.usesIEEE754TotalOrder() {
-			return c.ieee754Bounds()
+	if c.column.usesIEEE754TotalOrder() {
+		if _, ok := c.ieee754NaNCount(); !ok {
+			return min, max, false
 		}
+		stats := &c.chunk.MetaData.Statistics
+		return ieee754NumericBounds(c.Type(), stats.MinValue, stats.MaxValue)
+	}
+	if !c.column.supportsBounds() {
 		return min, max, false
 	}
 	stats := &c.chunk.MetaData.Statistics
@@ -1042,34 +1046,32 @@ func (c *FileColumnChunk) Bounds() (min, max Value, ok bool) {
 	return min, max, ok
 }
 
-func (c *FileColumnChunk) ieee754Bounds() (min, max Value, ok bool) {
+// A numeric range requires at least one value that is neither null nor NaN.
+func (c *FileColumnChunk) ieee754NaNCount() (int64, bool) {
 	stats := &c.chunk.MetaData.Statistics
 	nans, present := stats.NaNCount.Get()
-	if !present || nans < 0 || stats.NullCount < 0 || stats.NullCount > c.NumValues() {
-		return min, max, false
-	}
-	// When all non-null values are NaNs, even valid extrema are NaNs.
-	if nans >= c.NumValues()-stats.NullCount {
-		return min, max, false
-	}
+	return nans, present && nans >= 0 && stats.NullCount >= 0 &&
+		stats.NullCount <= c.NumValues() && nans < c.NumValues()-stats.NullCount
+}
 
+func ieee754NumericBounds(typ Type, low, high []byte) (min, max Value, ok bool) {
 	var lo, hi float64
-	switch c.Type().(type) {
+	switch typ.(type) {
 	case floatType:
-		if len(stats.MinValue) != 4 || len(stats.MaxValue) != 4 {
+		if len(low) != 4 || len(high) != 4 {
 			return min, max, false
 		}
-		min, max = Float.Value(stats.MinValue), Float.Value(stats.MaxValue)
+		min, max = Float.Value(low), Float.Value(high)
 		lo, hi = float64(min.Float()), float64(max.Float())
 	case doubleType:
-		if len(stats.MinValue) != 8 || len(stats.MaxValue) != 8 {
+		if len(low) != 8 || len(high) != 8 {
 			return min, max, false
 		}
-		min, max = Double.Value(stats.MinValue), Double.Value(stats.MaxValue)
+		min, max = Double.Value(low), Double.Value(high)
 		lo, hi = min.Double(), max.Double()
 	case float16Type:
-		min, max = FixedLenByteArray.Value(stats.MinValue), FixedLenByteArray.Value(stats.MaxValue)
-		lo, hi = float64(float16ToFloat32(stats.MinValue)), float64(float16ToFloat32(stats.MaxValue))
+		min, max = FixedLenByteArray.Value(low), FixedLenByteArray.Value(high)
+		lo, hi = float64(float16ToFloat32(low)), float64(float16ToFloat32(high))
 	default:
 		return min, max, false
 	}
@@ -1099,7 +1101,9 @@ func (c *FileColumnChunk) PagesFrom(reader io.ReaderAt) *FilePages {
 }
 
 // ColumnIndex returns the column index of the column chunk, or an error if it
-// didn't exist or couldn't be read.
+// didn't exist or couldn't be read. IEEE 754 total-order indexes require
+// matching NaN counts and numeric bounds on every non-null page.
+// A page with only NaNs and nulls disables the index for the chunk.
 func (c *FileColumnChunk) ColumnIndex() (ColumnIndex, error) {
 	index, err := c.ColumnIndexFrom(c.file.reader)
 	if err != nil {
@@ -1230,7 +1234,7 @@ func (c *FileColumnChunk) readColumnIndexFrom(reader io.ReaderAt) (*FileColumnIn
 	if decErr != nil {
 		return nil, fmt.Errorf("decode column index: rowGroup=%d columnChunk=%d/%d: %w", c.rowGroup.Ordinal, c.Column(), len(c.rowGroup.Columns), decErr)
 	}
-	fileIndex, ok := makeFileColumnIndex(&columnIndex, c.column)
+	fileIndex, ok := c.makeColumnIndex(&columnIndex)
 	if !ok {
 		return nil, nil
 	}
