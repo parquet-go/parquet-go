@@ -1,7 +1,6 @@
 package thrift
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/binary"
 	"fmt"
@@ -49,6 +48,11 @@ func (r *compactReader) BytesRead() int {
 	return r.binary.BytesRead()
 }
 
+// Discard skips up to n bytes and includes them in BytesRead.
+func (r *compactReader) Discard(n int) (int, error) {
+	return r.binary.Discard(n)
+}
+
 func (r *compactReader) ReadBool() (bool, error) {
 	return r.binary.ReadBool()
 }
@@ -84,12 +88,7 @@ func (r *compactReader) ReadBytes() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	b, err := readLengthBytes(r.Reader(), n)
-	if err != nil {
-		return nil, err
-	}
-	r.binary.n += n
-	return b, nil
+	return r.binary.readLengthBytes(n)
 }
 
 func (r *compactReader) ReadString() (string, error) {
@@ -194,22 +193,7 @@ func (r *compactReader) ReadByte() (byte, error) {
 }
 
 func (r *compactReader) readUvarint(typ string, max uint64) (uint64, error) {
-	var br io.ByteReader
-
-	switch x := r.Reader().(type) {
-	case *bytes.Buffer:
-		br = x
-	case *bytes.Reader:
-		br = x
-	case *bufio.Reader:
-		br = x
-	case io.ByteReader:
-		br = x
-	default:
-		br = &r.binary
-	}
-
-	u, err := binary.ReadUvarint(br)
+	u, err := binary.ReadUvarint(&r.binary)
 	if err == nil {
 		if u > max {
 			err = fmt.Errorf("%s varint out of range: %d > %d", typ, u, max)
@@ -219,22 +203,7 @@ func (r *compactReader) readUvarint(typ string, max uint64) (uint64, error) {
 }
 
 func (r *compactReader) readVarint(typ string, min, max int64) (int64, error) {
-	var br io.ByteReader
-
-	switch x := r.Reader().(type) {
-	case *bytes.Buffer:
-		br = x
-	case *bytes.Reader:
-		br = x
-	case *bufio.Reader:
-		br = x
-	case io.ByteReader:
-		br = x
-	default:
-		br = &r.binary
-	}
-
-	v, err := binary.ReadVarint(br)
+	v, err := binary.ReadVarint(&r.binary)
 	if err == nil {
 		if v < min || v > max {
 			err = fmt.Errorf("%s varint out of range: %d not in [%d;%d]", typ, v, min, max)
