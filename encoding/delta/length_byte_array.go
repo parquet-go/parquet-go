@@ -45,11 +45,12 @@ func (e *LengthByteArrayEncoding) DecodeByteArray(dst []byte, src []byte, offset
 	// the length list is expanded. A zero-width block list can name hundreds
 	// of millions of values in a few kilobytes; allocating that list and then
 	// panicking in the offset buffer does not free the list.
-	if n, _, err := deltalength.ValueCount(src); err != nil {
+	n, _, err := deltalength.ValueCount(src)
+	if err != nil {
 		return dst, offsets, e.wrap(fmt.Errorf("byte array offset count %d overflows", n))
 	}
 
-	if deltaLengthCountExceeds(src, maxEagerDeltaLengthValues) {
+	if n > maxEagerDeltaLengthValues {
 		if err := checkDeltaLengthByteArrayBounds(src); err != nil {
 			return dst, offsets, e.wrap(err)
 		}
@@ -58,7 +59,7 @@ func (e *LengthByteArrayEncoding) DecodeByteArray(dst []byte, src []byte, offset
 	length := getInt32Buffer()
 	defer putInt32Buffer(length)
 
-	src, err := length.decode(src)
+	src, err = length.decode(src)
 	if err != nil {
 		return dst, offsets, e.wrap(err)
 	}
@@ -98,15 +99,16 @@ func (e *LengthByteArrayEncoding) DecodeByteArray(dst []byte, src []byte, offset
 }
 
 func (e *LengthByteArrayEncoding) EstimateDecodeByteArraySize(src []byte) int {
-	if _, _, err := deltalength.ValueCount(src); err != nil {
+	n, _, err := deltalength.ValueCount(src)
+	if err != nil {
 		return 0
 	}
-	if deltaLengthCountExceeds(src, maxEagerDeltaLengthValues) {
-		n, ok := estimateDeltaLengthByteArraySize(src)
+	if n > maxEagerDeltaLengthValues {
+		size, ok := estimateDeltaLengthByteArraySize(src)
 		if !ok {
 			return 0
 		}
-		return n
+		return size
 	}
 	length := getInt32Buffer()
 	defer putInt32Buffer(length)

@@ -132,37 +132,6 @@ func deltaLengthCountExceeds(src []byte, limit int) bool {
 	return ok && n > limit
 }
 
-// byteArrayLengthCountExceeds reports whether either DELTA_BYTE_ARRAY length
-// stream declares more than limit values. The prefix stream is walked with a
-// bounded scratch buffer so the suffix header can be read without expanding
-// either length list.
-func byteArrayLengthCountExceeds(src []byte, limit int) bool {
-	if deltaLengthCountExceeds(src, limit) {
-		return true
-	}
-	rest, err := skipInt32Stream(src)
-	if err != nil {
-		return true
-	}
-	return deltaLengthCountExceeds(rest, limit)
-}
-
-func skipInt32Stream(src []byte) ([]byte, error) {
-	r, err := newInt32BlockReader(src)
-	if err != nil {
-		return src, err
-	}
-	for {
-		values, err := r.next()
-		if err != nil {
-			return r.src, err
-		}
-		if len(values) == 0 {
-			return r.src, nil
-		}
-	}
-}
-
 // checkDeltaLengthByteArrayBounds walks a DELTA_LENGTH_BYTE_ARRAY length
 // stream without allocating the full length list. It rejects negative lengths
 // and totals that cannot fit in the payload that follows the stream.

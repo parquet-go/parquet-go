@@ -40,6 +40,17 @@ func TestCorruptZeroWidthDeltaLengthsRejectWithoutHugeAlloc(t *testing.T) {
 			return err
 		})
 	})
+	t.Run("DELTA_BYTE_ARRAY/suffix_only", func(t *testing.T) {
+		// Prefix stays small so the suffix header is what forces the bound.
+		smallPrefix := zeroWidthDeltaStream(1, 0, 0)
+		hugeSuffix := zeroWidthDeltaStream(declared, 1, 1)
+		src := append(append([]byte{}, smallPrefix...), hugeSuffix...)
+		enc := &ByteArrayEncoding{}
+		assertCorruptDeltaPageBounded(t, src, enc.EstimateDecodeByteArraySize, func(src []byte) error {
+			_, _, err := enc.DecodeByteArray(nil, src, nil)
+			return err
+		})
+	})
 }
 
 func TestDeltaLengthScanMatchesDecodeOnValidPages(t *testing.T) {
@@ -123,7 +134,7 @@ func TestLargeValidZeroWidthEmptyValuesStillDecode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !byteArrayLengthCountExceeds(bytePage, maxEagerDeltaLengthValues) {
+	if !deltaLengthCountExceeds(bytePage, maxEagerDeltaLengthValues) {
 		t.Fatal("encoded empty DELTA_BYTE_ARRAY page did not exceed the eager length-count threshold")
 	}
 	if got := byteEnc.EstimateDecodeByteArraySize(bytePage); got != 0 {
