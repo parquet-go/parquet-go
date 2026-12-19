@@ -3840,3 +3840,107 @@ func TestMergeRowGroupsDescendingSortingColumns(t *testing.T) {
 		}
 	})
 }
+
+// The merged schema orders fields by name, so reading the merge into a struct
+// that declares them in another order goes through ConvertRowGroup.
+func TestMergeRowGroupsReadWithOtherFieldOrder(t *testing.T) {
+	type row struct {
+		Time int64  `parquet:"time"`
+		Host string `parquet:"host"`
+	}
+	type timeOnly struct {
+		Time int64 `parquet:"time"`
+	}
+	sorting := parquet.SortingColumns(parquet.Ascending("time"))
+
+	for _, test := range []struct {
+		name   string
+		a, b   []int64
+		dedupe bool
+		want   []int64
+	}{
+		{name: "overlapping", a: []int64{1, 3, 5}, b: []int64{2, 4, 6}, want: []int64{1, 2, 3, 4, 5, 6}},
+		{name: "disjoint", a: []int64{4, 5, 6}, b: []int64{1, 2, 3}, want: []int64{1, 2, 3, 4, 5, 6}},
+		{name: "duplicates", a: []int64{1, 2, 3}, b: []int64{2, 3, 4}, dedupe: true, want: []int64{1, 2, 3, 4}},
+		{name: "duplicates in one group", a: []int64{1, 1, 2}, dedupe: true, want: []int64{1, 2}},
+		{name: "empty"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var rowGroups []parquet.RowGroup
+			for _, times := range [][]int64{test.a, test.b} {
+				buffer := parquet.NewGenericBuffer[row](parquet.SortingRowGroupConfig(sorting))
+				for _, v := range times {
+					if _, err := buffer.Write([]row{{Time: v, Host: "h"}}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				rowGroups = append(rowGroups, buffer)
+			}
+			merged, err := parquet.MergeRowGroups(rowGroups, parquet.SortingRowGroupConfig(
+				sorting, parquet.DropDuplicatedRows(test.dedupe)))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var got []int64
+			reader := parquet.NewGenericRowGroupReader[row](merged)
+			defer reader.Close()
+			for r, err := range reader.Iter() {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if r.Host != "h" {
+					t.Errorf("host = %q, want h", r.Host)
+				}
+				got = append(got, r.Time)
+			}
+			if !slices.Equal(got, test.want) {
+				t.Errorf("read %v, want %v", got, test.want)
+			}
+
+			got = nil
+			projected := parquet.NewGenericRowGroupReader[timeOnly](merged)
+			defer projected.Close()
+			for r, err := range projected.Iter() {
+				if err != nil {
+					t.Fatal(err)
+				}
+				got = append(got, r.Time)
+			}
+			if !slices.Equal(got, test.want) {
+				t.Errorf("projected %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
+func TestConvertRowGroupTwice(t *testing.T) {
+	type millis struct {
+		Time int64 `parquet:"time,timestamp(millisecond)"`
+	}
+	type micros struct {
+		Time int64 `parquet:"time,timestamp(microsecond)"`
+	}
+	type nanos struct {
+		Time int64 `parquet:"time,timestamp(nanosecond)"`
+	}
+	buffer := parquet.NewGenericBuffer[millis]()
+	if _, err := buffer.Write([]millis{{Time: 1}}); err != nil {
+		t.Fatal(err)
+	}
+
+	rowGroup := parquet.RowGroup(buffer)
+	for _, schema := range []*parquet.Schema{parquet.SchemaOf(micros{}), parquet.SchemaOf(nanos{})} {
+		conv, err := parquet.Convert(schema, rowGroup.Schema())
+		if err != nil {
+			t.Fatal(err)
+		}
+		rowGroup = parquet.ConvertRowGroup(rowGroup, conv)
+	}
+
+	rows := rowGroup.Rows()
+	defer rows.Close()
+	if got := readAllInt64Values(t, rows); !slices.Equal(got, []int64{1_000_000}) {
+		t.Errorf("read %v ns, want [1000000]", got)
+	}
+}

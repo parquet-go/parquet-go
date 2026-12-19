@@ -1114,10 +1114,17 @@ func ConvertRowGroup(rowGroup RowGroup, conv Conversion) RowGroup {
 		sorting = append(sorting, col)
 	}
 
-	masked := maskMissingRowGroupColumns(rowGroup, conv)
-	rowConversion := conv
-	if c, ok := conv.(*conversion); ok && len(masked.columns) < len(rowGroupColumns) {
-		rowConversion = &conversion{columns: c.columns, schema: c.schema, original: c}
+	source, rowConversion := rowGroup, conv
+	switch rowGroup.(type) {
+	case *mergedRowGroup, *sortedSegmentRowGroup, *dedupRowGroup, *convertedRowGroup:
+		// These merge, deduplicate or convert in Rows. Masking reads their
+		// column chunks directly, which would skip that work.
+	default:
+		masked := maskMissingRowGroupColumns(rowGroup, conv)
+		if c, ok := conv.(*conversion); ok && len(masked.columns) < len(rowGroupColumns) {
+			rowConversion = &conversion{columns: c.columns, schema: c.schema, original: c}
+		}
+		source = masked
 	}
 
 	return &convertedRowGroup{
@@ -1129,7 +1136,7 @@ func ConvertRowGroup(rowGroup RowGroup, conv Conversion) RowGroup {
 		// Columns of the source row group which do not exist in the target are
 		// masked to prevent loading unneeded pages when reading rows from the
 		// converted row group.
-		rowGroup: masked,
+		rowGroup: source,
 		columns:  columns,
 		sorting:  sorting,
 		conv:     rowConversion,
