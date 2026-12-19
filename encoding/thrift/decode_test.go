@@ -3,9 +3,11 @@ package thrift_test
 import (
 	"bufio"
 	"bytes"
+	"encoding/binary"
 	"io"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/parquet-go/parquet-go/encoding/thrift"
 )
@@ -112,4 +114,73 @@ func TestReadMessageBytesRead(t *testing.T) {
 			t.Errorf("%T: BytesRead() = %d, want %d", src, n, len(data))
 		}
 	}
+
+	// End partway through the second chunk of the name.
+	const short = 5000
+	r := p.NewReader(bufio.NewReader(bytes.NewReader(data[:short])))
+	if _, err := r.ReadMessage(); err != io.ErrUnexpectedEOF {
+		t.Fatalf("truncated message: got %v, want unexpected EOF", err)
+	}
+	if n := r.BytesRead(); n != short {
+		t.Errorf("truncated message: BytesRead() = %d, want %d", n, short)
+	}
+}
+
+func TestCompactVarintBytesRead(t *testing.T) {
+	p := &thrift.CompactProtocol{}
+	for _, data := range [][]byte{
+		{0x81}, {}, {2}, {0xc1, 1}, {0x81, 0}, // includes a non-minimal encoding
+		{0x80, 0x80}, {0x80, 0x80, 1},
+		binary.AppendVarint(nil, -1<<63),
+		bytes.Repeat([]byte{0xff}, 10),
+		append(bytes.Repeat([]byte{0xff}, 9), 2, 2), // overflow followed by 1
+	} {
+		ref := bytes.NewReader(data)
+		want, wantErr := binary.ReadVarint(ref)
+		n := len(data) - ref.Len()
+		buffered := bufio.NewReader(bytes.NewReader(data))
+		if _, err := buffered.Peek(len(data)); err != nil {
+			t.Fatal(err)
+		}
+		for _, src := range []io.Reader{
+			bytes.NewReader(data), bytes.NewBuffer(data), highBitEOFReader{bytes.NewReader(data)},
+			buffered, bufio.NewReader(bytes.NewReader(data)),
+			struct{ io.Reader }{bytes.NewReader(data)},
+		} {
+			r := p.NewReader(src)
+			if v, err := r.ReadInt64(); v != want || err != wantErr || r.BytesRead() != n {
+				t.Fatalf("%T on %x: got (%d, %v) after %d bytes, want (%d, %v) after %d", src, data, v, err, r.BytesRead(), want, wantErr, n)
+			}
+			if src == buffered && wantErr == nil {
+				if err := buffered.UnreadByte(); err != nil {
+					t.Fatal(err)
+				}
+				if b, err := buffered.ReadByte(); err != nil || b != data[n-1] {
+					t.Fatalf("last byte of %x: got %x, %v", data, b, err)
+				}
+			}
+			if ref.Len() > 0 {
+				if v, err := r.ReadInt64(); err != nil || v != 1 || r.BytesRead() != len(data) {
+					t.Fatalf("%T after overflow: got (%d, %v) after %d bytes", src, v, err, r.BytesRead())
+				}
+			}
+		}
+	}
+
+	src := io.MultiReader(bytes.NewReader([]byte{0x81}), iotest.ErrReader(io.ErrClosedPipe))
+	r := p.NewReader(bufio.NewReader(src))
+	if v, err := r.ReadInt64(); v != -1 || err != io.ErrClosedPipe || r.BytesRead() != 1 {
+		t.Fatalf("interrupted varint: got (%d, %v) after %d bytes", v, err, r.BytesRead())
+	}
+}
+
+// A ByteReader need not return a zero byte on error.
+type highBitEOFReader struct{ *bytes.Reader }
+
+func (r highBitEOFReader) ReadByte() (byte, error) {
+	b, err := r.Reader.ReadByte()
+	if err != nil {
+		return 0xff, err
+	}
+	return b, nil
 }

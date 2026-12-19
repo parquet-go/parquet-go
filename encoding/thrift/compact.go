@@ -1,6 +1,7 @@
 package thrift
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"fmt"
@@ -72,7 +73,9 @@ func (r *compactReader) ReadInt32() (int32, error) {
 }
 
 func (r *compactReader) ReadInt64() (int64, error) {
-	return r.readVarint("int64", math.MinInt64, math.MaxInt64)
+	u, err := r.readVarintBits()
+	// Undo the compact protocol's zigzag encoding.
+	return int64(u>>1) ^ -int64(u&1), err
 }
 
 func (r *compactReader) ReadFloat64() (float64, error) {
@@ -192,8 +195,104 @@ func (r *compactReader) ReadByte() (byte, error) {
 	return r.binary.ReadByte()
 }
 
+// ReadUvarint's overflow error is unexported. Keep returning the same
+// error on the counted ByteReader path.
+var _, errVarintOverflow = binary.ReadUvarint(bytes.NewReader(bytes.Repeat([]byte{0x80}, binary.MaxVarintLen64)))
+
+func (r *compactReader) readVarintBits() (uint64, error) {
+	if src, ok := r.Reader().(*bufio.Reader); ok {
+		// Peek only at bytes already buffered so we never wait for
+		// input beyond the varint. Fall back for refills and overflow.
+		if n := src.Buffered(); n > 0 {
+			b, _ := src.Peek(n)
+			// For short values, direct reads cost less than decoding
+			// the slice and discarding the prefix.
+			if b[0] < 0x80 {
+				v, _ := src.ReadByte()
+				r.binary.n++
+				return uint64(v), nil
+			}
+			if n > 1 && b[1] < 0x80 {
+				lo, _ := src.ReadByte()
+				hi, _ := src.ReadByte()
+				r.binary.n += 2
+				return uint64(lo&0x7f) | uint64(hi)<<7, nil
+			}
+			if u, size := binary.Uvarint(b); size > 0 {
+				// Both operations fit in Buffered(). Finish with ReadByte
+				// so the caller can still UnreadByte on the underlying reader.
+				src.Discard(size - 1)
+				src.ReadByte()
+				r.binary.n += size
+				return u, nil
+			}
+		}
+	}
+	return r.readVarintBytes()
+}
+
+func (r *compactReader) readVarintBytes() (uint64, error) {
+	var u uint64
+	var n int
+	var last byte
+	var err error
+	// As in binary.ReadUvarint, accumulate continuation bytes even on
+	// overflow, but check the final byte before adding it. Keep the
+	// ReadByte calls concrete for bufio.Reader, bytes.Reader and bytes.Buffer.
+	more := func(b byte, e error) bool {
+		if e != nil || b < 0x80 {
+			last, err = b, e
+			return false
+		}
+		u |= uint64(b&0x7f) << uint(n*7)
+		n++
+		return n < binary.MaxVarintLen64
+	}
+	switch src := r.Reader().(type) {
+	case *bufio.Reader:
+		for more(src.ReadByte()) {
+		}
+	case *bytes.Reader:
+		for more(src.ReadByte()) {
+		}
+	case *bytes.Buffer:
+		for more(src.ReadByte()) {
+		}
+	case io.ByteReader:
+		// Spell out the loop for arbitrary ByteReaders to avoid extra
+		// spills around the indirect ReadByte call.
+		for n < binary.MaxVarintLen64 {
+			last, err = src.ReadByte()
+			if err != nil || last < 0x80 {
+				break
+			}
+			u |= uint64(last&0x7f) << uint(n*7)
+			n++
+		}
+	default:
+		return binary.ReadUvarint(&r.binary)
+	}
+
+	if err != nil {
+		r.binary.n += n
+		if n > 0 && err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return u, err
+	}
+	if n == binary.MaxVarintLen64 {
+		r.binary.n += n
+		return u, errVarintOverflow
+	}
+	r.binary.n += n + 1
+	if n == binary.MaxVarintLen64-1 && last > 1 {
+		return u, errVarintOverflow
+	}
+	return u | uint64(last)<<uint(n*7), nil
+}
+
 func (r *compactReader) readUvarint(typ string, max uint64) (uint64, error) {
-	u, err := binary.ReadUvarint(&r.binary)
+	u, err := r.readVarintBits()
 	if err == nil {
 		if u > max {
 			err = fmt.Errorf("%s varint out of range: %d > %d", typ, u, max)
@@ -203,7 +302,7 @@ func (r *compactReader) readUvarint(typ string, max uint64) (uint64, error) {
 }
 
 func (r *compactReader) readVarint(typ string, min, max int64) (int64, error) {
-	v, err := binary.ReadVarint(&r.binary)
+	v, err := r.ReadInt64()
 	if err == nil {
 		if v < min || v > max {
 			err = fmt.Errorf("%s varint out of range: %d not in [%d;%d]", typ, v, min, max)
