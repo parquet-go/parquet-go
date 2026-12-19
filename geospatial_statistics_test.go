@@ -2,6 +2,7 @@ package parquet_test
 
 import (
 	"bytes"
+	"math"
 	"testing"
 
 	"github.com/parquet-go/parquet-go"
@@ -405,5 +406,125 @@ func TestGeospatialStatisticsGeography(t *testing.T) {
 	}
 	if bbox.YMin != 5 || bbox.YMax != 50 {
 		t.Errorf("Y range: got [%v, %v], want [5, 50]", bbox.YMin, bbox.YMax)
+	}
+}
+
+func TestGeospatialStatisticsNaNPoint(t *testing.T) {
+	type Record struct {
+		Geom []byte `parquet:"geom,geometry(OGC:CRS84)"`
+	}
+
+	nanPointWKB, err := wkb.Marshal(geom.NewPointFlat(geom.XY, []float64{math.NaN(), math.NaN()}), wkb.NDR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	partialNaNPointWKB, err := wkb.Marshal(geom.NewPointFlat(geom.XY, []float64{10, math.NaN()}), wkb.NDR)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		wkb  []byte
+	}{
+		{name: "all_nan", wkb: nanPointWKB},
+		{name: "y_nan_only", wkb: partialNaNPointWKB},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := new(bytes.Buffer)
+			w := parquet.NewGenericWriter[Record](buf)
+			if _, err := w.Write([]Record{{Geom: tc.wkb}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			stats := geospatialStats(t, buf, 0, 0)
+			if len(stats.GeoSpatialTypes) != 1 || stats.GeoSpatialTypes[0] != 1 {
+				t.Errorf("GeoSpatialTypes: got %v, want [1]", stats.GeoSpatialTypes)
+			}
+			if stats.BBox != (format.BoundingBox{}) {
+				t.Errorf("expected empty BBox, got %+v", stats.BBox)
+			}
+		})
+	}
+}
+
+func TestGeospatialStatisticsMixedNaNCoordinates(t *testing.T) {
+	type Record struct {
+		Geom []byte `parquet:"geom,geometry(OGC:CRS84)"`
+	}
+
+	lineWKB, err := wkb.Marshal(
+		geom.NewLineStringFlat(geom.XY, []float64{1, 2, math.NaN(), math.NaN(), 5, 6}),
+		wkb.NDR,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	buf := new(bytes.Buffer)
+	w := parquet.NewGenericWriter[Record](buf)
+	if _, err := w.Write([]Record{{Geom: lineWKB}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	stats := geospatialStats(t, buf, 0, 0)
+	bbox := stats.BBox
+	if bbox.XMin != 1 || bbox.XMax != 5 || bbox.YMin != 2 || bbox.YMax != 6 {
+		t.Errorf("BBox: got %+v, want X=[1,5] Y=[2,6]", bbox)
+	}
+}
+
+func TestGeospatialStatisticsNestedGeometryCollection(t *testing.T) {
+	type Record struct {
+		Geom []byte `parquet:"geom,geometry(OGC:CRS84)"`
+	}
+
+	inner := geom.NewGeometryCollection()
+	if err := inner.Push(geom.NewPointFlat(geom.XY, []float64{1, 2})); err != nil {
+		t.Fatal(err)
+	}
+	outer := geom.NewGeometryCollection()
+	if err := outer.Push(inner, geom.NewPointFlat(geom.XYZ, []float64{3, 4, 10})); err != nil {
+		t.Fatal(err)
+	}
+	nestedWKB, err := wkb.Marshal(outer, wkb.NDR)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mixedEmpty := geom.NewGeometryCollection()
+	if err := mixedEmpty.Push(
+		geom.NewPointFlat(geom.XY, []float64{5, 6}),
+		geom.NewLineString(geom.XYZ),
+	); err != nil {
+		t.Fatal(err)
+	}
+	mixedEmptyWKB, err := wkb.Marshal(mixedEmpty, wkb.NDR)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	buf := new(bytes.Buffer)
+	w := parquet.NewGenericWriter[Record](buf)
+	if _, err := w.Write([]Record{{Geom: nestedWKB}, {Geom: mixedEmptyWKB}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	stats := geospatialStats(t, buf, 0, 0)
+	bbox := stats.BBox
+	if bbox.XMin != 1 || bbox.XMax != 5 || bbox.YMin != 2 || bbox.YMax != 6 {
+		t.Errorf("XY BBox: got %+v, want X=[1,5] Y=[2,6]", bbox)
+	}
+	if !bbox.ZMin.Valid || !bbox.ZMax.Valid || bbox.ZMin.V != 10 || bbox.ZMax.V != 10 {
+		t.Errorf("Z BBox: got [%+v, %+v], want [10, 10]", bbox.ZMin, bbox.ZMax)
 	}
 }
