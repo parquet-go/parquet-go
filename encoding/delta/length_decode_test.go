@@ -39,6 +39,26 @@ func TestCorruptZeroWidthDeltaLengthsRejectWithoutHugeAlloc(t *testing.T) {
 			_, err := enc.DecodeFixedLenByteArray(nil, src, 1)
 			return err
 		})
+
+		prefixNegative := append(zeroWidthDeltaStream(declared, -1, 0), zeroWidthDeltaStream(declared, 0, 0)...)
+		assertCorruptDeltaPageBounded(t, prefixNegative, enc.EstimateDecodeByteArraySize, func(src []byte) error {
+			_, _, err := enc.DecodeByteArray(nil, src, nil)
+			return err
+		})
+		assertCorruptDeltaPageBounded(t, prefixNegative, enc.EstimateDecodeByteArraySize, func(src []byte) error {
+			_, err := enc.DecodeFixedLenByteArray(nil, src, 1)
+			return err
+		})
+	})
+}
+
+func TestDeltaLengthLateFailureDoesNotAllocateDeclaredCount(t *testing.T) {
+	const declared = 150_000_000
+	src := zeroWidthDeltaStreamLateGrowth(declared)
+	enc := &LengthByteArrayEncoding{}
+	assertCorruptDeltaPageBounded(t, src, enc.EstimateDecodeByteArraySize, func(src []byte) error {
+		_, _, err := enc.DecodeByteArray(nil, src, nil)
+		return err
 	})
 }
 
@@ -158,6 +178,28 @@ func zeroWidthDeltaStream(total int, first, minDelta int64) []byte {
 	remaining := total - 1
 	blocks := (remaining + blockSize - 1) / blockSize
 	for range blocks {
+		dst = binary.AppendVarint(dst, minDelta)
+		dst = append(dst, 0)
+	}
+	return dst
+}
+
+// zeroWidthDeltaStreamLateGrowth keeps the first blocks at length 0, then
+// switches to minDelta 1. The declared count is large enough that the bounded
+// decoder must grow past its first buffer before the later blocks fail.
+func zeroWidthDeltaStreamLateGrowth(total int) []byte {
+	const blockSize = 65536
+	dst := binary.AppendUvarint(nil, blockSize)
+	dst = binary.AppendUvarint(dst, 1)
+	dst = binary.AppendUvarint(dst, uint64(total))
+	dst = binary.AppendVarint(dst, 0)
+	remaining := total - 1
+	blocks := (remaining + blockSize - 1) / blockSize
+	for i := range blocks {
+		minDelta := int64(0)
+		if i > 0 {
+			minDelta = 1
+		}
 		dst = binary.AppendVarint(dst, minDelta)
 		dst = append(dst, 0)
 	}

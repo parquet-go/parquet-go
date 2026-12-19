@@ -103,7 +103,10 @@ func decodeInt32Lengths(dst []int32, src []byte, maxSum uint64, prefixLens bool)
 
 func growInt32Lengths(dst []int32, totalValues, need int) []int32 {
 	want := len(dst) + need
-	next := max(totalValues, want)
+	next := min(max(want, 2*cap(dst)), totalValues)
+	if next < want {
+		next = want
+	}
 	grown := make([]int32, len(dst), next)
 	copy(grown, dst)
 	return grown
@@ -375,6 +378,46 @@ func (c *int32BlockCursor) next() ([]int32, error) {
 	c.lastValue = lastValue
 	c.remaining -= wrote
 	return c.scratch[:wrote], nil
+}
+
+// checkLargeDeltaByteArray streams both length lists without storing them.
+// A suffix list of zeros does not make a negative prefix safe, and an
+// all-zero prefix list does not bound the suffix bytes.
+func checkLargeDeltaByteArray(src []byte) error {
+	prefixRest, prefixCount, err := visitInt32Blocks(src, func(values []int32) error {
+		for _, p := range values {
+			if p < 0 {
+				return errInvalidNegativePrefixLength(int(p))
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("decoding prefix lengths: %w", err)
+	}
+	var sum uint64
+	payload, suffixCount, err := visitInt32Blocks(prefixRest, func(values []int32) error {
+		for _, n := range values {
+			if n < 0 {
+				return errInvalidNegativeValueLength(int(n))
+			}
+			sum += uint64(n)
+			if sum > uint64(len(prefixRest)) {
+				return errValueLengthOutOfBounds(sum, len(prefixRest))
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("decoding suffix lengths: %w", err)
+	}
+	if prefixCount != suffixCount {
+		return errPrefixAndSuffixLengthMismatch(prefixCount, suffixCount)
+	}
+	if sum > uint64(len(payload)) {
+		return errValueLengthOutOfBounds(sum, len(payload))
+	}
+	return nil
 }
 
 func deltaLengthCount(src []byte) int {

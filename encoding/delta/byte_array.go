@@ -2,6 +2,7 @@ package delta
 
 import (
 	"bytes"
+	"math"
 	"math/bits"
 	"sort"
 
@@ -179,6 +180,10 @@ func (e *ByteArrayEncoding) decodeLargeByteArray(dst []byte, src []byte, offsets
 	suffix := getInt32Buffer()
 	defer putInt32Buffer(suffix)
 
+	if err := checkLargeDeltaByteArray(src); err != nil {
+		return dst, offsets, e.wrap(err)
+	}
+
 	suffixSrc, _, err := skipInt32PackedFraming(src)
 	if err != nil {
 		return dst, offsets, e.wrapf("decoding prefix lengths: %w", err)
@@ -187,7 +192,7 @@ func (e *ByteArrayEncoding) decodeLargeByteArray(dst []byte, src []byte, offsets
 	if err != nil {
 		return dst, offsets, e.wrapf("decoding suffix lengths: %w", err)
 	}
-	if _, err = prefix.decode(page); err != nil {
+	if _, err = prefix.decodeLengths(page, math.MaxUint64, true); err != nil {
 		return dst, offsets, e.wrapf("decoding prefix lengths: %w", err)
 	}
 	if len(prefix.values) != len(suffix.values) {
@@ -214,6 +219,9 @@ func (e *ByteArrayEncoding) DecodeFixedLenByteArray(dst []byte, src []byte, size
 
 	var err error
 	if large {
+		if err := checkLargeDeltaByteArray(src); err != nil {
+			return dst, e.wrap(err)
+		}
 		suffixSrc, _, skipErr := skipInt32PackedFraming(src)
 		if skipErr != nil {
 			return dst, e.wrapf("decoding prefix lengths: %w", skipErr)
@@ -222,7 +230,7 @@ func (e *ByteArrayEncoding) DecodeFixedLenByteArray(dst []byte, src []byte, size
 		if err != nil {
 			return dst, e.wrapf("decoding suffix lengths: %w", err)
 		}
-		if _, err = prefix.decode(page); err != nil {
+		if _, err = prefix.decodeLengths(page, math.MaxUint64, true); err != nil {
 			return dst, e.wrapf("decoding prefix lengths: %w", err)
 		}
 		src = payload
