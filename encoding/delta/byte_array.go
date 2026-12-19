@@ -2,6 +2,7 @@ package delta
 
 import (
 	"bytes"
+	"math"
 	"math/bits"
 	"sort"
 
@@ -141,8 +142,12 @@ func (e *ByteArrayEncoding) EncodeFixedLenByteArray(dst []byte, src []byte, size
 func (e *ByteArrayEncoding) DecodeByteArray(dst []byte, src []byte, offsets []uint32) ([]byte, []uint32, error) {
 	dst, offsets = dst[:0], offsets[:0]
 
-	if _, _, err := deltalength.ValueCount(src); err != nil {
+	n, _, err := deltalength.ValueCount(src)
+	if err != nil {
 		return dst, offsets, e.wrap(err)
+	}
+	if n > 1<<20 {
+		return e.decodeLargeByteArray(dst, src, offsets)
 	}
 
 	prefix := getInt32Buffer()
@@ -151,7 +156,6 @@ func (e *ByteArrayEncoding) DecodeByteArray(dst []byte, src []byte, offsets []ui
 	suffix := getInt32Buffer()
 	defer putInt32Buffer(suffix)
 
-	var err error
 	src, err = prefix.decode(src)
 	if err != nil {
 		return dst, offsets, e.wrapf("decoding prefix lengths: %w", err)
@@ -169,12 +173,43 @@ func (e *ByteArrayEncoding) DecodeByteArray(dst []byte, src []byte, offsets []ui
 	return decodeByteArray(dst, src, prefix.values, suffix.values, offsets)
 }
 
+func (e *ByteArrayEncoding) decodeLargeByteArray(dst []byte, src []byte, offsets []uint32) ([]byte, []uint32, error) {
+	page := src
+	prefix := getInt32Buffer()
+	defer putInt32Buffer(prefix)
+	suffix := getInt32Buffer()
+	defer putInt32Buffer(suffix)
+
+	if err := checkLargeDeltaByteArray(src); err != nil {
+		return dst, offsets, e.wrap(err)
+	}
+
+	suffixSrc, _, err := skipInt32PackedFraming(src)
+	if err != nil {
+		return dst, offsets, e.wrapf("decoding prefix lengths: %w", err)
+	}
+	payload, err := suffix.decodeLengths(suffixSrc, uint64(len(suffixSrc)), false)
+	if err != nil {
+		return dst, offsets, e.wrapf("decoding suffix lengths: %w", err)
+	}
+	if _, err = prefix.decodeLengths(page, math.MaxUint64, true); err != nil {
+		return dst, offsets, e.wrapf("decoding prefix lengths: %w", err)
+	}
+	if len(prefix.values) != len(suffix.values) {
+		return dst, offsets, e.wrap(errPrefixAndSuffixLengthMismatch(len(prefix.values), len(suffix.values)))
+	}
+	return decodeByteArray(dst, payload, prefix.values, suffix.values, offsets)
+}
+
 func (e *ByteArrayEncoding) DecodeFixedLenByteArray(dst []byte, src []byte, size int) ([]byte, error) {
 	dst = dst[:0]
 
 	if size < 0 || size > encoding.MaxFixedLenByteArraySize {
 		return dst, e.wrap(encoding.ErrInvalidArgument)
 	}
+
+	page := src
+	large := deltaLengthCount(src) > 1<<20
 
 	prefix := getInt32Buffer()
 	defer putInt32Buffer(prefix)
@@ -183,13 +218,31 @@ func (e *ByteArrayEncoding) DecodeFixedLenByteArray(dst []byte, src []byte, size
 	defer putInt32Buffer(suffix)
 
 	var err error
-	src, err = prefix.decode(src)
-	if err != nil {
-		return dst, e.wrapf("decoding prefix lengths: %w", err)
-	}
-	src, err = suffix.decode(src)
-	if err != nil {
-		return dst, e.wrapf("decoding suffix lengths: %w", err)
+	if large {
+		if err := checkLargeDeltaByteArray(src); err != nil {
+			return dst, e.wrap(err)
+		}
+		suffixSrc, _, skipErr := skipInt32PackedFraming(src)
+		if skipErr != nil {
+			return dst, e.wrapf("decoding prefix lengths: %w", skipErr)
+		}
+		payload, err := suffix.decodeLengths(suffixSrc, uint64(len(suffixSrc)), false)
+		if err != nil {
+			return dst, e.wrapf("decoding suffix lengths: %w", err)
+		}
+		if _, err = prefix.decodeLengths(page, math.MaxUint64, true); err != nil {
+			return dst, e.wrapf("decoding prefix lengths: %w", err)
+		}
+		src = payload
+	} else {
+		src, err = prefix.decode(src)
+		if err != nil {
+			return dst, e.wrapf("decoding prefix lengths: %w", err)
+		}
+		src, err = suffix.decode(src)
+		if err != nil {
+			return dst, e.wrapf("decoding suffix lengths: %w", err)
+		}
 	}
 	if len(prefix.values) != len(suffix.values) {
 		return dst, e.wrap(errPrefixAndSuffixLengthMismatch(len(prefix.values), len(suffix.values)))
@@ -198,8 +251,12 @@ func (e *ByteArrayEncoding) DecodeFixedLenByteArray(dst []byte, src []byte, size
 }
 
 func (e *ByteArrayEncoding) EstimateDecodeByteArraySize(src []byte) int {
-	if _, _, err := deltalength.ValueCount(src); err != nil {
+	n, ok, err := deltalength.ValueCount(src)
+	if err != nil {
 		return 0
+	}
+	if ok && n > 1<<20 {
+		return estimateDeltaByteArraySize(src)
 	}
 	prefix := getInt32Buffer()
 	defer putInt32Buffer(prefix)
@@ -209,6 +266,9 @@ func (e *ByteArrayEncoding) EstimateDecodeByteArraySize(src []byte) int {
 	}
 	if _, _, err := deltalength.ValueCount(rest); err != nil {
 		return 0
+	}
+	if deltaLengthCount(rest) > 1<<20 {
+		return estimateDeltaByteArraySize(src)
 	}
 	suffix := getInt32Buffer()
 	defer putInt32Buffer(suffix)

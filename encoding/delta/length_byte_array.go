@@ -45,14 +45,21 @@ func (e *LengthByteArrayEncoding) DecodeByteArray(dst []byte, src []byte, offset
 	// the length list is expanded. A zero-width block list can name hundreds
 	// of millions of values in a few kilobytes; allocating that list and then
 	// panicking in the offset buffer does not free the list.
-	if n, _, err := deltalength.ValueCount(src); err != nil {
+	n, _, err := deltalength.ValueCount(src)
+	if err != nil {
 		return dst, offsets, e.wrap(fmt.Errorf("byte array offset count %d overflows", n))
 	}
 
 	length := getInt32Buffer()
 	defer putInt32Buffer(length)
 
-	src, err := length.decode(src)
+	var srcRemain []byte
+	if n > 1<<20 {
+		srcRemain, err = length.decodeLengths(src, uint64(len(src)), false)
+	} else {
+		srcRemain, err = length.decode(src)
+	}
+	src = srcRemain
 	if err != nil {
 		return dst, offsets, e.wrap(err)
 	}
@@ -92,8 +99,12 @@ func (e *LengthByteArrayEncoding) DecodeByteArray(dst []byte, src []byte, offset
 }
 
 func (e *LengthByteArrayEncoding) EstimateDecodeByteArraySize(src []byte) int {
-	if _, _, err := deltalength.ValueCount(src); err != nil {
+	n, ok, err := deltalength.ValueCount(src)
+	if err != nil {
 		return 0
+	}
+	if ok && n > 1<<20 {
+		return estimateLengthByteArraySize(src)
 	}
 	length := getInt32Buffer()
 	defer putInt32Buffer(length)
