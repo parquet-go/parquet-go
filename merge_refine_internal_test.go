@@ -2,9 +2,11 @@ package parquet
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -696,4 +698,487 @@ func BenchmarkMergeRefinement(b *testing.B) {
 			b.Run(fmt.Sprintf("%s/%s/baseline", mode, op), func(b *testing.B) { benchmarkMergeRefinement(b, mode, false, write) })
 		}
 	}
+}
+
+// Embedding FileRowGroup promotes its chunk transparency marker, but its Rows
+// come from the converted view.
+type convertedFileGroup struct {
+	*FileRowGroup
+	converted RowGroup
+}
+
+func (g convertedFileGroup) Schema() *Schema             { return g.converted.Schema() }
+func (g convertedFileGroup) ColumnChunks() []ColumnChunk { return g.converted.ColumnChunks() }
+func (g convertedFileGroup) Rows() Rows                  { return g.converted.Rows() }
+
+func TestMergeRefinementConversion(t *testing.T) {
+	tsSchema := func(key, payload TimeUnit) *Schema {
+		return NewSchema("row", Group{"k": Timestamp(key), "v": Timestamp(payload)})
+	}
+	target := tsSchema(Microsecond, Microsecond)
+
+	writeFile := func(s *Schema, rows []Row, sorting ...SortingColumn) *File {
+		t.Helper()
+		var buf bytes.Buffer
+		w := NewWriter(&buf, s, PageBufferSize(512), SortingWriterConfig(SortingColumns(sorting...)))
+		if _, err := w.WriteRows(rows); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		f, err := OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+
+	tsRows := func(s *Schema, start int64, n int, value int64) []Row {
+		kLeaf, _ := s.Lookup("k")
+		vLeaf, _ := s.Lookup("v")
+		rows := make([]Row, n)
+		for i := range rows {
+			kv := Int64Value(start+int64(i)).Level(0, kLeaf.MaxDefinitionLevel, kLeaf.ColumnIndex)
+			vv := Int64Value(value).Level(0, vLeaf.MaxDefinitionLevel, vLeaf.ColumnIndex)
+			if kLeaf.ColumnIndex < vLeaf.ColumnIndex {
+				rows[i] = Row{kv, vv}
+			} else {
+				rows[i] = Row{vv, kv}
+			}
+		}
+		return rows
+	}
+
+	tsFile := func(s *Schema, start int64, n int, value int64) RowGroup {
+		t.Helper()
+		return writeFile(s, tsRows(s, start, n, value), Ascending("k")).RowGroups()[0]
+	}
+
+	checkKV := func(t *testing.T, group RowGroup, wantKeys []int64, wantVal int64) {
+		t.Helper()
+		checkRows := func(t *testing.T, rows []Row) {
+			t.Helper()
+			if len(rows) != len(wantKeys) {
+				t.Fatalf("got %d rows, want %d", len(rows), len(wantKeys))
+			}
+			for i, row := range rows {
+				if row[0].IsNull() || row[1].IsNull() {
+					t.Fatalf("row %d: unexpected null in %v", i, row)
+				}
+				if row[0].Int64() != wantKeys[i] || row[1].Int64() != wantVal {
+					t.Fatalf("row %d: got (%d, %d), want (%d, %d)", i, row[0].Int64(), row[1].Int64(), wantKeys[i], wantVal)
+				}
+			}
+		}
+		t.Run("Rows", func(t *testing.T) {
+			checkRows(t, readRowGroupRows(t, group))
+		})
+		t.Run("WriteRowGroup", func(t *testing.T) {
+			var buf bytes.Buffer
+			w := NewWriter(&buf, group.Schema(), SortingWriterConfig(SortingColumns(Ascending("k"))))
+			n, err := w.WriteRowGroup(group)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n != int64(len(wantKeys)) {
+				t.Fatalf("wrote %d rows, want %d", n, len(wantKeys))
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			checkRows(t, readAllRows(t, buf.Bytes()))
+		})
+	}
+
+	a := tsFile(tsSchema(Microsecond, Millisecond), 9000, 4000, 7)
+	b := tsFile(target, 10900, 200, 7000)
+
+	var wantKeys []int64
+	for i := int64(9000); i < 13000; i++ {
+		wantKeys = append(wantKeys, i)
+		if i >= 10900 && i < 11100 {
+			wantKeys = append(wantKeys, i)
+		}
+	}
+
+	t.Run("payload", func(t *testing.T) {
+		merged, err := MergeRowGroups([]RowGroup{a, b}, target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seg, ok := merged.(*sortedSegmentRowGroup)
+		if !ok {
+			t.Fatalf("expected *sortedSegmentRowGroup from refinement, got %T", merged)
+		}
+		slicedConverted := 0
+		for _, s := range seg.segments {
+			if _, ok := s.(*convertedRowGroup); ok {
+				slicedConverted++
+			}
+		}
+		if slicedConverted < 2 {
+			t.Fatalf("expected at least 2 sliced *convertedRowGroup segments, got %d", slicedConverted)
+		}
+		checkKV(t, merged, wantKeys, 7000)
+
+		// Seeking into the first and last sliced segments preserves conversion.
+		for _, pos := range []int64{10, int64(len(wantKeys)) - 10} {
+			r := merged.Rows()
+			if err := r.SeekToRow(pos); err != nil {
+				r.Close()
+				t.Fatalf("SeekToRow(%d): %v", pos, err)
+			}
+			buf := make([]Row, 1)
+			n, err := r.ReadRows(buf)
+			r.Close()
+			if err != nil || n != 1 {
+				t.Fatalf("ReadRows after SeekToRow(%d): n=%d err=%v", pos, n, err)
+			}
+			if buf[0][0].Int64() != wantKeys[pos] || buf[0][1].Int64() != 7000 {
+				t.Fatalf("row %d after seek: got (%d, %d), want (%d, 7000)", pos, buf[0][0].Int64(), buf[0][1].Int64(), wantKeys[pos])
+			}
+		}
+	})
+
+	t.Run("reorderedColumns", func(t *testing.T) {
+		type reversedRow struct {
+			V int64 `parquet:"v,timestamp(millisecond)"`
+			K int64 `parquet:"k,timestamp(microsecond)"`
+		}
+		revSchema := SchemaOf(&reversedRow{})
+		vLeaf, _ := revSchema.Lookup("v")
+		kLeaf, _ := revSchema.Lookup("k")
+		if vLeaf.ColumnIndex != 0 || kLeaf.ColumnIndex != 1 {
+			t.Fatalf("expected reversed column order (v=0, k=1), got v=%d k=%d", vLeaf.ColumnIndex, kLeaf.ColumnIndex)
+		}
+		revA := tsFile(revSchema, 9000, 4000, 7)
+		merged, err := MergeRowGroups([]RowGroup{revA, b}, target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkKV(t, merged, wantKeys, 7000)
+	})
+
+	t.Run("numericWidening", func(t *testing.T) {
+		narrow := NewSchema("row", Group{"k": Int(64), "v": Int(32)})
+		wide := NewSchema("row", Group{"k": Int(64), "v": Int(64)})
+		nRows := make([]Row, 4000)
+		for i := range nRows {
+			nRows[i] = Row{Int64Value(9000+int64(i)).Level(0, 0, 0), Int32Value(42).Level(0, 0, 1)}
+		}
+		wRows := make([]Row, 200)
+		for i := range wRows {
+			wRows[i] = Row{Int64Value(10900+int64(i)).Level(0, 0, 0), Int64Value(42).Level(0, 0, 1)}
+		}
+		fa := writeFile(narrow, nRows, Ascending("k")).RowGroups()[0]
+		fb := writeFile(wide, wRows, Ascending("k")).RowGroups()[0]
+		merged, err := MergeRowGroups([]RowGroup{fa, fb}, wide)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkKV(t, merged, wantKeys, 42)
+	})
+
+	t.Run("optionalLevels", func(t *testing.T) {
+		req := NewSchema("row", Group{"k": Int(64), "v": Int(64)})
+		opt := NewSchema("row", Group{"k": Int(64), "v": Optional(Int(64))})
+		fa := tsFile(req, 9000, 4000, 7)
+		fb := tsFile(opt, 10900, 200, 7)
+		merged, err := MergeRowGroups([]RowGroup{fa, fb}, opt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkKV(t, merged, wantKeys, 7)
+	})
+
+	t.Run("sparseProjectionAndRepeatedSource", func(t *testing.T) {
+		wide := NewSchema("row", Group{
+			"a0": Int(32),
+			"a1": Repeated(Int(32)),
+			"a2": Int(32),
+			"a3": Int(32),
+			"a4": Int(32),
+			"a5": Int(32),
+			"a6": Int(32),
+			"a7": Int(32),
+			"k":  Timestamp(Microsecond),
+			"v":  Timestamp(Millisecond),
+		})
+		kLeaf, _ := wide.Lookup("k")
+		vLeaf, _ := wide.Lookup("v")
+		a1Leaf, _ := wide.Lookup("a1")
+		rows := make([]Row, 4000)
+		for i := range rows {
+			var vals []Value
+			for col := range 10 {
+				switch col {
+				case a1Leaf.ColumnIndex:
+					vals = append(vals, Int32Value(1).Level(0, 1, col), Int32Value(2).Level(1, 1, col))
+				case kLeaf.ColumnIndex:
+					vals = append(vals, Int64Value(9000+int64(i)).Level(0, 0, col))
+				case vLeaf.ColumnIndex:
+					vals = append(vals, Int64Value(7).Level(0, 0, col))
+				default:
+					vals = append(vals, Int32Value(0).Level(0, 0, col))
+				}
+			}
+			rows[i] = vals
+		}
+		fa := writeFile(wide, rows, Ascending("k")).RowGroups()[0]
+		merged, err := MergeRowGroups([]RowGroup{fa, b}, target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkKV(t, merged, wantKeys, 7000)
+	})
+
+	t.Run("missingColumn", func(t *testing.T) {
+		srcSchema := NewSchema("row", Group{"k": Int(64), "v": Int(64)})
+		dstSchema := NewSchema("row", Group{"k": Int(64), "v": Int(64), "extra": Optional(Int(32))})
+		eLeaf, _ := dstSchema.Lookup("extra")
+		kLeaf, _ := dstSchema.Lookup("k")
+		vLeaf, _ := dstSchema.Lookup("v")
+		fa := tsFile(srcSchema, 9000, 4000, 7)
+		bRows := make([]Row, 200)
+		for i := range bRows {
+			row := make(Row, 3)
+			row[eLeaf.ColumnIndex] = Int32Value(99).Level(0, 1, eLeaf.ColumnIndex)
+			row[kLeaf.ColumnIndex] = Int64Value(10900+int64(i)).Level(0, 0, kLeaf.ColumnIndex)
+			row[vLeaf.ColumnIndex] = Int64Value(7).Level(0, 0, vLeaf.ColumnIndex)
+			bRows[i] = row
+		}
+		fb := writeFile(dstSchema, bRows, Ascending("k")).RowGroups()[0]
+		merged, err := MergeRowGroups([]RowGroup{fa, fb}, dstSchema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		verify := func(t *testing.T, rows []Row) {
+			t.Helper()
+			if len(rows) != len(wantKeys) {
+				t.Fatalf("got %d rows, want %d", len(rows), len(wantKeys))
+			}
+			nonNull := 0
+			for i, row := range rows {
+				if row[kLeaf.ColumnIndex].Int64() != wantKeys[i] || row[vLeaf.ColumnIndex].Int64() != 7 {
+					t.Fatalf("row %d: got %v, want key %d val 7", i, row, wantKeys[i])
+				}
+				if !row[eLeaf.ColumnIndex].IsNull() {
+					if row[eLeaf.ColumnIndex].Int32() != 99 {
+						t.Fatalf("row %d: got extra=%d, want 99", i, row[eLeaf.ColumnIndex].Int32())
+					}
+					nonNull++
+				}
+			}
+			if nonNull != 200 {
+				t.Fatalf("got %d non-null extra values, want 200", nonNull)
+			}
+		}
+		t.Run("Rows", func(t *testing.T) { verify(t, readRowGroupRows(t, merged)) })
+		t.Run("WriteRowGroup", func(t *testing.T) {
+			var buf bytes.Buffer
+			w := NewWriter(&buf, dstSchema, SortingWriterConfig(SortingColumns(Ascending("k"))))
+			if _, err := w.WriteRowGroup(merged); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			verify(t, readAllRows(t, buf.Bytes()))
+		})
+	})
+
+	t.Run("customConversion", func(t *testing.T) {
+		conv, err := Convert(target, a.Schema())
+		if err != nil {
+			t.Fatal(err)
+		}
+		custom := ConvertRowGroup(a, struct{ Conversion }{conv})
+		merged, err := MergeRowGroups([]RowGroup{custom, b}, target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkKV(t, merged, wantKeys, 7000)
+	})
+
+	t.Run("overflowInLoneStretch", func(t *testing.T) {
+		rows := tsRows(tsSchema(Microsecond, Millisecond), 9000, 4000, 7)
+		rows[1][1] = Int64Value(math.MaxInt64).Level(0, 0, 1)
+		overflowA := writeFile(tsSchema(Microsecond, Millisecond), rows, Ascending("k")).RowGroups()[0]
+		merged, err := MergeRowGroups([]RowGroup{overflowA, b}, target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Run("Rows", func(t *testing.T) {
+			r := merged.Rows()
+			defer r.Close()
+			buf := make([]Row, 64)
+			for {
+				_, err := r.ReadRows(buf)
+				if errors.Is(err, ErrInvalidConversion) {
+					return
+				}
+				if err != nil {
+					t.Fatalf("got error %v, want ErrInvalidConversion", err)
+				}
+			}
+		})
+		t.Run("WriteRowGroup", func(t *testing.T) {
+			var buf bytes.Buffer
+			w := NewWriter(&buf, target, SortingWriterConfig(SortingColumns(Ascending("k"))))
+			_, err := w.WriteRowGroup(merged)
+			if !errors.Is(err, ErrInvalidConversion) {
+				t.Fatalf("WriteRowGroup error = %v, want ErrInvalidConversion", err)
+			}
+		})
+	})
+
+	t.Run("nonTransparentWrappersNotSliced", func(t *testing.T) {
+		conv, err := Convert(target, a.Schema())
+		if err != nil {
+			t.Fatal(err)
+		}
+		convA := ConvertRowGroup(a, conv)
+
+		t.Run("opaqueWrapper", func(t *testing.T) {
+			merged, err := MergeRowGroups([]RowGroup{struct{ RowGroup }{convA}, b}, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkKV(t, merged, wantKeys, 7000)
+		})
+
+		t.Run("embeddedFileRowGroup", func(t *testing.T) {
+			wrapped := convertedFileGroup{FileRowGroup: a.(*FileRowGroup), converted: convA}
+			merged, err := MergeRowGroups([]RowGroup{wrapped, b}, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkKV(t, merged, wantKeys, 7000)
+		})
+
+		t.Run("priorDisjointMerge", func(t *testing.T) {
+			a1 := tsFile(tsSchema(Microsecond, Millisecond), 0, 2000, 7)
+			b1 := tsFile(target, 3000, 2000, 7000)
+			first, err := MergeRowGroups([]RowGroup{a1, b1}, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			next := tsFile(target, 4000, 100, 7000)
+			merged, err := MergeRowGroups([]RowGroup{first, next}, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var keys []int64
+			for i := range int64(2000) {
+				keys = append(keys, i)
+			}
+			for i := int64(3000); i < 5000; i++ {
+				keys = append(keys, i)
+				if i >= 4000 && i < 4100 {
+					keys = append(keys, i)
+				}
+			}
+			checkKV(t, merged, keys, 7000)
+		})
+
+		t.Run("priorDedupRowGroup", func(t *testing.T) {
+			dupRows := make([]Row, 4000)
+			for i := range dupRows {
+				dupRows[i] = Row{Int64Value(int64(i/2)).Level(0, 0, 0), Int64Value(7000).Level(0, 0, 1)}
+			}
+			fDup := writeFile(target, dupRows, Ascending("k")).RowGroups()[0]
+			deduped, err := MergeRowGroups([]RowGroup{fDup}, target, SortingRowGroupConfig(SortingColumns(Ascending("k")), DropDuplicatedRows(true)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			next := tsFile(target, 1500, 100, 7000)
+			merged, err := MergeRowGroups([]RowGroup{deduped, next}, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var keys []int64
+			for i := range int64(2000) {
+				keys = append(keys, i)
+				if i >= 1500 && i < 1600 {
+					keys = append(keys, i)
+				}
+			}
+			checkKV(t, merged, keys, 7000)
+		})
+	})
+
+	t.Run("convertRowGroupPreservesConcreteChunkTypes", func(t *testing.T) {
+		conv, err := Convert(target, a.Schema())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// File-backed row group keeps *FileColumnChunk and its indexes for same-index columns.
+		fileConv := ConvertRowGroup(a, conv)
+		fc, ok := fileConv.ColumnChunks()[0].(*FileColumnChunk)
+		if !ok {
+			t.Fatalf("file path chunk[0] = %T, want *FileColumnChunk", fileConv.ColumnChunks()[0])
+		}
+		if ci, err := fc.ColumnIndex(); err != nil || ci == nil {
+			t.Fatalf("file path ColumnIndex = (%v, %v), want non-nil", ci, err)
+		}
+		if oi, err := fc.OffsetIndex(); err != nil || oi == nil {
+			t.Fatalf("file path OffsetIndex = (%v, %v), want non-nil", oi, err)
+		}
+
+		// Buffer-backed row group keeps ColumnBuffer and its indexes for same-index columns.
+		buf := NewBuffer(a.Schema(), SortingRowGroupConfig(SortingColumns(Ascending("k"))))
+		if _, err := buf.WriteRows(tsRows(a.Schema(), 9000, 4, 7)); err != nil {
+			t.Fatal(err)
+		}
+		bufConv := ConvertRowGroup(buf, conv)
+		cb, ok := bufConv.ColumnChunks()[0].(ColumnBuffer)
+		if !ok {
+			t.Fatalf("buffer path chunk[0] = %T, want ColumnBuffer", bufConv.ColumnChunks()[0])
+		}
+		if ci, err := cb.ColumnIndex(); err != nil || ci == nil {
+			t.Fatalf("buffer path ColumnIndex = (%v, %v), want non-nil", ci, err)
+		}
+		if oi, err := cb.OffsetIndex(); err != nil || oi == nil {
+			t.Fatalf("buffer path OffsetIndex = (%v, %v), want non-nil", oi, err)
+		}
+	})
+
+	t.Run("sliceConvertedRowGroupMetadata", func(t *testing.T) {
+		conv, err := Convert(target, a.Schema())
+		if err != nil {
+			t.Fatal(err)
+		}
+		convA := ConvertRowGroup(a, conv)
+		sliced := sliceRowGroup(convA, 100, 250)
+		if sliced.NumRows() != 250 {
+			t.Fatalf("NumRows = %d, want 250", sliced.NumRows())
+		}
+		if !EqualNodes(sliced.Schema(), target) {
+			t.Fatalf("unexpected schema: %v", sliced.Schema())
+		}
+		if len(sliced.SortingColumns()) != 1 {
+			t.Fatalf("SortingColumns len = %d, want 1", len(sliced.SortingColumns()))
+		}
+		for i, chunk := range sliced.ColumnChunks() {
+			if chunk.Column() != i {
+				t.Fatalf("chunk[%d].Column() = %d, want %d", i, chunk.Column(), i)
+			}
+			if _, err := chunk.ColumnIndex(); err != ErrMissingColumnIndex {
+				t.Fatalf("chunk[%d].ColumnIndex() err = %v, want ErrMissingColumnIndex", i, err)
+			}
+			if _, err := chunk.OffsetIndex(); err != ErrMissingOffsetIndex {
+				t.Fatalf("chunk[%d].OffsetIndex() err = %v, want ErrMissingOffsetIndex", i, err)
+			}
+			if bf := chunk.BloomFilter(); bf != nil {
+				t.Fatalf("chunk[%d].BloomFilter() = %v, want nil", i, bf)
+			}
+		}
+		var keys []int64
+		for i := int64(9100); i < 9350; i++ {
+			keys = append(keys, i)
+		}
+		checkKV(t, sliced, keys, 7000)
+	})
 }
