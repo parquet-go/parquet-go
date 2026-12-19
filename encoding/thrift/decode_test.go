@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/parquet-go/parquet-go/encoding/thrift"
@@ -93,5 +94,22 @@ func TestStreamingBytesRead(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestReadMessageBytesRead(t *testing.T) {
+	p := &thrift.BinaryProtocol{NonStrict: true}
+	want := thrift.Message{Type: thrift.Call, Name: strings.Repeat("x", 9000), SeqID: 10}
+	data := containerBytes(t, p, func(w thrift.Writer) error { return w.WriteMessage(want) })
+	// Exercise both the known-length and chunked payload reads.
+	for _, src := range []io.Reader{bytes.NewReader(data), bufio.NewReader(bytes.NewReader(data))} {
+		r := p.NewReader(src)
+		got, err := r.ReadMessage()
+		if err != nil || got != want {
+			t.Fatalf("%T: message did not round trip: %v", src, err)
+		}
+		if n := r.BytesRead(); n != len(data) {
+			t.Errorf("%T: BytesRead() = %d, want %d", src, n, len(data))
+		}
 	}
 }
