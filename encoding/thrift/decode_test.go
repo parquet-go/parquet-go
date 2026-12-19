@@ -1,6 +1,7 @@
 package thrift_test
 
 import (
+	"bufio"
 	"bytes"
 	"io"
 	"testing"
@@ -51,5 +52,46 @@ func TestSkipUUIDField(t *testing.T) {
 	}
 	if result.B != 99 {
 		t.Errorf("B = %d, want 99 (stream corrupted by UUID skip)", result.B)
+	}
+}
+
+func TestStreamingBytesRead(t *testing.T) {
+	type record struct {
+		Skip string  `thrift:"1"`
+		V    int32   `thrift:"2"`
+		S    string  `thrift:"3"`
+		F    float64 `thrift:"4"`
+	}
+	v := record{"skip me", -1234, "hello", 1.5}
+	for _, p := range protocols {
+		t.Run(p.name, func(t *testing.T) {
+			data := mustMarshal(t, p.proto, &v)
+			// Count actual consumption even when a read or skip ends early.
+			for n := len(data); n >= 0; n-- {
+				for _, src := range []io.Reader{bytes.NewReader(data[:n]), bufio.NewReader(bytes.NewReader(data[:n]))} {
+					var dst struct {
+						V int32   `thrift:"2"`
+						S string  `thrift:"3"`
+						F float64 `thrift:"4"`
+					}
+					r := p.proto.NewReader(src)
+					err := thrift.NewDecoder(r).Decode(&dst)
+					if n == len(data) {
+						if err != nil || dst.V != v.V || dst.S != v.S || dst.F != v.F {
+							t.Fatalf("%T: decoded %+v, %v", src, dst, err)
+						}
+					} else if err == nil {
+						t.Fatalf("%T: decoded truncated input of %d bytes", src, n)
+					}
+					rest, err := io.ReadAll(src)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got, want := r.BytesRead(), n-len(rest); got != want {
+						t.Fatalf("%T with %d bytes: BytesRead() = %d, want %d", src, n, got, want)
+					}
+				}
+			}
+		})
 	}
 }
