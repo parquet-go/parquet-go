@@ -1053,6 +1053,10 @@ func ConvertRowGroup(rowGroup RowGroup, conv Conversion) RowGroup {
 			var projectErr error
 			numNulls := int64(0)
 			alwaysNull := leaf.node.Optional() || leaf.node.Repeated()
+			if project != nil {
+				// A missing ancestor can make even a required leaf always null.
+				alwaysNull = project.targetDef < project.targetMaxDef
+			}
 			if project != nil && project.useSource {
 				src := conv.Column(int(i))
 				if src >= 0 && src < len(rowGroupColumns) {
@@ -1285,9 +1289,24 @@ func (c *missingColumnChunk) Pages() Pages {
 		adjacentPages:      adjacentPages,
 	})
 }
-func (c *missingColumnChunk) ColumnIndex() (ColumnIndex, error) { return missingColumnIndex{c}, nil }
+func (c *missingColumnChunk) ColumnIndex() (ColumnIndex, error) {
+	index := missingColumnIndex{missingColumnChunk: c}
+	// Every present value is the same typed zero. A repeated or optional
+	// parent may contribute both nulls and present values to the page.
+	if !c.alwaysNull && c.nullCount() < c.NumValues() {
+		if c.project != nil {
+			index.bound = c.project.present
+		} else {
+			index.bound = ZeroValue(c.typ.Kind())
+		}
+	}
+	if c.projectErr != nil {
+		return nil, c.projectErr
+	}
+	return index, nil
+}
 func (c *missingColumnChunk) OffsetIndex() (OffsetIndex, error) { return missingOffsetIndex{}, nil }
-func (c *missingColumnChunk) BloomFilter() BloomFilter          { return missingBloomFilter{} }
+func (c *missingColumnChunk) BloomFilter() BloomFilter          { return nil }
 func (c *missingColumnChunk) NumValues() int64 {
 	if c.numValues < 0 {
 		c.resolveCounts()
@@ -1347,13 +1366,16 @@ func (c *missingColumnChunk) resolveCounts() {
 	}
 }
 
-type missingColumnIndex struct{ *missingColumnChunk }
+type missingColumnIndex struct {
+	*missingColumnChunk
+	bound Value
+}
 
 func (i missingColumnIndex) NumPages() int       { return 1 }
 func (i missingColumnIndex) NullCount(int) int64 { return i.nullCount() }
-func (i missingColumnIndex) NullPage(int) bool   { return true }
-func (i missingColumnIndex) MinValue(int) Value  { return Value{} }
-func (i missingColumnIndex) MaxValue(int) Value  { return Value{} }
+func (i missingColumnIndex) NullPage(int) bool   { return i.bound.IsNull() }
+func (i missingColumnIndex) MinValue(int) Value  { return i.bound }
+func (i missingColumnIndex) MaxValue(int) Value  { return i.bound }
 func (i missingColumnIndex) IsAscending() bool   { return true }
 func (i missingColumnIndex) IsDescending() bool  { return false }
 
@@ -1363,12 +1385,6 @@ func (missingOffsetIndex) NumPages() int                { return 1 }
 func (missingOffsetIndex) Offset(int) int64             { return 0 }
 func (missingOffsetIndex) CompressedPageSize(int) int64 { return 0 }
 func (missingOffsetIndex) FirstRowIndex(int) int64      { return 0 }
-
-type missingBloomFilter struct{}
-
-func (missingBloomFilter) ReadAt([]byte, int64) (int, error) { return 0, io.EOF }
-func (missingBloomFilter) Size() int64                       { return 0 }
-func (missingBloomFilter) Check(Value) (bool, error)         { return false, nil }
 
 type missingPage struct {
 	*missingColumnChunk
