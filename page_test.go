@@ -272,6 +272,46 @@ func testPageByteArray(t *testing.T) {
 	})
 }
 
+func TestBooleanPageSliceEncoding(t *testing.T) {
+	data := []byte{0x96, 0x3d, 0xa7}
+	original := slices.Clone(data)
+	page := parquet.BooleanType.NewPage(0, 24, encoding.BooleanValues(data))
+	for _, enc := range []encoding.Encoding{&parquet.Plain, &parquet.RLE} {
+		for _, i := range []int64{0, 3} {
+			tail := page.Slice(i, page.NumRows())
+			for j := int64(0); j <= tail.NumRows(); j++ {
+				for end := tail.NumRows(); end >= j; end-- {
+					view := tail.Slice(j, end)
+					want := make([]bool, view.NumValues())
+					if n, err := view.Values().(parquet.BooleanReader).ReadBooleans(want); n != len(want) || err != io.EOF {
+						t.Fatalf("read %d values, err=%v", n, err)
+					}
+					encoded, err := view.Type().Encode(nil, view.Data(), enc)
+					if err != nil {
+						t.Fatal(err)
+					}
+					decoded, err := view.Type().Decode(view.Type().NewValues(nil, nil), encoded, enc)
+					if err != nil {
+						t.Fatal(err)
+					}
+					bits := decoded.Boolean()
+					if len(bits) != (len(want)+7)/8 {
+						t.Fatalf("%s slice [%d:%d]: decoded %d bytes, want %d", enc, i+j, i+end, len(bits), (len(want)+7)/8)
+					}
+					for k, v := range want {
+						if got := bits[k/8]&(1<<(k%8)) != 0; got != v {
+							t.Fatalf("%s slice [%d:%d]: bit %d = %t, want %t", enc, i+j, i+end, k, got, v)
+						}
+					}
+					if !bytes.Equal(data, original) {
+						t.Fatal("encoding a page slice changed its source data")
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestByteArrayPageSliceEncoding(t *testing.T) {
 	data := []byte("abcdef")
 	offsets := []uint32{0, 1, 1, 3, 3, 6}
