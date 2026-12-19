@@ -145,6 +145,12 @@ func (e *ByteArrayEncoding) DecodeByteArray(dst []byte, src []byte, offsets []ui
 		return dst, offsets, e.wrap(err)
 	}
 
+	if byteArrayLengthCountExceeds(src, maxEagerDeltaLengthValues) {
+		if err := checkDeltaByteArrayBounds(src); err != nil {
+			return dst, offsets, e.wrap(err)
+		}
+	}
+
 	prefix := getInt32Buffer()
 	defer putInt32Buffer(prefix)
 
@@ -176,6 +182,12 @@ func (e *ByteArrayEncoding) DecodeFixedLenByteArray(dst []byte, src []byte, size
 		return dst, e.wrap(encoding.ErrInvalidArgument)
 	}
 
+	if byteArrayLengthCountExceeds(src, maxEagerDeltaLengthValues) {
+		if err := checkDeltaByteArrayBounds(src); err != nil {
+			return dst, e.wrap(err)
+		}
+	}
+
 	prefix := getInt32Buffer()
 	defer putInt32Buffer(prefix)
 
@@ -200,6 +212,13 @@ func (e *ByteArrayEncoding) DecodeFixedLenByteArray(dst []byte, src []byte, size
 func (e *ByteArrayEncoding) EstimateDecodeByteArraySize(src []byte) int {
 	if _, _, err := deltalength.ValueCount(src); err != nil {
 		return 0
+	}
+	if byteArrayLengthCountExceeds(src, maxEagerDeltaLengthValues) {
+		n, ok := estimateDeltaByteArraySize(src)
+		if !ok {
+			return 0
+		}
+		return n
 	}
 	prefix := getInt32Buffer()
 	defer putInt32Buffer(prefix)

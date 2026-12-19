@@ -49,6 +49,12 @@ func (e *LengthByteArrayEncoding) DecodeByteArray(dst []byte, src []byte, offset
 		return dst, offsets, e.wrap(fmt.Errorf("byte array offset count %d overflows", n))
 	}
 
+	if deltaLengthCountExceeds(src, maxEagerDeltaLengthValues) {
+		if err := checkDeltaLengthByteArrayBounds(src); err != nil {
+			return dst, offsets, e.wrap(err)
+		}
+	}
+
 	length := getInt32Buffer()
 	defer putInt32Buffer(length)
 
@@ -94,6 +100,13 @@ func (e *LengthByteArrayEncoding) DecodeByteArray(dst []byte, src []byte, offset
 func (e *LengthByteArrayEncoding) EstimateDecodeByteArraySize(src []byte) int {
 	if _, _, err := deltalength.ValueCount(src); err != nil {
 		return 0
+	}
+	if deltaLengthCountExceeds(src, maxEagerDeltaLengthValues) {
+		n, ok := estimateDeltaLengthByteArraySize(src)
+		if !ok {
+			return 0
+		}
+		return n
 	}
 	length := getInt32Buffer()
 	defer putInt32Buffer(length)
