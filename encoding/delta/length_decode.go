@@ -103,10 +103,7 @@ func decodeInt32Lengths(dst []int32, src []byte, maxSum uint64, prefixLens bool)
 
 func growInt32Lengths(dst []int32, totalValues, need int) []int32 {
 	want := len(dst) + need
-	next := min(max(want, 2*cap(dst)), totalValues)
-	if next < want {
-		next = want
-	}
+	next := max(min(max(want, 2*cap(dst)), totalValues), want)
 	grown := make([]int32, len(dst), next)
 	copy(grown, dst)
 	return grown
