@@ -104,6 +104,61 @@ type FileColumnIndex struct {
 	kind                Kind
 	nanBounds           bool
 	int96TimestampOrder bool
+	ieee754TotalOrder   bool
+}
+
+func (c *FileColumnChunk) makeColumnIndex(index *format.ColumnIndex) (FileColumnIndex, bool) {
+	if !c.column.usesIEEE754TotalOrder() {
+		return makeFileColumnIndex(index, c.column)
+	}
+	// A page index has no value counts. Require the NaN counts to agree
+	// with the footer and a numeric interval on every non-null page.
+	n := len(index.NullPages)
+	remaining, ok := c.ieee754NaNCount()
+	if !ok || n == 0 || len(index.MinValues) != n || len(index.MaxValues) != n ||
+		len(index.NaNCounts) != n || (len(index.NullCounts) != 0 && len(index.NullCounts) != n) {
+		return FileColumnIndex{}, false
+	}
+	nulls := c.chunk.MetaData.Statistics.NullCount
+	// Each non-null page must account for at least one numeric value.
+	numeric := c.NumValues() - nulls - remaining
+	var prevMin, prevMax Value
+	for i, null := range index.NullPages {
+		count := index.NaNCounts[i]
+		if count < 0 || count > remaining {
+			return FileColumnIndex{}, false
+		}
+		if len(index.NullCounts) != 0 {
+			if index.NullCounts[i] < 0 || index.NullCounts[i] > nulls {
+				return FileColumnIndex{}, false
+			}
+			nulls -= index.NullCounts[i]
+		}
+		remaining -= count
+		if null {
+			if count != 0 || len(index.MinValues[i]) != 0 || len(index.MaxValues[i]) != 0 {
+				return FileColumnIndex{}, false
+			}
+			continue
+		}
+		numeric--
+		min, max, valid := ieee754NumericBounds(c.Type(), index.MinValues[i], index.MaxValues[i])
+		if !valid {
+			return FileColumnIndex{}, false
+		}
+		if !prevMin.IsNull() && index.BoundaryOrder != format.Unordered {
+			a, b := compareIEEE754Numbers(prevMin, min), compareIEEE754Numbers(prevMax, max)
+			if (index.BoundaryOrder == format.Ascending && (a > 0 || b > 0)) ||
+				(index.BoundaryOrder == format.Descending && (a < 0 || b < 0)) {
+				return FileColumnIndex{}, false
+			}
+		}
+		prevMin, prevMax = min, max
+	}
+	if remaining != 0 || (len(index.NullCounts) != 0 && nulls != 0) || prevMin.IsNull() || numeric < 0 {
+		return FileColumnIndex{}, false
+	}
+	return FileColumnIndex{index: index, kind: c.Type().Kind(), ieee754TotalOrder: true}, true
 }
 
 func makeFileColumnIndex(index *format.ColumnIndex, col *Column) (FileColumnIndex, bool) {
@@ -171,11 +226,11 @@ func (i *FileColumnIndex) IsDescending() bool {
 	return i.index.BoundaryOrder == format.Descending
 }
 
-// columnIndexUsesInt96TimestampOrder reports whether this index cannot be
+// columnIndexUsesNonDefaultOrder reports whether this index cannot be
 // used with the type-defined comparison used by row sorting.
-func columnIndexUsesInt96TimestampOrder(index ColumnIndex) bool {
+func columnIndexUsesNonDefaultOrder(index ColumnIndex) bool {
 	idx, ok := index.(*FileColumnIndex)
-	return ok && idx.int96TimestampOrder
+	return ok && (idx.int96TimestampOrder || idx.ieee754TotalOrder)
 }
 
 func (i *FileColumnIndex) hasNaNBounds() bool { return i.nanBounds }
