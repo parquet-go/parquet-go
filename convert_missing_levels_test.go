@@ -1519,3 +1519,55 @@ func readChunkLevels(t *testing.T, chunk parquet.ColumnChunk) [][2]int {
 		}
 	}
 }
+
+func TestMissingColumnSearch(t *testing.T) {
+	type Item struct{ ID int64 }
+	type Added struct {
+		ID  int64
+		Key [4]byte
+	}
+	type Source struct {
+		Child *Item
+		Items []Item
+	}
+	type Target struct {
+		Child  *Added
+		Items  []Added
+		Count  int64
+		Note   *string
+		Absent *Added
+	}
+	src := parquet.NewGenericBuffer[Source]()
+	if _, err := src.Write([]Source{{}, {Child: &Item{1}, Items: []Item{{2}, {3}}}}); err != nil {
+		t.Fatal(err)
+	}
+	conv, err := parquet.Convert(parquet.SchemaOf(new(Target)), src.Schema())
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunks := parquet.ConvertRowGroup(src, conv).ColumnChunks()
+	for _, col := range []int{1, 3, 4, 5, 7} {
+		chunk := chunks[col]
+		index, err := chunk.ColumnIndex()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var nulls int64
+		values := readColumnValues(t, chunk)
+		for _, v := range values {
+			if v.IsNull() {
+				nulls++
+			} else if filter := chunk.BloomFilter(); filter != nil {
+				if ok, err := filter.Check(v); err != nil || !ok {
+					t.Errorf("column %d: bloom filter rejected %v: %v", col, v, err)
+				}
+			}
+			if page := parquet.Search(index, v, chunk.Type()); page != 0 {
+				t.Errorf("column %d: Search(%v) = %d, want 0", col, v, page)
+			}
+		}
+		if index.NullCount(0) != nulls || index.NullPage(0) != (nulls == int64(len(values))) {
+			t.Errorf("column %d: NullCount=%d NullPage=%t, got %d nulls in %d values", col, index.NullCount(0), index.NullPage(0), nulls, len(values))
+		}
+	}
+}
