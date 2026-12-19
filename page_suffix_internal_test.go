@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/parquet-go/parquet-go/encoding"
+	"github.com/parquet-go/parquet-go/internal/memory"
 )
 
 type levelPageSliceExpectation struct {
@@ -289,7 +290,7 @@ func BenchmarkOptionalPageSlice(b *testing.B) {
 		}
 	}
 
-	base := &indexedPage{values: make([]int32, numBaseValues)}
+	base := &indexedPage{values: memory.SliceBufferFrom(make([]int32, numBaseValues))}
 	page := newOptionalPage(base, 1, definitionLevels)
 	benchmarkLevelPageSlice(b, page)
 }
@@ -310,7 +311,7 @@ func BenchmarkRepeatedPageSlice(b *testing.B) {
 		}
 	}
 
-	base := &indexedPage{values: make([]int32, numBaseValues)}
+	base := &indexedPage{values: memory.SliceBufferFrom(make([]int32, numBaseValues))}
 	page := newRepeatedPage(base, 1, 1, repetitionLevels, definitionLevels)
 	benchmarkLevelPageSlice(b, page)
 }

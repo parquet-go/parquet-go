@@ -289,6 +289,72 @@ func BenchmarkGenericWriterCompression(b *testing.B) {
 	}
 }
 
+type indexedPoolRow struct {
+	Category string `parquet:"category,dict"`
+	Code     int32  `parquet:"code,dict"`
+	GroupID  int64  `parquet:"group_id,dict"`
+}
+
+type indexedPoolMixedRow struct {
+	indexedPoolRow
+	Seq    int64 `parquet:"seq"`
+	Amount int32 `parquet:"amount"`
+}
+
+type indexedBoolPoolRow struct {
+	indexedPoolRow
+	Active bool `parquet:"active,dict"`
+}
+
+func makeIndexedPoolRow(i int) indexedPoolRow {
+	categories := [...]string{"alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"}
+	return indexedPoolRow{Category: categories[i%len(categories)], Code: int32(i % 64), GroupID: int64(i % 128)}
+}
+
+func buildRows[T any](n int, build func(int) T) []T {
+	rows := make([]T, n)
+	for i := range rows {
+		rows[i] = build(i)
+	}
+	return rows
+}
+
+func benchmarkFreshGenericWriter[T any](b *testing.B, rows []T, opts ...parquet.WriterOption) {
+	b.ReportAllocs()
+	for b.Loop() {
+		w := parquet.NewGenericWriter[T](io.Discard, opts...)
+		if _, err := w.Write(rows); err != nil {
+			b.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkGenericWriterIndexedPool(b *testing.B) {
+	b.Run("SmallFile256", func(b *testing.B) {
+		benchmarkFreshGenericWriter(b, buildRows(256, makeIndexedPoolRow),
+			parquet.PageBufferSize(1<<20), parquet.WriteBufferSize(0))
+	})
+	b.Run("RowGroupCapped32k", func(b *testing.B) {
+		benchmarkFreshGenericWriter(b, buildRows(32_768, makeIndexedPoolRow),
+			parquet.MaxRowsPerRowGroup(16384), parquet.PageBufferSize(1<<20), parquet.WriteBufferSize(0))
+	})
+	b.Run("MultiPage100k", func(b *testing.B) {
+		rows := buildRows(100_000, func(i int) indexedPoolMixedRow {
+			return indexedPoolMixedRow{indexedPoolRow: makeIndexedPoolRow(i), Seq: int64(i), Amount: int32(i * 3)}
+		})
+		benchmarkFreshGenericWriter(b, rows, parquet.PageBufferSize(128<<10), parquet.WriteBufferSize(0))
+	})
+	b.Run("BoolDictSmallFile256", func(b *testing.B) {
+		rows := buildRows(256, func(i int) indexedBoolPoolRow {
+			return indexedBoolPoolRow{indexedPoolRow: makeIndexedPoolRow(i), Active: i%2 == 0}
+		})
+		benchmarkFreshGenericWriter(b, rows, parquet.PageBufferSize(1<<20), parquet.WriteBufferSize(0))
+	})
+}
+
 // TestIssue176DataPageV1WithDecimal tests the bug reported in issue #176
 // where files written with data page version 1 and DECIMAL type cannot be read
 // by Apache Parquet CLI tools.

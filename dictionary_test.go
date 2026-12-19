@@ -3,8 +3,10 @@ package parquet_test
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
+	"sort"
 	"testing"
 	"time"
 
@@ -349,4 +351,117 @@ func TestNewIndexedPage(t *testing.T) {
 	dict := parquet.ByteArrayType.NewDictionary(1, 1, encoding.ByteArrayValues([]byte("foobar"), []uint32{0}))
 	// cap(vals) = 100; size = 100; len(vals) = 50  ==> boom!
 	dict.Type().NewPage(1, 100, encoding.Int32Values(make([]int32, 50, 100)))
+}
+
+func TestIndexedTypeEstimateNumValues(t *testing.T) {
+	const pageSize = 1 << 20
+	cases := []struct {
+		name string
+		typ  parquet.Type
+		size int
+		want int
+	}{
+		{"boolean", parquet.BooleanType, pageSize, pageSize / 4},
+		{"int32", parquet.Int32Type, pageSize, pageSize / 4},
+		{"int64", parquet.Int64Type, pageSize, pageSize / 8},
+		{"byte_array", parquet.ByteArrayType, pageSize, parquet.ByteArrayType.EstimateNumValues(pageSize)},
+		{"fixed_len_2", parquet.FixedLenByteArrayType(2), pageSize, pageSize / 4},
+		{"null", parquet.NullType, pageSize, 0},
+		{"zero_size", parquet.BooleanType, 0, 0},
+		{"negative_size", parquet.BooleanType, -16, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dict := tc.typ.NewDictionary(0, 0, tc.typ.NewValues(nil, nil))
+			if got := dict.Type().EstimateNumValues(tc.size); got != tc.want {
+				t.Fatalf("EstimateNumValues(%d) = %d, want %d", tc.size, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIndexedColumnBufferPoolLifecycle(t *testing.T) {
+	dict := parquet.ByteArrayType.NewDictionary(0, 0, parquet.ByteArrayType.NewValues(nil, nil))
+	col := dict.Type().NewColumnBuffer(0, 0)
+
+	if n, err := col.WriteValues(nil); err != nil || n != 0 || col.Cap() != 0 {
+		t.Fatalf("WriteValues(nil) = (%d, %v), cap=%d, want (0, nil), cap=0", n, err, col.Cap())
+	}
+	if _, _, ok := col.Page().Bounds(); ok {
+		t.Fatal("empty Bounds() returned ok=true")
+	}
+	if n, err := col.ReadValuesAt(make([]parquet.Value, 1), 0); n != 0 || err != io.EOF {
+		t.Fatalf("empty ReadValuesAt(0) = (%d, %v), want (0, io.EOF)", n, err)
+	}
+	if _, err := col.ReadValuesAt(make([]parquet.Value, 1), -1); err == nil {
+		t.Fatal("empty ReadValuesAt(-1) returned nil error")
+	}
+	if col.Clone().Cap() != 0 || col.Page().Slice(0, 0).NumValues() != 0 {
+		t.Fatal("unexpected non-empty empty Clone or Slice(0, 0)")
+	}
+	col.Reset()
+
+	input := []parquet.Value{
+		parquet.ValueOf("delta"), parquet.ValueOf("alpha"),
+		parquet.ValueOf("charlie"), parquet.ValueOf("bravo"),
+	}
+	if n, err := col.WriteValues(input); err != nil || n != len(input) {
+		t.Fatalf("WriteValues() = (%d, %v), want (%d, nil)", n, err, len(input))
+	}
+	sort.Sort(col)
+
+	origData := col.Page().Data()
+	origInts := origData.Int32()
+	sliced := col.Page().Slice(1, 3)
+	slicedData := sliced.Data()
+	slicedInts := slicedData.Int32()
+	if len(slicedInts) != 2 || cap(slicedInts) != 2 || &slicedInts[0] != &origInts[1] {
+		t.Fatalf("Slice(1, 3) len=%d cap=%d aliased=%v", len(slicedInts), cap(slicedInts), len(slicedInts) > 0 && &slicedInts[0] == &origInts[1])
+	}
+	if minV, maxV, ok := sliced.Bounds(); !ok || minV.String() != "bravo" || maxV.String() != "charlie" {
+		t.Fatalf("Slice(1, 3) Bounds = (%q, %q, %v)", minV.String(), maxV.String(), ok)
+	}
+
+	cloned := col.Clone()
+	defer cloned.Reset()
+	col.Swap(0, 3)
+	col.Reset()
+	if col.Len() != 0 || col.Cap() != 0 {
+		t.Fatalf("after Reset: Len=%d Cap=%d, want 0, 0", col.Len(), col.Cap())
+	}
+
+	wantSorted := []string{"alpha", "bravo", "charlie", "delta"}
+	clonedVals := make([]parquet.Value, len(wantSorted))
+	if n, err := cloned.ReadValuesAt(clonedVals, 0); err != nil || n != len(wantSorted) {
+		t.Fatalf("cloned.ReadValuesAt() = (%d, %v)", n, err)
+	}
+	for i, want := range wantSorted {
+		if clonedVals[i].String() != want {
+			t.Fatalf("cloned[%d] = %q, want %q", i, clonedVals[i].String(), want)
+		}
+	}
+
+	const growCount = 2500
+	growBatch := make([]parquet.Value, growCount)
+	for i := range growBatch {
+		growBatch[i] = parquet.ValueOf(fmt.Sprintf("v-%d", i%16))
+	}
+	for start := 0; start < growCount; start += 500 {
+		if _, err := col.WriteValues(growBatch[start : start+500]); err != nil {
+			t.Fatalf("WriteValues(%d): %v", start, err)
+		}
+	}
+	readBack := make([]parquet.Value, growCount)
+	if n, err := col.ReadValuesAt(readBack, 0); err != nil || n != growCount {
+		t.Fatalf("ReadValuesAt(%d) = (%d, %v)", growCount, n, err)
+	}
+	for i := range growBatch {
+		if readBack[i].String() != growBatch[i].String() {
+			t.Fatalf("readBack[%d] = %q, want %q", i, readBack[i].String(), growBatch[i].String())
+		}
+	}
+	col.Reset()
+	if col.Len() != 0 || col.Cap() != 0 {
+		t.Fatalf("after growth Reset: Len=%d Cap=%d, want 0, 0", col.Len(), col.Cap())
+	}
 }

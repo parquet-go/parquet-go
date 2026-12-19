@@ -1624,7 +1624,7 @@ func TestIndexedColumnBufferWriteNullStoresZero(t *testing.T) {
 			if col.Len() != 1 {
 				t.Fatalf("expected 1 value, got %d", col.Len())
 			}
-			got := dict.Index(col.values[0])
+			got := dict.Index(col.values.Slice()[0])
 			if tc.typ.Compare(got, tc.zero) != 0 {
 				t.Fatalf("stored %+v, want zero %+v", got, tc.zero)
 			}
