@@ -71,7 +71,10 @@ func TestStreamingBytesRead(t *testing.T) {
 			data := mustMarshal(t, p.proto, &v)
 			// Count actual consumption even when a read or skip ends early.
 			for n := len(data); n >= 0; n-- {
-				for _, src := range []io.Reader{bytes.NewReader(data[:n]), bufio.NewReader(bytes.NewReader(data[:n]))} {
+				for _, src := range []io.Reader{
+					bytes.NewReader(data[:n]), bufio.NewReader(bytes.NewReader(data[:n])),
+					struct{ io.Reader }{bytes.NewReader(data[:n])},
+				} {
 					var dst struct {
 						V int32   `thrift:"2"`
 						S string  `thrift:"3"`
@@ -133,6 +136,7 @@ func TestCompactVarintBytesRead(t *testing.T) {
 		{0x80, 0x80}, {0x80, 0x80, 1},
 		binary.AppendVarint(nil, -1<<63),
 		bytes.Repeat([]byte{0xff}, 10),
+		append(bytes.Repeat([]byte{0x80}, 10), 2),
 		append(bytes.Repeat([]byte{0xff}, 9), 2, 2), // overflow followed by 1
 	} {
 		ref := bytes.NewReader(data)
