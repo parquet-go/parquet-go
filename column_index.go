@@ -878,16 +878,12 @@ func (i *byteArrayColumnIndexer) ColumnIndex() format.ColumnIndex {
 type fixedLenByteArrayColumnIndexer struct {
 	baseColumnIndexer
 	size      int
-	sizeLimit int
 	minValues []byte
 	maxValues []byte
 }
 
-func newFixedLenByteArrayColumnIndexer(size, sizeLimit int) *fixedLenByteArrayColumnIndexer {
-	return &fixedLenByteArrayColumnIndexer{
-		size:      size,
-		sizeLimit: sizeLimit,
-	}
+func newFixedLenByteArrayColumnIndexer(size int) *fixedLenByteArrayColumnIndexer {
+	return &fixedLenByteArrayColumnIndexer{size: size}
 }
 
 func (i *fixedLenByteArrayColumnIndexer) Reset() {
@@ -901,8 +897,6 @@ func (i *fixedLenByteArrayColumnIndexer) IndexPage(numValues, numNulls int64, mi
 		return
 	}
 	if !i.observeBounds(numValues, numNulls, min, max) {
-		i.minValues = append(i.minValues, make([]byte, i.size)...)
-		i.maxValues = append(i.maxValues, make([]byte, i.size)...)
 		return
 	}
 	i.minValues = append(i.minValues, min.byteArray()...)
@@ -913,17 +907,10 @@ func (i *fixedLenByteArrayColumnIndexer) ColumnIndex() format.ColumnIndex {
 	if i.missingBounds {
 		return format.ColumnIndex{}
 	}
+	// A non-null bound must be a valid FIXED_LEN_BYTE_ARRAY of the declared width.
 	minValues := splitFixedLenByteArrays(i.minValues, i.size)
 	maxValues := splitFixedLenByteArrays(i.maxValues, i.size)
-	if sizeLimit := i.sizeLimit; sizeLimit > 0 {
-		for i, v := range minValues {
-			minValues[i] = truncateLargeMinByteArrayValue(v, sizeLimit)
-		}
-		for i, v := range maxValues {
-			maxValues[i] = truncateLargeMaxByteArrayValue(v, sizeLimit)
-		}
-	}
-	return i.fixedSizeColumnIndex(minValues, maxValues)
+	return i.columnIndex(minValues, maxValues, orderOfBytes(minValues), orderOfBytes(maxValues))
 }
 
 type uint32ColumnIndexer struct {
