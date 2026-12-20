@@ -83,7 +83,6 @@ func TestRowGroupCommitDropsTruncatedColumnIndexBytes(t *testing.T) {
 			valueSize = 64
 			pages     = 4
 			groups    = 2
-			limit     = DefaultColumnIndexSizeLimit
 		)
 		type row struct {
 			V [valueSize]byte `parquet:"v"`
@@ -110,16 +109,13 @@ func TestRowGroupCommitDropsTruncatedColumnIndexBytes(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		assertTruncatedColumnIndexBytes(t, w.base.writer, limit, func(g int) (min, max []byte) {
+		assertTruncatedColumnIndexBytes(t, w.base.writer, valueSize, func(g int) (min, max []byte) {
 			var value [valueSize]byte
 			value[0] = byte(g)
 			for i := 2; i < valueSize; i++ {
 				value[i] = 0x11
 			}
-			min = value[:limit]
-			max = bytes.Clone(min)
-			incrementByteArrayInplace(max)
-			return min, max
+			return value[:], value[:]
 		})
 	})
 }
@@ -153,12 +149,15 @@ func TestColumnIndexTruncationOwnsItsBytes(t *testing.T) {
 		t.Fatalf("reused indexer overwrote the previous column index: min %x max %x", first.MinValues[0], first.MaxValues[0])
 	}
 
-	fixed := newFixedLenByteArrayColumnIndexer(64, sizeLimit)
+	fixed := FixedLenByteArrayType(64).NewColumnIndexer(sizeLimit)
 	fixedValue := bytes.Repeat([]byte{0x21}, 64)
 	fixed.IndexPage(1, 0, makeValueBytes(FixedLenByteArray, fixedValue), makeValueBytes(FixedLenByteArray, fixedValue))
 	fixedIndex := fixed.ColumnIndex()
-	assertOwnsTruncatedBytes(t, fixedIndex.MinValues, sizeLimit)
-	assertOwnsTruncatedBytes(t, fixedIndex.MaxValues, sizeLimit)
+	if !bytes.Equal(fixedIndex.MinValues[0], fixedValue) || !bytes.Equal(fixedIndex.MaxValues[0], fixedValue) {
+		t.Fatalf("fixed bounds = %x / %x, want %x", fixedIndex.MinValues[0], fixedIndex.MaxValues[0], fixedValue)
+	}
+	assertOwnedColumnIndexBytes(t, fixedIndex.MinValues)
+	assertOwnedColumnIndexBytes(t, fixedIndex.MaxValues)
 }
 
 func assertTruncatedColumnIndexBytes(t *testing.T, w *writer, limit int, page0 func(group int) (min, max []byte)) {

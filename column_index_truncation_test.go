@@ -10,7 +10,7 @@ import (
 	"github.com/parquet-go/parquet-go/format"
 )
 
-// Column index truncation keeps a BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY max
+// Column index truncation keeps a BYTE_ARRAY max
 // unchanged when its prefix is 0xFF. Incrementing that prefix overflows, and
 // the shortened value sorts below the real max, so Search skips the page.
 func TestColumnIndexMaxTruncation(t *testing.T) {
@@ -377,11 +377,7 @@ func columnIndexTruncationCases() []truncationCase {
 	// FIXED_LEN_BYTE_ARRAY. Value width is the type length, so "shorter" and
 	// "equal" are separate types.
 	fixed8 := []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}
-	fixed8Min := []byte{0x01, 0x02, 0x03, 0x04}
-	fixed8Max := []byte{0x01, 0x02, 0x03, 0x05}
 	fixedLast := []byte{0xFF, 0xFF, 0xFF, 0xFE, 0x01, 0x02, 0x03, 0x04}
-	fixedLastMin := []byte{0xFF, 0xFF, 0xFF, 0xFE}
-	fixedLastMax := bytes.Repeat([]byte{0xFF}, 4)
 	fixedSat := []byte{0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01}
 	fixedAll := bytes.Repeat([]byte{0xFF}, 8)
 
@@ -415,11 +411,11 @@ func columnIndexTruncationCases() []truncationCase {
 			width:   len(fixed8),
 			limit:   limit,
 			pages:   []truncationPage{{min: fixed8, max: fixed8, rows: rows}},
-			wantMin: [][]byte{fixed8Min},
-			wantMax: [][]byte{fixed8Max},
+			wantMin: [][]byte{fixed8},
+			wantMax: [][]byte{fixed8},
 			probes: []truncationProbe{
 				{value: fixed8, page: 0},
-				{value: append(append([]byte{}, fixed8Max...), 0x00), missing: true},
+				{value: append(append([]byte{}, fixed8...), 0x00), missing: true},
 			},
 		})
 		add(truncationCase{
@@ -427,11 +423,11 @@ func columnIndexTruncationCases() []truncationCase {
 			width:   len(fixedSat),
 			limit:   limit,
 			pages:   []truncationPage{{min: fixedSat, max: fixedSat, rows: rows}},
-			wantMin: [][]byte{ff},
+			wantMin: [][]byte{fixedSat},
 			wantMax: [][]byte{fixedSat},
 			probes: []truncationProbe{
 				{value: fixedSat, page: 0},
-				{value: []byte{0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00}, page: 0},
+				{value: []byte{0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00}, missing: true},
 				{value: []byte{0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x02}, missing: true},
 			},
 		})
@@ -448,15 +444,15 @@ func columnIndexTruncationCases() []truncationCase {
 			{min: fixedSat, max: fixedSat, rows: 1},
 			{min: fixedAll, max: fixedAll, rows: 100},
 		},
-		wantMin:   [][]byte{fixed8Min, nil, fixedLastMin, ff, ff},
-		wantMax:   [][]byte{fixed8Max, nil, fixedLastMax, fixedSat, fixedAll},
+		wantMin:   [][]byte{fixed8, nil, fixedLast, fixedSat, fixedAll},
+		wantMax:   [][]byte{fixed8, nil, fixedLast, fixedSat, fixedAll},
 		ascending: true,
 		probes: []truncationProbe{
 			{null: true, page: 1},
 			{value: fixed8, page: 0},
 			{value: fixedLast, page: 2},
 			{value: fixedSat, page: 3},
-			{value: []byte{0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00}, page: 3},
+			{value: []byte{0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00}, missing: true},
 			{value: fixedAll, page: 4},
 			{value: bytes.Repeat([]byte{0xFF}, 9), missing: true},
 		},
@@ -471,14 +467,12 @@ func columnIndexTruncationCases() []truncationCase {
 			{min: fixedSat, max: fixedSat, rows: 1},
 			{min: fixed8, max: fixed8, rows: 1},
 		},
-		wantMin:    [][]byte{ff, ff, fixed8Min},
-		wantMax:    [][]byte{fixedAll, fixedSat, fixed8Max},
+		wantMin:    [][]byte{fixedAll, fixedSat, fixed8},
+		wantMax:    [][]byte{fixedAll, fixedSat, fixed8},
 		descending: true,
 		probes: []truncationProbe{
 			{value: fixedAll, page: 0},
-			// fixedSat is below the all-0xFF max, so the first descending page
-			// contains it. The page that stores it is still not skipped.
-			{value: fixedSat, page: 0},
+			{value: fixedSat, page: 1},
 			{value: fixed8, page: 2},
 		},
 	})
@@ -492,13 +486,13 @@ func columnIndexTruncationCases() []truncationCase {
 			{min: fixedAll, max: fixedAll, rows: 50},
 			{min: fixedLast, max: fixedLast, rows: 1},
 		},
-		wantMin:   [][]byte{fixed8Min, ff, fixedLastMin},
-		wantMax:   [][]byte{fixed8Max, fixedAll, fixedLastMax},
+		wantMin:   [][]byte{fixed8, fixedAll, fixedLast},
+		wantMax:   [][]byte{fixed8, fixedAll, fixedLast},
 		unordered: true,
 		probes: []truncationProbe{
 			{value: fixed8, page: 0},
 			{value: fixedAll, page: 1},
-			{value: []byte{0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00}, page: 1},
+			{value: []byte{0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00}, missing: true},
 			{value: fixedLast, page: 2},
 		},
 	})
@@ -534,6 +528,21 @@ func columnIndexTruncationCases() []truncationCase {
 	})
 
 	return cases
+}
+
+func TestWrittenFixedLenByteArrayColumnIndexBounds(t *testing.T) {
+	type row struct{ Key [32]byte }
+	// The keys differ only beyond the default column index size limit.
+	minKey, maxKey := [32]byte{31: 1}, [32]byte{31: 2}
+	var buf bytes.Buffer
+	if err := parquet.Write(&buf, []row{{maxKey}, {minKey}}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := parquet.OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertWrittenTruncationPage(t, f, 0, minKey[:], maxKey[:])
 }
 
 func TestWrittenColumnIndexAllFFMaxIsSearchable(t *testing.T) {
@@ -589,9 +598,9 @@ func TestWrittenColumnIndexAllFFMaxIsSearchable(t *testing.T) {
 
 	t.Run("fixed/one row", func(t *testing.T) {
 		f := writeTruncationFile(t, []fixed24TruncationRow{fixed24Row(ffLong)})
-		assertWrittenTruncationPage(t, f, 0, ffPrefix, ffLong)
+		assertWrittenTruncationPage(t, f, 0, ffLong, ffLong)
 		assertSearchFindsStoredValue(t, f, ffLong, true, 0)
-		assertSearchPage(t, f, between, true, 0)
+		assertSearchPage(t, f, between, true, -1)
 		assertSearchPage(t, f, above, true, -1)
 		assertStatistics(t, f, ffLong, ffLong)
 	})
@@ -602,9 +611,9 @@ func TestWrittenColumnIndexAllFFMaxIsSearchable(t *testing.T) {
 			rows[i] = fixed24Row(ffLong)
 		}
 		f := writeTruncationFile(t, rows)
-		assertWrittenTruncationPage(t, f, 0, ffPrefix, ffLong)
+		assertWrittenTruncationPage(t, f, 0, ffLong, ffLong)
 		assertSearchFindsStoredValue(t, f, ffLong, true, 0)
-		assertSearchPage(t, f, between, true, 0)
+		assertSearchPage(t, f, between, true, -1)
 	})
 
 	short := bytes.Repeat([]byte{0x11}, 8)
@@ -667,9 +676,9 @@ func TestWrittenColumnIndexAllFFMaxIsSearchable(t *testing.T) {
 		// Width is 24, so every value is longer than the default limit.
 		// shorter and equal widths are covered by the following subtests.
 		fixedPages := []writtenTruncationPage{
-			{value: normal, wantMin: normalMin, wantMax: normalMax},
-			{value: last, wantMin: lastMin, wantMax: lastMax},
-			{value: ffLong, wantMin: ffPrefix, wantMax: ffLong},
+			{value: normal, wantMin: normal, wantMax: normal},
+			{value: last, wantMin: last, wantMax: last},
+			{value: ffLong, wantMin: ffLong, wantMax: ffLong},
 		}
 		rows := make([]fixed24TruncationRow, len(fixedPages))
 		for i, page := range fixedPages {
@@ -678,7 +687,7 @@ func TestWrittenColumnIndexAllFFMaxIsSearchable(t *testing.T) {
 		f := writeTruncationFile(t, rows)
 		assertWrittenTruncationPages(t, f, fixedPages, true)
 		assertSearchFindsStoredValue(t, f, ffLong, true, len(fixedPages)-1)
-		assertSearchPage(t, f, between, true, len(fixedPages)-1)
+		assertSearchPage(t, f, between, true, -1)
 		assertSearchPage(t, f, above, true, -1)
 		// last sorts below normal; statistics keep the full values.
 		assertStatistics(t, f, last, ffLong)

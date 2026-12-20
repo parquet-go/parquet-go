@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -564,4 +565,57 @@ func replaceFooter(t *testing.T, prefix []byte, meta *format.FileMetaData) []byt
 	binary.LittleEndian.PutUint32(out[len(out)-8:], uint32(len(footer)))
 	copy(out[len(out)-4:], "PAR1")
 	return out
+}
+
+type repeatedBoundsIndexer struct {
+	ColumnIndexer
+	pages int
+}
+
+func (i repeatedBoundsIndexer) ColumnIndex() format.ColumnIndex {
+	// Reuse the same bytes on every page instead of allocating a 2 GiB index.
+	index := i.ColumnIndexer.ColumnIndex()
+	index.NullPages = slices.Repeat(index.NullPages, i.pages)
+	index.NullCounts = slices.Repeat(index.NullCounts, i.pages)
+	index.MinValues = slices.Repeat(index.MinValues, i.pages)
+	index.MaxValues = slices.Repeat(index.MaxValues, i.pages)
+	return index
+}
+
+func TestFlushOmitsOversizedColumnIndex(t *testing.T) {
+	type row struct{ Keys [][32767]byte }
+	for _, test := range []struct {
+		pages     int
+		encrypted bool
+		wantPages int
+	}{
+		// At 32763 pages the compact index including level histograms is
+		// 16 bytes below MaxInt32. Only the encrypted envelope puts it over.
+		{32763, false, 32763},
+		{32763, true, 0},
+		{32762, true, 32762},
+		{32768, false, 0},
+	} {
+		var opts []WriterOption
+		if test.encrypted {
+			opts = append(opts, WithEncryption(testEncryptionConfig()))
+		}
+		w := NewGenericWriter[row](io.Discard, opts...)
+		c := w.ColumnWriters()[0]
+		c.columnIndex = repeatedBoundsIndexer{c.columnIndex, test.pages}
+		if _, err := w.Write([]row{{Keys: make([][32767]byte, 1)}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		c.pageRepetitionLevelHistograms = slices.Repeat(c.pageRepetitionLevelHistograms, test.pages)
+		c.pageDefinitionLevelHistograms = slices.Repeat(c.pageDefinitionLevelHistograms, test.pages)
+		if err := w.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if n := len(w.base.writer.columnIndexes[0][0].NullPages); n != test.wantPages {
+			t.Errorf("pages=%d encrypted=%v: retained %d pages, want %d", test.pages, test.encrypted, n, test.wantPages)
+		}
+	}
 }

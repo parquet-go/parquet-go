@@ -60,7 +60,7 @@ func TestSearchFileAndMultiColumnIndexAbsentNullCounts(t *testing.T) {
 	}
 }
 
-// Truncation of BYTE_ARRAY / FIXED_LEN_BYTE_ARRAY page bounds. A max prefix of
+// Truncation of BYTE_ARRAY page bounds. A max prefix of
 // only 0xFF cannot be incremented into an upper bound, so the original max is
 // kept. Every other input stays on the historical truncation path.
 func TestTruncateLargeByteArrayValue(t *testing.T) {
@@ -132,9 +132,6 @@ func TestColumnIndexUntruncatedMaxOwnsItsBytes(t *testing.T) {
 	const limit = 4
 	normal := []byte{0x10, 0x20, 0x30, 0x40, 0x50, 0x60}
 	saturated := []byte{0xFF, 0xFF, 0xFF, 0xFF, 0x10, 0x20}
-	wantNormalMin := []byte{0x10, 0x20, 0x30, 0x40}
-	wantNormalMax := []byte{0x10, 0x20, 0x30, 0x41}
-	wantSatMin := []byte{0xFF, 0xFF, 0xFF, 0xFF}
 
 	kinds := []struct {
 		name  string
@@ -143,11 +140,18 @@ func TestColumnIndexUntruncatedMaxOwnsItsBytes(t *testing.T) {
 		new   func() ColumnIndexer
 	}{
 		{name: "byte array", kind: ByteArray, new: func() ColumnIndexer { return newByteArrayColumnIndexer(limit) }},
-		{name: "fixed", kind: FixedLenByteArray, width: len(normal), new: func() ColumnIndexer { return newFixedLenByteArrayColumnIndexer(len(normal), limit) }},
+		{name: "fixed", kind: FixedLenByteArray, width: len(normal), new: func() ColumnIndexer { return FixedLenByteArrayType(len(normal)).NewColumnIndexer(limit) }},
 	}
 
 	for _, kind := range kinds {
 		t.Run(kind.name, func(t *testing.T) {
+			wantNormalMin := []byte{0x10, 0x20, 0x30, 0x40}
+			wantNormalMax := []byte{0x10, 0x20, 0x30, 0x41}
+			wantSatMin := []byte{0xFF, 0xFF, 0xFF, 0xFF}
+			if kind.kind == FixedLenByteArray {
+				wantNormalMin, wantNormalMax, wantSatMin = normal, normal, saturated
+			}
+
 			t.Run("zero pages", func(t *testing.T) {
 				index := kind.new().ColumnIndex()
 				if len(index.NullPages) != 0 || len(index.MinValues) != 0 || len(index.MaxValues) != 0 {

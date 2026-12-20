@@ -1657,6 +1657,32 @@ func cloneColumnMetaData(m format.ColumnMetaData) format.ColumnMetaData {
 	return m
 }
 
+// Full-width bounds can push the optional column index past the signed
+// 32-bit ColumnIndexLength. Count the exact bytes only if it might not fit.
+func fixedLenColumnIndexFits(index *format.ColumnIndex, width int, encrypted bool) (bool, error) {
+	limit := int64(math.MaxInt32)
+	if encrypted {
+		limit -= encOverhead
+	}
+	// Allow 128 bytes for compact field/list headers, boundary order and stop.
+	// Each page has a null flag and two bounds with up to five length bytes
+	// each. Counts and histogram entries take at most ten bytes each.
+	pages := int64(len(index.NullPages))
+	counts := int64(len(index.NullCounts)) + int64(len(index.NaNCounts)) +
+		int64(len(index.RepetitionLevelHistogram)) + int64(len(index.DefinitionLevelHistogram))
+	upper := 128 + pages*(1+2*(5+int64(width))) + 10*counts
+	if upper <= limit {
+		return true, nil
+	}
+
+	counter := offsetTrackingWriter{writer: io.Discard}
+	encoder := thrift.NewEncoder(new(thrift.CompactProtocol).NewWriter(&counter))
+	if err := encoder.Encode(index); err != nil {
+		return false, err
+	}
+	return counter.offset <= limit, nil
+}
+
 func (w *writer) writeFileFooter() error {
 	// The page index is composed of two sections: column and offset indexes.
 	// They are written after the row groups, right before the footer (which
@@ -1966,6 +1992,15 @@ func (w *writer) writeRowGroup(rg *ConcurrentRowGroupWriter, rowGroupSchema *Sch
 		if len(rg.columnIndex[i].NullPages) > 0 {
 			rg.columnIndex[i].RepetitionLevelHistogram = append(rg.columnIndex[i].RepetitionLevelHistogram[:0], c.pageRepetitionLevelHistograms...)
 			rg.columnIndex[i].DefinitionLevelHistogram = append(rg.columnIndex[i].DefinitionLevelHistogram[:0], c.pageDefinitionLevelHistograms...)
+			if c.columnType.Kind() == FixedLenByteArray {
+				fits, err := fixedLenColumnIndexFits(&rg.columnIndex[i], c.columnType.Length(), w.encryption != nil)
+				if err != nil {
+					return 0, err
+				}
+				if !fits {
+					rg.columnIndex[i] = format.ColumnIndex{}
+				}
+			}
 		}
 
 		c.columnChunk.MetaData.SizeStatistics = format.SizeStatistics{
