@@ -21,8 +21,7 @@ func (p *CompactProtocol) NewReaderFromBytes(b []byte) BytesReader {
 }
 
 func (p *CompactProtocol) NewReader(r io.Reader) Reader {
-	br, _ := r.(io.ByteReader)
-	return &compactReader{protocol: p, binary: binaryReader{r: r}, br: br}
+	return &compactReader{protocol: p, binary: binaryReader{r: r}}
 }
 
 func (p *CompactProtocol) NewWriter(w io.Writer) Writer {
@@ -36,7 +35,6 @@ func (p *CompactProtocol) Features() Features {
 type compactReader struct {
 	protocol *CompactProtocol
 	binary   binaryReader
-	br       io.ByteReader
 }
 
 func (r *compactReader) Protocol() Protocol {
@@ -194,30 +192,11 @@ func (r *compactReader) ReadMap() (Map, error) {
 }
 
 func (r *compactReader) ReadByte() (byte, error) {
-	if r.br == nil {
-		return r.binary.ReadByte()
-	}
-	b, err := r.br.ReadByte()
-	if err == nil {
-		r.binary.n++
-	}
-	return b, err
+	return r.binary.ReadByte()
 }
 
 func (r *compactReader) readVarintBits() (uint64, error) {
-	switch src := r.Reader().(type) {
-	case *bytes.Reader:
-		before := src.Len()
-		u, err := binary.ReadUvarint(src)
-		r.binary.n += before - src.Len()
-		return u, err
-	case *bytes.Buffer:
-		if u, n := binary.Uvarint(src.Bytes()); n > 0 {
-			src.Next(n)
-			r.binary.n += n
-			return u, nil
-		}
-	case *bufio.Reader:
+	if src, ok := r.Reader().(*bufio.Reader); ok {
 		// Peek only at bytes already buffered so we never wait for
 		// input beyond the varint. Fall back for refills and overflow.
 		if n := src.Buffered(); n > 0 {
@@ -245,7 +224,7 @@ func (r *compactReader) readVarintBits() (uint64, error) {
 			}
 		}
 	}
-	return binary.ReadUvarint(r)
+	return binary.ReadUvarint(&r.binary)
 }
 
 func (r *compactReader) readUvarint(typ string, max uint64) (uint64, error) {
