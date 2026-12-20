@@ -212,11 +212,10 @@ func (r *binaryReader) ReadByte() (byte, error) {
 	case io.ByteReader:
 		b, err = x.ReadByte()
 	default:
-		buf, err := r.read(1)
-		if err != nil {
-			return 0, err
+		_, err = io.ReadFull(r.r, r.b[:1])
+		if err == nil {
+			b = r.b[0]
 		}
-		return buf[0], nil
 	}
 	if err == nil {
 		r.n++
