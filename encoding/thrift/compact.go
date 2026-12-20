@@ -227,26 +227,24 @@ func (r *compactReader) readVarintBits() (uint64, error) {
 		return uint64(b), nil
 	}
 	u := uint64(b & 0x7f)
-	shift := uint(7)
-	for i := 1; ; i++ {
+	for shift := uint(7); ; shift += 7 {
 		b, err = br.ReadByte()
 		if err != nil {
-			r.binary.n += i
+			r.binary.n += int(shift / 7)
 			if err == io.EOF {
 				err = io.ErrUnexpectedEOF
 			}
 			return u, err
 		}
-		if i == binary.MaxVarintLen64-1 && b > 1 {
-			r.binary.n += i + 1
+		if shift == 63 && b > 1 {
+			r.binary.n += int(shift/7) + 1
 			return overflowVarint(u, b)
 		}
 		if b < 0x80 {
-			r.binary.n += i + 1
+			r.binary.n += int(shift/7) + 1
 			return u | uint64(b)<<shift, nil
 		}
 		u |= uint64(b&0x7f) << shift
-		shift += 7
 	}
 }
 
