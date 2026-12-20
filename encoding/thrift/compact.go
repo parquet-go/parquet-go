@@ -21,7 +21,8 @@ func (p *CompactProtocol) NewReaderFromBytes(b []byte) BytesReader {
 }
 
 func (p *CompactProtocol) NewReader(r io.Reader) Reader {
-	return &compactReader{protocol: p, binary: binaryReader{r: r}}
+	br, _ := r.(io.ByteReader)
+	return &compactReader{protocol: p, binary: binaryReader{r: r}, br: br}
 }
 
 func (p *CompactProtocol) NewWriter(w io.Writer) Writer {
@@ -35,6 +36,7 @@ func (p *CompactProtocol) Features() Features {
 type compactReader struct {
 	protocol *CompactProtocol
 	binary   binaryReader
+	br       io.ByteReader
 }
 
 func (r *compactReader) Protocol() Protocol {
@@ -192,14 +194,23 @@ func (r *compactReader) ReadMap() (Map, error) {
 }
 
 func (r *compactReader) ReadByte() (byte, error) {
-	return r.binary.ReadByte()
+	if r.br == nil {
+		return r.binary.ReadByte()
+	}
+	b, err := r.br.ReadByte()
+	if err == nil {
+		r.binary.n++
+	}
+	return b, err
 }
 
 func (r *compactReader) readVarintBits() (uint64, error) {
-	var br io.ByteReader
 	switch src := r.Reader().(type) {
 	case *bytes.Reader:
-		br = src
+		before := src.Len()
+		u, err := binary.ReadUvarint(src)
+		r.binary.n += before - src.Len()
+		return u, err
 	case *bytes.Buffer:
 		if u, n := binary.Uvarint(src.Bytes()); n > 0 {
 			src.Next(n)
@@ -233,43 +244,8 @@ func (r *compactReader) readVarintBits() (uint64, error) {
 				return u, nil
 			}
 		}
-	case io.ByteReader:
-		br = src
 	}
-	if br == nil {
-		return binary.ReadUvarint(&r.binary)
-	}
-	// Read other ByteReaders directly rather than dispatching through
-	// binaryReader for each byte. Keep the encoding for overflow below.
-	var data [binary.MaxVarintLen64]byte
-	var u uint64
-	for i := range data {
-		b, err := br.ReadByte()
-		if err != nil {
-			r.binary.n += i
-			if i != 0 && err == io.EOF {
-				err = io.ErrUnexpectedEOF
-			}
-			return u, err
-		}
-		if b < 0x80 {
-			if i == len(data)-1 && b > 1 {
-				data[i] = b
-				break
-			}
-			r.binary.n += i + 1
-			return u | uint64(b)<<uint(7*i), nil
-		}
-		data[i] = b
-		u |= uint64(b&0x7f) << uint(7*i)
-	}
-	r.binary.n += len(data)
-	return overflowVarint(data)
-}
-
-// Let encoding/binary report its exact overflow value and error.
-func overflowVarint(data [binary.MaxVarintLen64]byte) (uint64, error) {
-	return binary.ReadUvarint(bytes.NewReader(data[:]))
+	return binary.ReadUvarint(r)
 }
 
 func (r *compactReader) readUvarint(typ string, max uint64) (uint64, error) {

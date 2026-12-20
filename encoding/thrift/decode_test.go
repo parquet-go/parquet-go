@@ -184,3 +184,23 @@ func (r highBitEOFReader) ReadByte() (byte, error) {
 	}
 	return b, nil
 }
+
+func TestSkipBinaryWithoutDiscard(t *testing.T) {
+	// Forward just the Reader interface, without the optional Discard method.
+	type reader = thrift.Reader
+	for _, p := range protocols {
+		data := mustMarshal(t, p.proto, &struct {
+			Skip string `thrift:"1"`
+			V    int32  `thrift:"2"`
+		}{"hello", 42})
+		for _, src := range []io.Reader{bytes.NewReader(data), bufio.NewReader(bytes.NewReader(data))} {
+			r := struct{ reader }{p.proto.NewReader(src)}
+			var dst struct {
+				V int32 `thrift:"2"`
+			}
+			if err := thrift.NewDecoder(r).Decode(&dst); err != nil || dst.V != 42 {
+				t.Errorf("%s %T: got %d, %v, want 42", p.name, src, dst.V, err)
+			}
+		}
+	}
+}
