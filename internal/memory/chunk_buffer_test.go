@@ -1,7 +1,9 @@
 package memory
 
 import (
+	"runtime"
 	"testing"
+	"unsafe"
 )
 
 const testChunkSize = 64 * 1024 // 64 KiB for tests
@@ -273,6 +275,178 @@ func TestChunkBufferPoolReuse(t *testing.T) {
 		if result[i] != data[i] {
 			t.Errorf("index %d: expected %d, got %d", i, data[i], result[i])
 		}
+	}
+}
+
+func TestChunkBufferSharedPoolCapacity(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+
+	for shift := 12; shift <= 22; shift++ {
+		chunkSize := 1 << shift
+		bucketCap := bucketSize(bucketIndexOfGet(chunkSize))
+		runtime.GC()
+		runtime.GC()
+
+		for _, req := range []int{chunkSize - 1, chunkSize, chunkSize + 1, bucketCap} {
+			buf := ChunkBufferFor[byte](chunkSize)
+			buf.Append(0x5a)
+			if buf.Len() != 1 || cap(buf.Chunk(0)) != chunkSize || buf.Chunk(0)[0] != 0x5a {
+				t.Fatalf("chunk=%d: got len=%d cap=%d val=%d", chunkSize, buf.Len(), cap(buf.Chunk(0)), buf.Chunk(0)[0])
+			}
+			buf.Reset()
+
+			var s SliceBuffer[byte]
+			func() {
+				defer func() {
+					if p := recover(); p != nil {
+						t.Fatalf("chunk=%d req=%d: Resize panicked: %v", chunkSize, req, p)
+					}
+				}()
+				s.Resize(req)
+			}()
+			assertPooled(t, &s, req)
+			if s.Len() != req {
+				t.Fatalf("chunk=%d req=%d: got len=%d", chunkSize, req, s.Len())
+			}
+			data := s.Slice()
+			data[0] = 0x11
+			data[req-1] = 0x22
+			if data[0] != 0x11 || data[req-1] != 0x22 {
+				t.Fatalf("chunk=%d req=%d: corrupted slice contents", chunkSize, req)
+			}
+			s.Reset()
+		}
+	}
+}
+
+func TestChunkBufferSharedPoolGrow(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	runtime.GC()
+	runtime.GC()
+
+	testChunkBufferSharedPoolGrow[int32](t, 512<<10)
+	testChunkBufferSharedPoolGrow[int64](t, 4<<20)
+}
+
+func testChunkBufferSharedPoolGrow[T interface{ ~int32 | ~int64 }](t *testing.T, chunkSize int) {
+	t.Helper()
+	elemSize := int(unsafe.Sizeof(*new(T)))
+	count := chunkSize/elemSize + 1
+
+	for _, pooled := range []bool{false, true} {
+		var values SliceBuffer[T]
+		if pooled {
+			values.Append(42)
+		}
+
+		buf := ChunkBufferFor[byte](chunkSize)
+		buf.Append(1)
+		buf.Reset()
+
+		values.Grow(count - values.Len())
+		assertPooled(t, &values, count)
+		if pooled && values.Slice()[0] != 42 {
+			t.Fatalf("chunk=%d: Grow lost existing value", chunkSize)
+		}
+		values.Resize(count)
+		values.Slice()[count-1] = 99
+		if pooled && values.Slice()[0] != 42 {
+			t.Fatalf("chunk=%d: Resize lost existing value", chunkSize)
+		}
+		if values.Slice()[count-1] != 99 {
+			t.Fatalf("chunk=%d: Resize lost written tail value", chunkSize)
+		}
+		values.Reset()
+	}
+}
+
+func TestChunkBufferSharedPoolReuse(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+
+	testChunkBufferSharedPoolReuse[int32](t, 32<<10)
+	testChunkBufferSharedPoolReuse[int32](t, 512<<10)
+	testChunkBufferSharedPoolReuse[int64](t, 512<<10)
+	testChunkBufferSharedPoolReuse[int64](t, 2<<20)
+}
+
+func testChunkBufferSharedPoolReuse[T interface{ ~int32 | ~int64 }](t *testing.T, chunkSize int) {
+	t.Helper()
+	elemSize := int(unsafe.Sizeof(*new(T)))
+	bucketCap := bucketSize(bucketIndexOfGet(chunkSize))
+	n := bucketCap / elemSize
+
+	src := SliceBufferFrom(make([]T, n))
+	src.Slice()[0] = 7
+	src.Slice()[n-1] = 42
+
+	runtime.GC()
+	runtime.GC()
+
+	reused := false
+	// sync.Pool can discard items, especially under -race. Require one full
+	// round trip rather than a hit on every attempt.
+	for range 128 {
+		buf := ChunkBufferFor[T](chunkSize)
+		buf.Append(1)
+		if cap(buf.Chunk(0)) != chunkSize/elemSize {
+			t.Fatalf("chunk=%d: unexpected chunk capacity %d, want %d", chunkSize, cap(buf.Chunk(0)), chunkSize/elemSize)
+		}
+		p := &buf.Chunk(0)[0]
+		buf.Reset()
+
+		s := SliceBufferFor[T](n)
+		assertPooled(t, &s, n)
+		if t.Failed() {
+			s.Reset()
+			return
+		}
+		s.Append(3)
+		if s.Slice()[0] != 3 || &s.Slice()[0] != p {
+			s.Reset()
+			continue
+		}
+		s.Reset()
+
+		buf.Append(2)
+		if buf.Chunk(0)[0] != 2 || &buf.Chunk(0)[0] != p {
+			buf.Reset()
+			continue
+		}
+		buf.Reset()
+
+		clone := src.Clone()
+		assertPooled(t, &clone, n)
+		if clone.Slice()[0] != 7 || clone.Slice()[n-1] != 42 {
+			t.Fatalf("chunk=%d: Clone did not preserve data", chunkSize)
+		}
+		if &clone.Slice()[0] != p {
+			clone.Reset()
+			continue
+		}
+		clone.Reset()
+
+		var grown SliceBuffer[T]
+		grown.Append(4)
+		grown.Grow(n - 1)
+		assertPooled(t, &grown, n)
+		if grown.Slice()[0] != 4 || &grown.Slice()[0] != p {
+			grown.Reset()
+			continue
+		}
+		grown.Reset()
+
+		buf.Append(5)
+		if buf.Chunk(0)[0] != 5 || &buf.Chunk(0)[0] != p {
+			buf.Reset()
+			continue
+		}
+		buf.Reset()
+
+		reused = true
+		break
+	}
+	if !reused {
+		t.Fatalf("chunk=%d elemSize=%d: no shared buffer round trip", chunkSize, elemSize)
 	}
 }
 
