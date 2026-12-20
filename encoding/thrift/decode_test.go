@@ -143,7 +143,7 @@ func TestCompactVarintBytesRead(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, src := range []io.Reader{
-			bytes.NewReader(data), bytes.NewBuffer(data), highBitEOFReader{bytes.NewReader(data)},
+			bytes.NewReader(data), bytes.NewBuffer(data), byteErrorReader{bytes.NewReader(data), io.EOF},
 			buffered, bufio.NewReader(bytes.NewReader(data)),
 			struct{ io.Reader }{bytes.NewReader(data)},
 		} {
@@ -167,20 +167,42 @@ func TestCompactVarintBytesRead(t *testing.T) {
 		}
 	}
 
-	src := io.MultiReader(bytes.NewReader([]byte{0x81}), iotest.ErrReader(io.ErrClosedPipe))
-	r := p.NewReader(bufio.NewReader(src))
-	if v, err := r.ReadInt64(); v != -1 || err != io.ErrClosedPipe || r.BytesRead() != 1 {
-		t.Fatalf("interrupted varint: got (%d, %v) after %d bytes", v, err, r.BytesRead())
+	for _, src := range []io.Reader{
+		byteErrorReader{bytes.NewReader([]byte{0x81}), io.ErrClosedPipe},
+		bufio.NewReader(io.MultiReader(bytes.NewReader([]byte{0x81}), iotest.ErrReader(io.ErrClosedPipe))),
+	} {
+		r := p.NewReader(src)
+		if v, err := r.ReadInt64(); v != -1 || err != io.ErrClosedPipe || r.BytesRead() != 1 {
+			t.Fatalf("%T: interrupted varint: got (%d, %v) after %d bytes", src, v, err, r.BytesRead())
+		}
+	}
+}
+
+func TestCompactVarintAllocations(t *testing.T) {
+	// A valid ten-byte integer must not take the overflow path.
+	data := binary.AppendVarint(nil, -1<<63)
+	src := bytes.NewReader(data)
+	r := new(thrift.CompactProtocol).NewReader(src)
+	if n := testing.AllocsPerRun(100, func() {
+		src.Reset(data)
+		if v, err := r.ReadInt64(); err != nil || v != -1<<63 {
+			t.Fatalf("got (%d, %v)", v, err)
+		}
+	}); n != 0 {
+		t.Fatalf("ReadInt64 allocated %g times, want 0", n)
 	}
 }
 
 // A ByteReader need not return a zero byte on error.
-type highBitEOFReader struct{ *bytes.Reader }
+type byteErrorReader struct {
+	*bytes.Reader
+	err error
+}
 
-func (r highBitEOFReader) ReadByte() (byte, error) {
+func (r byteErrorReader) ReadByte() (byte, error) {
 	b, err := r.Reader.ReadByte()
 	if err != nil {
-		return 0xff, err
+		return 0xff, r.err
 	}
 	return b, nil
 }

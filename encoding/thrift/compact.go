@@ -196,7 +196,14 @@ func (r *compactReader) ReadByte() (byte, error) {
 }
 
 func (r *compactReader) readVarintBits() (uint64, error) {
-	if src, ok := r.Reader().(*bufio.Reader); ok {
+	var br io.ByteReader
+	switch src := r.Reader().(type) {
+	case *bytes.Reader:
+		br = src
+	case *bytes.Buffer:
+		br = src
+	case *bufio.Reader:
+		br = src
 		// Peek only at bytes already buffered so we never wait for
 		// input beyond the varint. Fall back for refills and overflow.
 		if n := src.Buffered(); n > 0 {
@@ -223,8 +230,51 @@ func (r *compactReader) readVarintBits() (uint64, error) {
 				return u, nil
 			}
 		}
+	case io.ByteReader:
+		br = src
+	default:
+		br = (*plainByteReader)(&r.binary)
 	}
-	return binary.ReadUvarint(&r.binary)
+	var u uint64
+	var shift uint
+	for i := 0; ; i++ {
+		b, err := br.ReadByte()
+		if err != nil {
+			r.binary.n += i
+			if i > 0 && err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return u, err
+		}
+		if i == binary.MaxVarintLen64-1 && b > 1 {
+			r.binary.n += i + 1
+			return overflowVarint(u, b)
+		}
+		if b < 0x80 {
+			r.binary.n += i + 1
+			return u | uint64(b)<<shift, nil
+		}
+		u |= uint64(b&0x7f) << shift
+		shift += 7
+	}
+}
+
+// plainByteReader reads one byte without counting it; the varint loop
+// accounts for all bytes together.
+type plainByteReader binaryReader
+
+func (r *plainByteReader) ReadByte() (byte, error) {
+	_, err := io.ReadFull(r.r, r.b[:1])
+	return r.b[0], err
+}
+
+// Rebuild the ten consumed bytes only on overflow, so encoding/binary
+// returns the same partial value and error as a direct read.
+func overflowVarint(u uint64, last byte) (uint64, error) {
+	var data [binary.MaxVarintLen64]byte
+	binary.PutUvarint(data[:], u|1<<63)
+	data[len(data)-1] = last
+	return binary.ReadUvarint(bytes.NewReader(data[:]))
 }
 
 func (r *compactReader) readUvarint(typ string, max uint64) (uint64, error) {
