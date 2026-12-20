@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -69,6 +70,16 @@ func TestStreamingBytesRead(t *testing.T) {
 	for _, p := range protocols {
 		t.Run(p.name, func(t *testing.T) {
 			data := mustMarshal(t, p.proto, &v)
+			// Interrupt the skip after two payload bytes. A later EOF must not
+			// mask the error returned by Discard.
+			n := bytes.Index(data, []byte(v.Skip)) + 2
+			src := bufio.NewReader(iotest.TimeoutReader(bytes.NewReader(data[:n])))
+			r := p.proto.NewReader(src)
+			err := thrift.NewDecoder(r).Decode(new(struct{}))
+			if !errors.Is(err, iotest.ErrTimeout) || r.BytesRead() != n {
+				t.Fatalf("interrupted skip: got %v after %d bytes, want timeout after %d", err, r.BytesRead(), n)
+			}
+
 			// Count actual consumption even when a read or skip ends early.
 			for n := len(data); n >= 0; n-- {
 				for _, src := range []io.Reader{
