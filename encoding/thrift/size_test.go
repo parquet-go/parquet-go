@@ -451,6 +451,22 @@ func TestDecodeHugeContainersStreaming(t *testing.T) {
 	}
 }
 
+func TestReadBytesTruncated(t *testing.T) {
+	for _, p := range protocols {
+		t.Run(p.name, func(t *testing.T) {
+			data := containerBytes(t, p.proto, func(w thrift.Writer) error { return w.WriteBytes([]byte("abc")) })
+			data = data[:len(data)-2]
+			r := p.proto.NewReader(bytes.NewReader(data))
+			if got, err := r.ReadBytes(); got != nil || err != io.ErrUnexpectedEOF {
+				t.Fatalf("ReadBytes() = (%x, %v), want nil, unexpected EOF", got, err)
+			}
+			if n := r.BytesRead(); n != len(data) {
+				t.Fatalf("BytesRead() = %d, want %d", n, len(data))
+			}
+		})
+	}
+}
+
 func TestReadBytesHugeLength(t *testing.T) {
 	for _, p := range protocols {
 		t.Run(p.name, func(t *testing.T) {
