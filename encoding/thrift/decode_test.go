@@ -133,6 +133,7 @@ func TestCompactVarintBytesRead(t *testing.T) {
 	p := &thrift.CompactProtocol{}
 	for _, data := range [][]byte{
 		{0x81}, {}, {2}, {0xc1, 1}, {0x81, 0}, // includes a non-minimal encoding
+		{0x7f, 2}, {0xff, 0x7f, 2},
 		{0x80, 0x80}, {0x80, 0x80, 1},
 		binary.AppendVarint(nil, -1<<63),
 		bytes.Repeat([]byte{0xff}, 10),
@@ -165,7 +166,7 @@ func TestCompactVarintBytesRead(t *testing.T) {
 			}
 			if ref.Len() > 0 {
 				if v, err := r.ReadInt64(); err != nil || v != 1 || r.BytesRead() != len(data) {
-					t.Fatalf("%T after overflow: got (%d, %v) after %d bytes", src, v, err, r.BytesRead())
+					t.Fatalf("%T after first varint: got (%d, %v) after %d bytes", src, v, err, r.BytesRead())
 				}
 			}
 		}
