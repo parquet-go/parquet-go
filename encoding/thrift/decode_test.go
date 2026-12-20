@@ -151,6 +151,7 @@ func TestCompactVarintBytesRead(t *testing.T) {
 			bytes.NewReader(data), bytes.NewBuffer(data), byteErrorReader{bytes.NewReader(data), io.EOF},
 			buffered, bufio.NewReader(bytes.NewReader(data)),
 			struct{ io.Reader }{bytes.NewReader(data)},
+			iotest.DataErrReader(bytes.NewReader(data)),
 		} {
 			r := p.NewReader(src)
 			if v, err := r.ReadInt64(); v != want || err != wantErr || r.BytesRead() != n {

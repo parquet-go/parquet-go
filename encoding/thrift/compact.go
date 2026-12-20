@@ -204,32 +204,6 @@ func (r *compactReader) readVarintBits() (uint64, error) {
 		br = src
 	case *bufio.Reader:
 		br = src
-		// Peek only at bytes already buffered so we never wait for
-		// input beyond the varint. Fall back for refills and overflow.
-		if n := src.Buffered(); n > 0 {
-			b, _ := src.Peek(n)
-			// For short values, direct reads cost less than decoding
-			// the slice and discarding the prefix.
-			if b[0] < 0x80 {
-				v, _ := src.ReadByte()
-				r.binary.n++
-				return uint64(v), nil
-			}
-			if n > 1 && b[1] < 0x80 {
-				lo, _ := src.ReadByte()
-				hi, _ := src.ReadByte()
-				r.binary.n += 2
-				return uint64(lo&0x7f) | uint64(hi)<<7, nil
-			}
-			if u, size := binary.Uvarint(b); size > 0 {
-				// Both operations fit in Buffered(). Finish with ReadByte
-				// so the caller can still UnreadByte on the underlying reader.
-				src.Discard(size - 1)
-				src.ReadByte()
-				r.binary.n += size
-				return u, nil
-			}
-		}
 	case io.ByteReader:
 		br = src
 	default:
