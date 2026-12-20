@@ -196,26 +196,43 @@ func (r *compactReader) ReadByte() (byte, error) {
 }
 
 func (r *compactReader) readVarintBits() (uint64, error) {
+	// Read the first byte directly so single-byte values avoid an indirect call
+	// on concrete readers.
 	var br io.ByteReader
+	var b byte
+	var err error
 	switch src := r.Reader().(type) {
 	case *bytes.Reader:
 		br = src
+		b, err = src.ReadByte()
 	case *bytes.Buffer:
 		br = src
+		b, err = src.ReadByte()
 	case *bufio.Reader:
 		br = src
+		b, err = src.ReadByte()
 	case io.ByteReader:
 		br = src
+		b, err = src.ReadByte()
 	default:
-		br = (*plainByteReader)(&r.binary)
+		plain := (*plainByteReader)(&r.binary)
+		br = plain
+		b, err = plain.ReadByte()
 	}
-	var u uint64
-	var shift uint
-	for i := 0; ; i++ {
-		b, err := br.ReadByte()
+	if err != nil {
+		return 0, err
+	}
+	if b < 0x80 {
+		r.binary.n++
+		return uint64(b), nil
+	}
+	u := uint64(b & 0x7f)
+	shift := uint(7)
+	for i := 1; ; i++ {
+		b, err = br.ReadByte()
 		if err != nil {
 			r.binary.n += i
-			if i > 0 && err == io.EOF {
+			if err == io.EOF {
 				err = io.ErrUnexpectedEOF
 			}
 			return u, err
