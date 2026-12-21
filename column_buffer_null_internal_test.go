@@ -13,7 +13,7 @@ func TestNullColumnBufferWrapperMissingIndexes(t *testing.T) {
 			optional := newOptionalColumnBuffer(base.Clone(), 1, nullsGoLast)
 			repeated := newRepeatedColumnBuffer(base.Clone(), 1, 1, nullsGoLast)
 
-			for i := 0; i < n; i++ {
+			for range n {
 				optional.writeNull(columnLevels{})
 				repeated.writeNull(columnLevels{repetitionLevel: 0, definitionLevel: 0})
 			}
