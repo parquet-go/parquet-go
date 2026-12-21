@@ -203,7 +203,7 @@ func (c *rowBufferColumnChunk) Column() int { return c.page.Column() }
 
 func (c *rowBufferColumnChunk) Pages() Pages { return onePage(&c.page) }
 
-func (c *rowBufferColumnChunk) ColumnIndex() (ColumnIndex, error) { return nil, nil }
+func (c *rowBufferColumnChunk) ColumnIndex() (ColumnIndex, error) { return nil, ErrMissingColumnIndex }
 
 func (c *rowBufferColumnChunk) OffsetIndex() (OffsetIndex, error) { return nil, nil }
 
