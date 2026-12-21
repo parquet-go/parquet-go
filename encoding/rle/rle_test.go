@@ -216,6 +216,21 @@ func TestEncodeInt32IndexEqual8Contiguous(t *testing.T) {
 func testEncodeInt32IndexEqual8Contiguous(t *testing.T, f func([][8]int32) int) {
 	t.Helper()
 
+	// Include groups whose halves are each uniform but differ from one another.
+	for mask := range 256 {
+		var word [8]int32
+		for i := range word {
+			word[i] = int32(mask >> i & 1)
+		}
+		want := 1
+		if word == broadcast8x4(word[0]) {
+			want = 0
+		}
+		if got := f([][8]int32{word}); got != want {
+			t.Errorf("word=%v want=%d got=%d", word, want, got)
+		}
+	}
+
 	err := quick.Check(func(words [][8]int32) bool {
 		want := 0
 
