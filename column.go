@@ -980,7 +980,14 @@ func (c *Column) decodeDataPageV2(header DataPageHeaderV2, page *buffer[byte], d
 		pageData = page.data.Slice()
 	}
 
-	numValues -= numNulls
+	// A required NULL column (max definition level 0) has no definition levels
+	// to reconstruct from. Every value is null, and the writer records that
+	// by setting num_nulls to num_values. Subtracting here would leave the
+	// page with zero values. Optional and repeated NULL columns still
+	// subtract: their definition levels put the null entries back.
+	if _, isNull := c.Type().(*nullType); !isNull || c.maxDefinitionLevel > 0 {
+		numValues -= numNulls
+	}
 	return c.decodeDataPage(header.Encoding(), numValues, repetitionLevels, definitionLevels, page, pageData, dict, dictType)
 }
 
