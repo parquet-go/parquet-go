@@ -980,7 +980,14 @@ func (c *Column) decodeDataPageV2(header DataPageHeaderV2, page *buffer[byte], d
 		pageData = page.data.Slice()
 	}
 
-	numValues -= numNulls
+	// A required NULL column (max definition level 0) has no definition levels
+	// to reconstruct from. Every value is null, and the writer records that
+	// by setting num_nulls to num_values. Subtracting here would leave the
+	// page with zero values. Optional and repeated NULL columns still
+	// subtract: their definition levels put the null entries back.
+	if _, isNull := c.Type().(*nullType); !isNull || c.maxDefinitionLevel > 0 {
+		numValues -= numNulls
+	}
 	return c.decodeDataPage(header.Encoding(), numValues, repetitionLevels, definitionLevels, page, pageData, dict, dictType)
 }
 
@@ -990,15 +997,23 @@ func (c *Column) decodeDataPage(enc format.Encoding, numValues int, repetitionLe
 	pageKind := pageType.Kind()
 
 	if isDictionaryEncoding(pageEncoding) {
-		// In some legacy configurations, the PLAIN_DICTIONARY encoding is used
-		// on data page headers to indicate that the page contains indexes into
-		// the dictionary page, but the page is still encoded using the RLE
-		// encoding in this case, so we convert it to RLE_DICTIONARY.
-		pageEncoding = &RLEDictionary
-		if dictType == nil {
-			dictType = newIndexedType(pageType, dict)
+		if _, isNull := pageType.(*nullType); isNull {
+			// A NULL column stores no values. The page header may still name
+			// a dictionary encoding, but the payload is not indexes into a
+			// dictionary. Decoding it as indexes rejects the page or yields
+			// lookups instead of the null rows. The value count is numValues.
+			pageEncoding = &Plain
+		} else {
+			// In some legacy configurations, the PLAIN_DICTIONARY encoding is used
+			// on data page headers to indicate that the page contains indexes into
+			// the dictionary page, but the page is still encoded using the RLE
+			// encoding in this case, so we convert it to RLE_DICTIONARY.
+			pageEncoding = &RLEDictionary
+			if dictType == nil {
+				dictType = newIndexedType(pageType, dict)
+			}
+			pageType = indexedPageType{dictType}
 		}
-		pageType = indexedPageType{dictType}
 	}
 
 	var obuf *buffer[uint32]
