@@ -980,12 +980,12 @@ func (c *Column) decodeDataPageV2(header DataPageHeaderV2, page *buffer[byte], d
 		pageData = page.data.Slice()
 	}
 
-	// A required NULL column (max definition level 0) has no definition levels
-	// to reconstruct from. Every value is null, and the writer records that
-	// by setting num_nulls to num_values. Subtracting here would leave the
-	// page with zero values. Optional and repeated NULL columns still
-	// subtract: their definition levels put the null entries back.
-	if _, isNull := c.Type().(*nullType); !isNull || c.maxDefinitionLevel > 0 {
+	// num_nulls counts values omitted from the page payload. Subtracting
+	// them is valid only when definition levels exist (maxDefinitionLevel > 0):
+	// optionalPage and repeatedPage reinsert those entries from the levels.
+	// A required column (maxDefinitionLevel == 0) has no definition levels,
+	// so the declared num_values is the page value count.
+	if c.maxDefinitionLevel > 0 {
 		numValues -= numNulls
 	}
 	return c.decodeDataPage(header.Encoding(), numValues, repetitionLevels, definitionLevels, page, pageData, dict, dictType)
@@ -997,7 +997,7 @@ func (c *Column) decodeDataPage(enc format.Encoding, numValues int, repetitionLe
 	pageKind := pageType.Kind()
 
 	if isDictionaryEncoding(pageEncoding) {
-		if _, isNull := pageType.(*nullType); isNull {
+		if _, isNull := logicalTypeOf[*format.NullType](pageType.LogicalType()); isNull {
 			// A NULL column stores no values. The page header may still name
 			// a dictionary encoding, but the payload is not indexes into a
 			// dictionary. Decoding it as indexes rejects the page or yields
