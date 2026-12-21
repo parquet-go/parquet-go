@@ -291,6 +291,44 @@ func TestRowBufferMissingColumnIndex(t *testing.T) {
 	}
 }
 
+func TestRowBufferMissingOffsetIndex(t *testing.T) {
+	type row struct {
+		K int64
+		V int32
+	}
+
+	for _, n := range []int{0, 1, 8} {
+		t.Run(fmt.Sprintf("rows=%d", n), func(t *testing.T) {
+			buffer := parquet.NewRowBuffer[row]()
+			rows := make([]row, n)
+			for i := range rows {
+				rows[i] = row{K: int64(i), V: int32(i)}
+			}
+			if n > 0 {
+				if _, err := buffer.Write(rows); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			for _, group := range []parquet.RowGroup{buffer, parquet.MultiRowGroup(buffer, buffer)} {
+				index, err := group.ColumnChunks()[0].OffsetIndex()
+				if index != nil || !errors.Is(err, parquet.ErrMissingOffsetIndex) {
+					t.Fatalf("%T: OffsetIndex returned %v, %v; want nil, ErrMissingOffsetIndex", group, index, err)
+				}
+			}
+
+			if n == 0 {
+				return
+			}
+			reader := parquet.NewGenericRowGroupReader[row](buffer)
+			defer reader.Close()
+			if got := readAll(t, reader); !reflect.DeepEqual(got, rows) {
+				t.Fatalf("buffer rows: got %v, want %v", got, rows)
+			}
+		})
+	}
+}
+
 func TestRowBufferReadValues(t *testing.T) {
 	type row struct {
 		Head   int32

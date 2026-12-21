@@ -1,6 +1,10 @@
 package parquet_test
 
 import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
 	"testing"
 
 	"github.com/parquet-go/parquet-go"
@@ -172,4 +176,190 @@ func TestNullColumnBufferLessAndSwap(t *testing.T) {
 	// Test Swap - should not panic
 	buffer.Swap(0, 2)
 	// No way to verify swap worked since all values are null, but it shouldn't panic
+}
+
+func TestNullColumnBufferMissingIndexes(t *testing.T) {
+	for _, n := range []int{0, 1, 8} {
+		t.Run(fmt.Sprintf("values=%d", n), func(t *testing.T) {
+			buffer := parquet.NullType.NewColumnBuffer(0, 0)
+			if n > 0 {
+				values := make([]parquet.Value, n)
+				for i := range values {
+					values[i] = parquet.NullValue()
+				}
+				if _, err := buffer.WriteValues(values); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			index, err := buffer.ColumnIndex()
+			if index != nil || !errors.Is(err, parquet.ErrMissingColumnIndex) {
+				t.Fatalf("ColumnIndex returned %v, %v; want nil, ErrMissingColumnIndex", index, err)
+			}
+			offsetIndex, err := buffer.OffsetIndex()
+			if offsetIndex != nil || !errors.Is(err, parquet.ErrMissingOffsetIndex) {
+				t.Fatalf("OffsetIndex returned %v, %v; want nil, ErrMissingOffsetIndex", offsetIndex, err)
+			}
+
+			if n == 0 {
+				return
+			}
+			got := make([]parquet.Value, n)
+			read, err := buffer.ReadValuesAt(got, 0)
+			if err != nil && err != io.EOF {
+				t.Fatal(err)
+			}
+			if read != n {
+				t.Fatalf("ReadValuesAt read %d values, want %d", read, n)
+			}
+			for i, value := range got {
+				if !value.IsNull() {
+					t.Fatalf("value %d is not null", i)
+				}
+			}
+		})
+	}
+}
+
+func TestGenericBufferNullMissingIndexes(t *testing.T) {
+	schema := parquet.NewSchema("record", parquet.Group{
+		"n": parquet.Leaf(parquet.NullType),
+		"o": parquet.Optional(parquet.Leaf(parquet.NullType)),
+		"v": parquet.Int(64),
+	})
+
+	for _, n := range []int{0, 1, 8} {
+		t.Run(fmt.Sprintf("rows=%d", n), func(t *testing.T) {
+			buf := parquet.NewGenericBuffer[map[string]any](schema)
+			rows := make([]map[string]any, n)
+			for i := range rows {
+				rows[i] = map[string]any{"n": nil, "o": nil, "v": int64(i + 1)}
+			}
+			if n > 0 {
+				if _, err := buf.Write(rows); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			groups := []parquet.RowGroup{buf, parquet.MultiRowGroup(buf, buf)}
+			for _, group := range groups {
+				for i, chunk := range group.ColumnChunks()[:2] {
+					index, err := chunk.ColumnIndex()
+					if index != nil || !errors.Is(err, parquet.ErrMissingColumnIndex) {
+						t.Fatalf("%T column %d: ColumnIndex returned %v, %v; want nil, ErrMissingColumnIndex", group, i, index, err)
+					}
+					offsetIndex, err := chunk.OffsetIndex()
+					if offsetIndex != nil || !errors.Is(err, parquet.ErrMissingOffsetIndex) {
+						t.Fatalf("%T column %d: OffsetIndex returned %v, %v; want nil, ErrMissingOffsetIndex", group, i, offsetIndex, err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestGenericBufferOptionalNullReadWrite(t *testing.T) {
+	schema := parquet.NewSchema("record", parquet.Group{
+		"o": parquet.Optional(parquet.Leaf(parquet.NullType)),
+		"v": parquet.Int(64),
+	})
+
+	for _, n := range []int{0, 1, 8} {
+		t.Run(fmt.Sprintf("rows=%d", n), func(t *testing.T) {
+			buf := parquet.NewGenericBuffer[map[string]any](schema)
+			rows := make([]map[string]any, n)
+			for i := range rows {
+				rows[i] = map[string]any{"o": nil, "v": int64(i + 1)}
+			}
+			if n > 0 {
+				if _, err := buf.Write(rows); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if buf.NumRows() != int64(n) {
+				t.Fatalf("NumRows = %d, want %d", buf.NumRows(), n)
+			}
+
+			for _, group := range []parquet.RowGroup{buf, parquet.MultiRowGroup(buf, buf)} {
+				index, err := group.ColumnChunks()[0].ColumnIndex()
+				if index != nil || !errors.Is(err, parquet.ErrMissingColumnIndex) {
+					t.Fatalf("%T: ColumnIndex returned %v, %v; want nil, ErrMissingColumnIndex", group, index, err)
+				}
+				offsetIndex, err := group.ColumnChunks()[0].OffsetIndex()
+				if offsetIndex != nil || !errors.Is(err, parquet.ErrMissingOffsetIndex) {
+					t.Fatalf("%T: OffsetIndex returned %v, %v; want nil, ErrMissingOffsetIndex", group, offsetIndex, err)
+				}
+			}
+
+			if n == 0 {
+				if got := readRowGroupRows(t, buf); len(got) != 0 {
+					t.Fatalf("empty buffer read %d rows, want 0", len(got))
+				}
+				return
+			}
+
+			merged, err := parquet.MergeRowGroups([]parquet.RowGroup{buf, buf})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := readRowGroupRows(t, merged)
+			if len(got) != 2*n {
+				t.Fatalf("merged %d rows, want %d", len(got), 2*n)
+			}
+			for i, row := range got {
+				want := int64((i % n) + 1)
+				if row[1].Int64() != want {
+					t.Fatalf("merged row %d v=%d, want %d", i, row[1].Int64(), want)
+				}
+				if !row[0].IsNull() {
+					t.Fatalf("merged row %d optional null = %v", i, row[0])
+				}
+			}
+
+			var output bytes.Buffer
+			writer := parquet.NewGenericWriter[map[string]any](&output, schema)
+			if _, err := writer.Write(rows); err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			file, err := parquet.OpenFile(bytes.NewReader(output.Bytes()), int64(output.Len()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			fileRows := readRowGroupRows(t, file.RowGroups()[0])
+			if len(fileRows) != n {
+				t.Fatalf("file read %d rows, want %d", len(fileRows), n)
+			}
+			for i, row := range fileRows {
+				if row[1].Int64() != int64(i+1) {
+					t.Fatalf("file row %d v=%d, want %d", i, row[1].Int64(), i+1)
+				}
+			}
+		})
+	}
+}
+
+func readRowGroupRows(t *testing.T, group parquet.RowGroup) []parquet.Row {
+	t.Helper()
+	reader := group.Rows()
+	defer reader.Close()
+	var got []parquet.Row
+	buf := make([]parquet.Row, 4)
+	for {
+		n, err := reader.ReadRows(buf)
+		for i := range n {
+			got = append(got, buf[i].Clone())
+		}
+		if err != nil {
+			if err != io.EOF {
+				t.Fatal(err)
+			}
+			return got
+		}
+		if n == 0 {
+			t.Fatal("read stalled")
+		}
+	}
 }

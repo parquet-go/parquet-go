@@ -3,6 +3,7 @@ package parquet_test
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"strconv"
 	"sync/atomic"
@@ -725,6 +726,88 @@ func TestMultiOffsetIndexErrors(t *testing.T) {
 		t.Errorf("OffsetIndex() NumPages() = %d, expected > 0", index.NumPages())
 	}
 }
+
+func TestMultiRowGroupNilIndexes(t *testing.T) {
+	type Record struct {
+		ID int64 `parquet:"id"`
+	}
+
+	for _, n := range []int{0, 1, 8} {
+		t.Run(fmt.Sprintf("rows=%d", n), func(t *testing.T) {
+			buf := parquet.NewGenericBuffer[Record]()
+			rows := make([]Record, n)
+			for i := range rows {
+				rows[i] = Record{ID: int64(i)}
+			}
+			if n > 0 {
+				if _, err := buf.Write(rows); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			group := nilIndexRowGroup{RowGroup: buf}
+			multi := parquet.MultiRowGroup(group, group)
+			chunk := multi.ColumnChunks()[0]
+
+			index, err := chunk.ColumnIndex()
+			if index != nil || !errors.Is(err, parquet.ErrMissingColumnIndex) {
+				t.Fatalf("ColumnIndex returned %v, %v; want nil, ErrMissingColumnIndex", index, err)
+			}
+			offsetIndex, err := chunk.OffsetIndex()
+			if offsetIndex != nil || !errors.Is(err, parquet.ErrMissingOffsetIndex) {
+				t.Fatalf("OffsetIndex returned %v, %v; want nil, ErrMissingOffsetIndex", offsetIndex, err)
+			}
+
+			if n == 0 {
+				return
+			}
+			reader := parquet.NewGenericRowGroupReader[Record](multi)
+			defer reader.Close()
+			got := make([]Record, 0, 2*n)
+			for {
+				batch := make([]Record, 4)
+				nr, err := reader.Read(batch)
+				got = append(got, batch[:nr]...)
+				if err != nil {
+					if err != io.EOF {
+						t.Fatal(err)
+					}
+					break
+				}
+			}
+			want := append(append([]Record{}, rows...), rows...)
+			if len(got) != len(want) {
+				t.Fatalf("read %d rows, want %d", len(got), len(want))
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Fatalf("row %d = %+v, want %+v", i, got[i], want[i])
+				}
+			}
+		})
+	}
+}
+
+type nilIndexRowGroup struct {
+	parquet.RowGroup
+}
+
+func (g nilIndexRowGroup) ColumnChunks() []parquet.ColumnChunk {
+	base := g.RowGroup.ColumnChunks()
+	chunks := make([]parquet.ColumnChunk, len(base))
+	for i, chunk := range base {
+		chunks[i] = nilIndexChunk{ColumnChunk: chunk}
+	}
+	return chunks
+}
+
+type nilIndexChunk struct {
+	parquet.ColumnChunk
+}
+
+func (c nilIndexChunk) ColumnIndex() (parquet.ColumnIndex, error) { return nil, nil }
+
+func (c nilIndexChunk) OffsetIndex() (parquet.OffsetIndex, error) { return nil, nil }
 
 func TestMultiOffsetIndexMergedRowGroups(t *testing.T) {
 	// Merging already-merged row groups flattens the nested chunks, so a
