@@ -257,6 +257,40 @@ func testRowBufferAny(t *testing.T, node parquet.Node, buffer *parquet.RowBuffer
 	}
 }
 
+func TestRowBufferMissingColumnIndex(t *testing.T) {
+	type row struct {
+		K int64
+		V int32
+	}
+	sorting := parquet.SortingRowGroupConfig(parquet.SortingColumns(parquet.Ascending("K")))
+	buffer := parquet.NewRowBuffer[row](sorting)
+	if _, err := buffer.Write([]row{{1, 2}}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, group := range []parquet.RowGroup{buffer, parquet.MultiRowGroup(buffer, buffer)} {
+		index, err := group.ColumnChunks()[0].ColumnIndex()
+		if index != nil || !errors.Is(err, parquet.ErrMissingColumnIndex) {
+			t.Fatalf("%T: ColumnIndex returned %v, %v; want nil, ErrMissingColumnIndex", group, index, err)
+		}
+	}
+
+	merged, err := parquet.MergeRowGroups([]parquet.RowGroup{buffer, buffer}, sorting)
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged, err = parquet.MergeRowGroups([]parquet.RowGroup{merged, buffer}, sorting)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := parquet.NewGenericRowGroupReader[row](merged)
+	defer reader.Close()
+	want := []row{{1, 2}, {1, 2}, {1, 2}}
+	if got := readAll(t, reader); !reflect.DeepEqual(got, want) {
+		t.Fatalf("merged rows: got %v, want %v", got, want)
+	}
+}
+
 func TestRowBufferReadValues(t *testing.T) {
 	type row struct {
 		Head   int32
