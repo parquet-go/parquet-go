@@ -175,6 +175,9 @@ func (c *multiColumnChunk) ColumnIndex() (ColumnIndex, error) {
 		if err != nil {
 			return nil, err
 		}
+		if index == nil {
+			return nil, ErrMissingColumnIndex
+		}
 		// A combined index compares boundaries using the column type. It
 		// cannot combine bounds ordered by a different comparator.
 		if columnIndexUsesNonDefaultOrder(index) {
@@ -212,6 +215,9 @@ func (c *multiColumnChunk) OffsetIndex() (OffsetIndex, error) {
 		index, err := chunk.OffsetIndex()
 		if err != nil {
 			return nil, err
+		}
+		if index == nil {
+			return nil, ErrMissingOffsetIndex
 		}
 		indexes[i] = index
 		numPages += index.NumPages()

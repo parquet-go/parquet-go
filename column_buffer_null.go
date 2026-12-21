@@ -30,9 +30,13 @@ func (col *nullColumnBuffer) Clone() ColumnBuffer {
 	return cloned
 }
 
-func (col *nullColumnBuffer) ColumnIndex() (ColumnIndex, error) { return nil, nil }
+func (col *nullColumnBuffer) ColumnIndex() (ColumnIndex, error) {
+	return nil, ErrMissingColumnIndex
+}
 
-func (col *nullColumnBuffer) OffsetIndex() (OffsetIndex, error) { return nil, nil }
+func (col *nullColumnBuffer) OffsetIndex() (OffsetIndex, error) {
+	return nil, ErrMissingOffsetIndex
+}
 
 func (col *nullColumnBuffer) BloomFilter() BloomFilter { return nil }
 
