@@ -140,6 +140,42 @@ func TestDecodeDataPageV2RequiredNullKeepsNumValues(t *testing.T) {
 		}
 	})
 
+	t.Run("dictionary", func(t *testing.T) {
+		col := &Column{typ: NullType}
+		for _, tc := range []struct {
+			name     string
+			encoding format.Encoding
+			n        int32
+		}{
+			{name: "rle zero", encoding: format.RLEDictionary, n: 0},
+			{name: "rle one", encoding: format.RLEDictionary, n: 1},
+			{name: "rle many", encoding: format.RLEDictionary, n: 8},
+			{name: "plain dictionary", encoding: format.PlainDictionary, n: 4},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				page, err := col.DecodeDataPageV2(DataPageHeaderV2{header: &format.DataPageHeaderV2{
+					NumValues: tc.n,
+					NumNulls:  tc.n,
+					NumRows:   tc.n,
+					Encoding:  tc.encoding,
+				}}, nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { Release(page) })
+				if got := page.NumValues(); got != int64(tc.n) {
+					t.Fatalf("NumValues = %d, want %d", got, tc.n)
+				}
+				if got := page.NumNulls(); got != int64(tc.n) {
+					t.Fatalf("NumNulls = %d, want %d", got, tc.n)
+				}
+				if _, ok := pageBase(page).(*nullPage); !ok {
+					t.Fatalf("page type = %T, want null page", pageBase(page))
+				}
+			})
+		}
+	})
+
 	t.Run("required non-null still subtracts", func(t *testing.T) {
 		col := &Column{typ: Int64Type}
 		page := decodeNullPageV2(t, col, 4, 4, nil)

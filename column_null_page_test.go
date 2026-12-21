@@ -498,6 +498,110 @@ func sumPageValues(t *testing.T, chunk parquet.ColumnChunk) int64 {
 	}
 }
 
+func TestNullColumnDictionaryDataPage(t *testing.T) {
+	dict := &parquet.RLEDictionary
+	cases := []struct {
+		name   string
+		schema *parquet.Schema
+		rows   func(n int) []map[string]any
+	}{
+		{
+			name: "required",
+			schema: parquet.NewSchema("record", parquet.Group{
+				"n": parquet.Encoded(parquet.Leaf(parquet.NullType), dict),
+				"v": parquet.Int(64),
+			}),
+			rows: func(n int) []map[string]any {
+				rows := make([]map[string]any, n)
+				for i := range rows {
+					rows[i] = map[string]any{"n": nil, "v": int64(i + 1)}
+				}
+				return rows
+			},
+		},
+		{
+			name: "required-only",
+			schema: parquet.NewSchema("record", parquet.Group{
+				"n": parquet.Encoded(parquet.Leaf(parquet.NullType), dict),
+			}),
+			rows: func(n int) []map[string]any {
+				rows := make([]map[string]any, n)
+				for i := range rows {
+					rows[i] = map[string]any{"n": nil}
+				}
+				return rows
+			},
+		},
+		{
+			name: "optional",
+			schema: parquet.NewSchema("record", parquet.Group{
+				"o": parquet.Optional(parquet.Encoded(parquet.Leaf(parquet.NullType), dict)),
+				"v": parquet.Int(64),
+			}),
+			rows: func(n int) []map[string]any {
+				rows := make([]map[string]any, n)
+				for i := range rows {
+					rows[i] = map[string]any{"o": nil, "v": int64(i + 1)}
+				}
+				return rows
+			},
+		},
+		{
+			name: "repeated",
+			schema: parquet.NewSchema("record", parquet.Group{
+				"r": parquet.Repeated(parquet.Encoded(parquet.Leaf(parquet.NullType), dict)),
+				"v": parquet.Int(64),
+			}),
+			rows: func(n int) []map[string]any {
+				rows := make([]map[string]any, n)
+				for i := range rows {
+					values := []any{}
+					if i%2 == 1 {
+						values = []any{nil, nil}
+					}
+					rows[i] = map[string]any{"r": values, "v": int64(i + 1)}
+				}
+				return rows
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		for _, version := range []int{1, 2} {
+			for _, n := range []int{0, 1, 8} {
+				t.Run(tc.name+"/v"+strconv.Itoa(version)+"/rows="+strconv.Itoa(n), func(t *testing.T) {
+					rows := tc.rows(n)
+					data := writeNullPageFile(t, tc.schema, version, rows)
+					file := openNullPageFile(t, data)
+					if file.NumRows() != int64(n) {
+						t.Fatalf("NumRows = %d, want %d", file.NumRows(), n)
+					}
+					var want []map[string]any
+					if n > 0 {
+						want = rows
+					}
+					assertNullPageMaps(t, data, tc.schema, want)
+					if n == 0 {
+						return
+					}
+					enc := file.Root().Columns()[0].Encoding()
+					if enc == nil || enc.Encoding() != parquet.RLEDictionary.Encoding() {
+						t.Fatalf("column encoding = %v, want RLE_DICTIONARY", enc)
+					}
+					oracle := parquet.NewGenericBuffer[map[string]any](tc.schema)
+					if _, err := oracle.Write(rows); err != nil {
+						t.Fatal(err)
+					}
+					wantValues := countColumnValues(readRowGroupRows(t, oracle), 0)
+					if got := sumPageValues(t, file.RowGroups()[0].ColumnChunks()[0]); got != int64(wantValues) {
+						t.Fatalf("decoded values = %d, want %d", got, wantValues)
+					}
+				})
+			}
+		}
+	}
+}
+
 func countColumnValues(rows []parquet.Row, column int) int {
 	n := 0
 	for _, row := range rows {

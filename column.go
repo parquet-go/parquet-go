@@ -997,15 +997,23 @@ func (c *Column) decodeDataPage(enc format.Encoding, numValues int, repetitionLe
 	pageKind := pageType.Kind()
 
 	if isDictionaryEncoding(pageEncoding) {
-		// In some legacy configurations, the PLAIN_DICTIONARY encoding is used
-		// on data page headers to indicate that the page contains indexes into
-		// the dictionary page, but the page is still encoded using the RLE
-		// encoding in this case, so we convert it to RLE_DICTIONARY.
-		pageEncoding = &RLEDictionary
-		if dictType == nil {
-			dictType = newIndexedType(pageType, dict)
+		if _, isNull := pageType.(*nullType); isNull {
+			// A NULL column stores no values. The page header may still name
+			// a dictionary encoding, but the payload is not indexes into a
+			// dictionary. Decoding it as indexes rejects the page or yields
+			// lookups instead of the null rows. The value count is numValues.
+			pageEncoding = &Plain
+		} else {
+			// In some legacy configurations, the PLAIN_DICTIONARY encoding is used
+			// on data page headers to indicate that the page contains indexes into
+			// the dictionary page, but the page is still encoded using the RLE
+			// encoding in this case, so we convert it to RLE_DICTIONARY.
+			pageEncoding = &RLEDictionary
+			if dictType == nil {
+				dictType = newIndexedType(pageType, dict)
+			}
+			pageType = indexedPageType{dictType}
 		}
-		pageType = indexedPageType{dictType}
 	}
 
 	var obuf *buffer[uint32]
