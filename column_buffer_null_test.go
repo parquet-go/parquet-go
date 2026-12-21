@@ -341,6 +341,272 @@ func TestGenericBufferOptionalNullReadWrite(t *testing.T) {
 	}
 }
 
+func TestNullColumnBufferStartsEmpty(t *testing.T) {
+	for _, hint := range []int{0, 1, 16384} {
+		t.Run(fmt.Sprintf("hint=%d", hint), func(t *testing.T) {
+			buffer := parquet.NullType.NewColumnBuffer(0, hint)
+			if buffer.Len() != 0 {
+				t.Fatalf("Len() = %d, want 0", buffer.Len())
+			}
+			if buffer.Cap() != 0 {
+				t.Fatalf("Cap() = %d, want 0", buffer.Cap())
+			}
+
+			if n, err := buffer.WriteValues(nil); err != nil || n != 0 {
+				t.Fatalf("WriteValues(nil) = %d, %v; want 0, nil", n, err)
+			}
+			if buffer.Len() != 0 {
+				t.Fatalf("Len() after writing zero values = %d, want 0", buffer.Len())
+			}
+
+			for _, n := range []int{1, 8} {
+				values := make([]parquet.Value, n)
+				for i := range values {
+					values[i] = parquet.NullValue()
+				}
+				wrote, err := buffer.WriteValues(values)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if wrote != n {
+					t.Fatalf("WriteValues wrote %d, want %d", wrote, n)
+				}
+			}
+			if buffer.Len() != 9 {
+				t.Fatalf("Len() after writes = %d, want 9", buffer.Len())
+			}
+			if buffer.Cap() != buffer.Len() {
+				t.Fatalf("Cap() = %d, want %d", buffer.Cap(), buffer.Len())
+			}
+
+			cloned := buffer.Clone()
+			if cloned.Len() != buffer.Len() {
+				t.Fatalf("Clone().Len() = %d, want %d", cloned.Len(), buffer.Len())
+			}
+
+			got := make([]parquet.Value, buffer.Len())
+			read, err := buffer.ReadValuesAt(got, 0)
+			if err != nil && err != io.EOF {
+				t.Fatal(err)
+			}
+			if read != buffer.Len() {
+				t.Fatalf("ReadValuesAt read %d, want %d", read, buffer.Len())
+			}
+
+			buffer.Reset()
+			if buffer.Len() != 0 {
+				t.Fatalf("Len() after Reset = %d, want 0", buffer.Len())
+			}
+			if buffer.Cap() != 0 {
+				t.Fatalf("Cap() after Reset = %d, want 0", buffer.Cap())
+			}
+			if cloned.Len() != 9 {
+				t.Fatalf("Clone().Len() after original Reset = %d, want 9", cloned.Len())
+			}
+		})
+	}
+}
+
+func TestRequiredNullColumnBufferRows(t *testing.T) {
+	schemas := []struct {
+		name   string
+		schema *parquet.Schema
+		nullAt int
+	}{
+		{
+			name: "null-first",
+			schema: parquet.NewSchema("record", parquet.Group{
+				"n": parquet.Leaf(parquet.NullType),
+				"v": parquet.Int(64),
+			}),
+			nullAt: 0,
+		},
+		{
+			name: "null-second",
+			schema: parquet.NewSchema("record", parquet.Group{
+				"a": parquet.Int(64),
+				"n": parquet.Leaf(parquet.NullType),
+			}),
+			nullAt: 1,
+		},
+	}
+
+	for _, schema := range schemas {
+		for _, n := range []int{0, 1, 8} {
+			t.Run(fmt.Sprintf("%s/rows=%d", schema.name, n), func(t *testing.T) {
+				rows := make([]map[string]any, n)
+				for i := range rows {
+					if schema.nullAt == 0 {
+						rows[i] = map[string]any{"n": nil, "v": int64(i + 1)}
+					} else {
+						rows[i] = map[string]any{"a": int64(i + 1), "n": nil}
+					}
+				}
+
+				generic := parquet.NewGenericBuffer[map[string]any](schema.schema)
+				plain := parquet.NewBuffer(schema.schema)
+				assertEmptyRequiredNullBuffer(t, generic, schema.nullAt)
+				assertEmptyRequiredNullBuffer(t, plain, schema.nullAt)
+
+				if n > 0 {
+					if _, err := generic.Write(rows); err != nil {
+						t.Fatal(err)
+					}
+					for _, row := range rows {
+						if err := plain.Write(row); err != nil {
+							t.Fatal(err)
+						}
+					}
+				} else if _, err := generic.Write(nil); err != nil {
+					t.Fatal(err)
+				}
+
+				assertRequiredNullBufferRows(t, generic, schema.nullAt, n)
+				assertRequiredNullBufferRows(t, plain, schema.nullAt, n)
+
+				copied := parquet.NewGenericBuffer[map[string]any](schema.schema)
+				written, err := copied.WriteRowGroup(generic)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if written != int64(n) {
+					t.Fatalf("WriteRowGroup wrote %d rows, want %d", written, n)
+				}
+				assertRequiredNullBufferRows(t, copied, schema.nullAt, n)
+
+				empty := parquet.NewGenericBuffer[map[string]any](schema.schema)
+				before := copied.NumRows()
+				if _, err := copied.WriteRowGroup(empty); err != nil {
+					t.Fatal(err)
+				}
+				if copied.NumRows() != before {
+					t.Fatalf("WriteRowGroup of empty source changed NumRows from %d to %d", before, copied.NumRows())
+				}
+
+				generic.Reset()
+				plain.Reset()
+				assertEmptyRequiredNullBuffer(t, generic, schema.nullAt)
+				assertEmptyRequiredNullBuffer(t, plain, schema.nullAt)
+			})
+		}
+	}
+}
+
+func TestOptionalAndRepeatedNullColumnRows(t *testing.T) {
+	schemas := []struct {
+		name   string
+		schema *parquet.Schema
+		row    func(i int) map[string]any
+	}{
+		{
+			name: "optional",
+			schema: parquet.NewSchema("record", parquet.Group{
+				"o": parquet.Optional(parquet.Leaf(parquet.NullType)),
+				"v": parquet.Int(64),
+			}),
+			row: func(i int) map[string]any {
+				return map[string]any{"o": nil, "v": int64(i + 1)}
+			},
+		},
+		{
+			name: "repeated",
+			schema: parquet.NewSchema("record", parquet.Group{
+				"r": parquet.Repeated(parquet.Leaf(parquet.NullType)),
+				"v": parquet.Int(64),
+			}),
+			row: func(i int) map[string]any {
+				return map[string]any{"r": []any{nil}, "v": int64(i + 1)}
+			},
+		},
+	}
+
+	for _, schema := range schemas {
+		for _, n := range []int{0, 1, 8} {
+			t.Run(fmt.Sprintf("%s/rows=%d", schema.name, n), func(t *testing.T) {
+				buf := parquet.NewGenericBuffer[map[string]any](schema.schema)
+				if buf.NumRows() != 0 {
+					t.Fatalf("NumRows = %d, want 0", buf.NumRows())
+				}
+				if buf.ColumnBuffers()[0].Len() != 0 {
+					t.Fatalf("null column Len = %d, want 0", buf.ColumnBuffers()[0].Len())
+				}
+
+				rows := make([]map[string]any, n)
+				for i := range rows {
+					rows[i] = schema.row(i)
+				}
+				if n > 0 {
+					if _, err := buf.Write(rows); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if buf.NumRows() != int64(n) {
+					t.Fatalf("NumRows = %d, want %d", buf.NumRows(), n)
+				}
+				got := readRowGroupRows(t, buf)
+				if len(got) != n {
+					t.Fatalf("read %d rows, want %d", len(got), n)
+				}
+
+				copied := parquet.NewGenericBuffer[map[string]any](schema.schema)
+				written, err := copied.WriteRowGroup(buf)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if written != int64(n) {
+					t.Fatalf("WriteRowGroup wrote %d rows, want %d", written, n)
+				}
+				if got := readRowGroupRows(t, copied); len(got) != n {
+					t.Fatalf("copied read %d rows, want %d", len(got), n)
+				}
+
+				buf.Reset()
+				if buf.NumRows() != 0 {
+					t.Fatalf("NumRows after Reset = %d, want 0", buf.NumRows())
+				}
+			})
+		}
+	}
+}
+
+type columnBufferRowGroup interface {
+	parquet.RowGroup
+	ColumnBuffers() []parquet.ColumnBuffer
+}
+
+func assertEmptyRequiredNullBuffer(t *testing.T, group columnBufferRowGroup, nullAt int) {
+	t.Helper()
+	if group.NumRows() != 0 {
+		t.Fatalf("NumRows = %d, want 0", group.NumRows())
+	}
+	col := group.ColumnBuffers()[nullAt]
+	if col.Len() != 0 {
+		t.Fatalf("null column Len = %d, want 0", col.Len())
+	}
+	if col.Cap() != 0 {
+		t.Fatalf("null column Cap = %d, want 0", col.Cap())
+	}
+}
+
+func assertRequiredNullBufferRows(t *testing.T, group columnBufferRowGroup, nullAt, n int) {
+	t.Helper()
+	if group.NumRows() != int64(n) {
+		t.Fatalf("NumRows = %d, want %d", group.NumRows(), n)
+	}
+	if group.ColumnBuffers()[nullAt].Len() != n {
+		t.Fatalf("null column Len = %d, want %d", group.ColumnBuffers()[nullAt].Len(), n)
+	}
+	got := readRowGroupRows(t, group)
+	if len(got) != n {
+		t.Fatalf("read %d rows, want %d", len(got), n)
+	}
+	for i, row := range got {
+		if !row[nullAt].IsNull() {
+			t.Fatalf("row %d null column = %v, want null", i, row[nullAt])
+		}
+	}
+}
+
 func readRowGroupRows(t *testing.T, group parquet.RowGroup) []parquet.Row {
 	t.Helper()
 	reader := group.Rows()

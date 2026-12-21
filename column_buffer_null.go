@@ -9,12 +9,13 @@ import (
 
 type nullColumnBuffer struct{ nullPage }
 
-func newNullColumnBuffer(typ Type, columnIndex uint16, numValues int32) *nullColumnBuffer {
+func newNullColumnBuffer(typ Type, columnIndex uint16, _ int32) *nullColumnBuffer {
+	// numValues is a capacity estimate for Type.NewColumnBuffer. A null column
+	// stores no values, so the buffer starts empty and grows by counting writes.
 	return &nullColumnBuffer{
 		nullPage: nullPage{
 			typ:    typ,
 			column: int(columnIndex),
-			count:  int(numValues),
 		},
 	}
 }
