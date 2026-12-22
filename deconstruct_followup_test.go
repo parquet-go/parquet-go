@@ -422,3 +422,50 @@ func readAllRows(t *testing.T, data []byte) []Row {
 		}
 	}
 }
+
+func TestDeconstructMapArrays(t *testing.T) {
+	a, b, c := uuid.UUID{0xa}, uuid.UUID{0xb}, uuid.UUID{0xc}
+	type entry struct {
+		ID uuid.UUID
+		N  int64
+	}
+	type model struct {
+		Keys    map[uuid.UUID]int64
+		Values  map[string]uuid.UUID
+		Structs map[string]entry
+	}
+	row := model{
+		Keys:    map[uuid.UUID]int64{a: 1, b: 2, c: 3},
+		Values:  map[string]uuid.UUID{"a": a, "b": b, "c": c},
+		Structs: map[string]entry{"a": {a, 1}, "b": {b, 2}, "c": {c, 3}},
+	}
+
+	t.Run("Deconstruct", func(t *testing.T) {
+		schema := SchemaOf(new(model))
+		var got model
+		if err := schema.Reconstruct(&got, schema.Deconstruct(nil, &row)); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, row) {
+			t.Fatalf("got  %+v\nwant %+v", got, row)
+		}
+	})
+
+	t.Run("SortingWriter", func(t *testing.T) {
+		var file bytes.Buffer
+		w := NewSortingWriter[model](&file, 10)
+		if _, err := w.Write([]model{row}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		got, err := Read[model](bytes.NewReader(file.Bytes()), int64(file.Len()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := []model{row}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("got  %+v\nwant %+v", got, want)
+		}
+	})
+}

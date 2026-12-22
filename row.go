@@ -681,11 +681,15 @@ func deconstructFuncOfMap(columnIndex uint16, node Node) (uint16, deconstructFun
 		levels.repetitionDepth++
 		levels.definitionLevel++
 
-		elem := reflect.New(makeKeyValueType(keyValueElem, mapValue.Type().Key(), mapValue.Type().Elem(), false)).Elem()
-		k := elem.Field(0)
-		v := elem.Field(1)
+		kvType := makeKeyValueType(keyValueElem, mapValue.Type().Key(), mapValue.Type().Elem(), false)
+		// Values made from arrays point into the struct they are read from, so
+		// entries cannot share one.
+		entries := reflect.MakeSlice(reflect.SliceOf(kvType), mapValue.Len(), mapValue.Len())
 
-		for _, key := range mapValue.MapKeys() {
+		for i, key := range mapValue.MapKeys() {
+			elem := entries.Index(i)
+			k := elem.Field(0)
+			v := elem.Field(1)
 			// The stand-in struct may use the map's own key and value types
 			// when they differ from the schema types. Convert into that field,
 			// then let the column deconstruct read the Go value back out.
