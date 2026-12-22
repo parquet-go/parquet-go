@@ -825,9 +825,10 @@ func (w *writerFileView) Size() int64 {
 func (w *writerFileView) ColumnIndexes() []format.ColumnIndex {
 	// Like File.ReadPageIndex, keep slots for missing indexes only if
 	// at least one column index was written.
-	for _, group := range w.Metadata().RowGroups {
-		for i := range group.Columns {
-			if group.Columns[i].ColumnIndexOffset != 0 {
+	for i := range w.Metadata().RowGroups {
+		columns := w.Metadata().RowGroups[i].Columns
+		for j := range columns {
+			if columns[j].ColumnIndexOffset != 0 {
 				return fileColumnIndexes(w.writer.columnIndexes)
 			}
 		}

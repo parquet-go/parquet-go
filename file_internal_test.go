@@ -1930,3 +1930,21 @@ func TestWriterFileResetLeavesCallerDataIntact(t *testing.T) {
 		}
 	}
 }
+
+func TestWriterFileColumnIndexesConcurrentWithRowGroups(t *testing.T) {
+	type row struct{ ID int64 }
+	w := NewGenericWriter[row](io.Discard)
+	if _, err := w.Write([]row{{ID: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// RowGroups fills in the ordinal even for a single row group.
+	view := w.File()
+	var wg sync.WaitGroup
+	wg.Go(func() { view.RowGroups() })
+	wg.Go(func() { view.ColumnIndexes() })
+	wg.Wait()
+}
