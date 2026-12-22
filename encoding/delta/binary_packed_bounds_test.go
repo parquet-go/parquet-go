@@ -81,6 +81,11 @@ func testBinaryPackedInt32(t *testing.T, enc *BinaryPackedEncoding) {
 		{name: "empty input", src: nil, dst: dirty, wantErr: "unexpected EOF"},
 		{name: "invalid block size", src: binaryPackedHeader(100, 4, 10, 0), wantErr: "block size"},
 		{name: "zero mini blocks", src: binaryPackedHeader(128, 0, 10, 0), wantErr: "mini block"},
+		{name: "zero mini block size", src: binaryPackedHeader(128, 129, 1, 42), wantErr: "mini block"},
+		{name: "mini block size not multiple of 32", src: binaryPackedHeader(128, 8, 1, 42), wantErr: "mini block"},
+		{name: "uneven mini blocks", src: binaryPackedHeader(1152, 35, 1, 42), wantErr: "mini block"},
+		{name: "uneven mini blocks payload", src: append(binaryPackedHeader(1152, 35, 1121, 7), make([]byte, 36)...), wantErr: "mini block"},
+		{name: "non-power-of-two mini blocks", src: append(binaryPackedHeader(1152, 36, 1153, 7), make([]byte, 37)...), want: repeatInt32(7, 1153)},
 		{name: "first value out of range", src: binaryPackedHeader(128, 4, 1, math.MaxInt32+1), dst: dirty, wantErr: "out of range"},
 	}
 	for _, test := range tests {
@@ -171,6 +176,18 @@ func testBinaryPackedInt64(t *testing.T, enc *BinaryPackedEncoding) {
 	}
 	if _, err := enc.DecodeInt64(nil, nil); err == nil {
 		t.Fatal("empty input: want error")
+	}
+	if got, err := enc.DecodeInt64(dirty, binaryPackedHeader(128, 129, 1, 42)); err == nil || len(got) != 0 {
+		t.Fatalf("zero mini block size: got len %d, %v", len(got), err)
+	}
+	if got, err := enc.DecodeInt64(dirty, binaryPackedHeader(128, 8, 1, 42)); err == nil || len(got) != 0 {
+		t.Fatalf("mini block size not multiple of 32: got len %d, %v", len(got), err)
+	}
+	if got, err := enc.DecodeInt64(dirty, append(binaryPackedHeader(1152, 35, 1121, 7), make([]byte, 36)...)); err == nil || len(got) != 0 {
+		t.Fatalf("uneven mini blocks: got len %d, %v", len(got), err)
+	}
+	if got, err := enc.DecodeInt64(nil, append(binaryPackedHeader(1152, 36, 1153, 7), make([]byte, 37)...)); err != nil || !slices.Equal(got, repeatInt64(7, 1153)) {
+		t.Fatalf("non-power-of-two mini blocks: got len %d, %v", len(got), err)
 	}
 }
 
