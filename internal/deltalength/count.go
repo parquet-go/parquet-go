@@ -163,11 +163,11 @@ func header(src []byte) (blockSize, numMiniBlocks, total int, first int64, rest 
 	switch {
 	case miniU == 0 || blockSizeU == 0 || blockSizeU%128 != 0 || blockSizeU > maxBlockSize:
 		return 0, 0, 0, 0, nil, false
-	case miniU > uint64(math.MaxInt):
+	case blockSizeU%miniU != 0:
 		return 0, 0, 0, 0, nil, false
 	}
 	mini := blockSizeU / miniU
-	if mini == 0 || mini%32 != 0 || totalU > math.MaxInt32 {
+	if mini%32 != 0 || totalU > math.MaxInt32 {
 		return 0, 0, 0, 0, nil, false
 	}
 	if first < math.MinInt32 || first > math.MaxInt32 {

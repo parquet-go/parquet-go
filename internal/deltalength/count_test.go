@@ -64,6 +64,26 @@ func TestValueCount(t *testing.T) {
 	if _, ok, err := ValueCount([]byte{0xff}); err != nil || ok {
 		t.Fatalf("truncated = ok %v err %v", ok, err)
 	}
+	for _, tc := range []struct {
+		name      string
+		blockSize uint64
+		mini      uint64
+		wantOK    bool
+	}{
+		{name: "zero_mini_block_size", blockSize: 128, mini: 129, wantOK: false},
+		{name: "mini_block_not_multiple_of_32", blockSize: 128, mini: 8, wantOK: false},
+		{name: "uneven_mini_blocks", blockSize: 1152, mini: 35, wantOK: false},
+		{name: "non_power_of_two_mini_blocks", blockSize: 1152, mini: 36, wantOK: true},
+	} {
+		h := appendUvarint(nil, tc.blockSize)
+		h = appendUvarint(h, tc.mini)
+		h = appendUvarint(h, 1)
+		h = binary.AppendVarint(h, 0)
+		n, ok, err := ValueCount(h)
+		if err != nil || ok != tc.wantOK || (tc.wantOK && n != 1) || (!tc.wantOK && n != 0) {
+			t.Fatalf("%s = %d, %v, %v", tc.name, n, ok, err)
+		}
+	}
 
 	// Length list bytes fit only through MaxInt/4. The next offset does not.
 	// Build the zero-width payload only when it stays a few kilobytes; on a
@@ -259,6 +279,36 @@ func TestByteArrayValueCount(t *testing.T) {
 		})
 		if allocs != 0 {
 			t.Fatalf("allocs = %v, want 0", allocs)
+		}
+	})
+
+	t.Run("zero_mini_block_size", func(t *testing.T) {
+		src := append(headerOnly(1), packedStream(128, 129, 1, 0)...)
+		if n, ok, err := ByteArrayValueCount(src); err != nil || ok || n != 0 {
+			t.Fatalf("got (%d, %v, %v), want (0, false, nil)", n, ok, err)
+		}
+	})
+
+	t.Run("mini_block_not_multiple_of_32", func(t *testing.T) {
+		src := append(headerOnly(1), packedStream(128, 8, 1, 0)...)
+		if n, ok, err := ByteArrayValueCount(src); err != nil || ok || n != 0 {
+			t.Fatalf("got (%d, %v, %v), want (0, false, nil)", n, ok, err)
+		}
+	})
+
+	t.Run("uneven_mini_blocks", func(t *testing.T) {
+		// 1152 / 35 rounds down to 32 but leaves 32 values unaccounted for.
+		src := append(headerOnly(1), packedStream(1152, 35, 1, 0)...)
+		if n, ok, err := ByteArrayValueCount(src); err != nil || ok || n != 0 {
+			t.Fatalf("got (%d, %v, %v), want (0, false, nil)", n, ok, err)
+		}
+	})
+
+	t.Run("non_power_of_two_mini_blocks", func(t *testing.T) {
+		// 1152 / 36 == 32 is a valid layout whose mini-block count is not a power of two.
+		src := append(packedStream(1152, 36, 1, 0), packedStream(1152, 36, 1, 0)...)
+		if n, ok, err := ByteArrayValueCount(src); err != nil || !ok || n != 1 {
+			t.Fatalf("got (%d, %v, %v), want (1, true, nil)", n, ok, err)
 		}
 	})
 
