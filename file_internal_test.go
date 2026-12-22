@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -1886,6 +1887,13 @@ func TestWriterFileResetLeavesCallerDataIntact(t *testing.T) {
 		offsets := view.OffsetIndexes()
 		columns := view.ColumnIndexes()
 
+		// Concurrent readers must not write to shared page bounds.
+		var wg sync.WaitGroup
+		for range 2 {
+			wg.Go(func() { view.ColumnIndexes() })
+		}
+		wg.Wait()
+
 		buf.Reset()
 		w.Reset(&buf)
 		if !reflect.DeepEqual(columns, want.ColumnIndexes()) || !reflect.DeepEqual(offsets, want.OffsetIndexes()) {
@@ -1894,6 +1902,9 @@ func TestWriterFileResetLeavesCallerDataIntact(t *testing.T) {
 		write()
 		if err := w.Flush(); err != nil {
 			t.Fatal(err)
+		}
+		if got := w.File().OffsetIndexes(); got != nil {
+			t.Errorf("OffsetIndexes() after Flush, before Close = %+v, want nil", got)
 		}
 		// Neither the saved slices nor their first group's nested values
 		// may overwrite the next file's committed indexes.
