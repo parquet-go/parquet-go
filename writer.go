@@ -823,15 +823,49 @@ func (w *writerFileView) Size() int64 {
 }
 
 func (w *writerFileView) ColumnIndexes() []format.ColumnIndex {
-	return w.writer.currentRowGroup.columnIndex
+	// Like File.ReadPageIndex, keep slots for missing indexes only if
+	// at least one column index was written.
+	for i := range w.Metadata().RowGroups {
+		columns := w.Metadata().RowGroups[i].Columns
+		for j := range columns {
+			if columns[j].ColumnIndexOffset != 0 {
+				return fileColumnIndexes(w.writer.columnIndexes)
+			}
+		}
+	}
+	return nil
+}
+
+func fileColumnIndexes(groups [][]format.ColumnIndex) []format.ColumnIndex {
+	indexes := slices.Concat(groups...)
+	// WriteRowGroup can share bound bytes and NaN counts with its source
+	// file. Detach them only when exposing the indexes to the caller.
+	for i := range indexes {
+		index := &indexes[i]
+		index.MinValues = clonePageBounds(index.MinValues)
+		index.MaxValues = clonePageBounds(index.MaxValues)
+		index.NaNCounts = slices.Clone(index.NaNCounts)
+	}
+	return indexes
+}
+
+func clonePageBounds(bounds [][]byte) [][]byte {
+	bounds = slices.Clone(bounds)
+	for i := range bounds {
+		bounds[i] = bytes.Clone(bounds[i])
+	}
+	return bounds
 }
 
 func (w *writerFileView) OffsetIndexes() []format.OffsetIndex {
-	return w.writer.currentRowGroup.offsetIndex
+	if w.Metadata().Schema == nil {
+		return nil
+	}
+	return slices.Concat(w.writer.offsetIndexes...)
 }
 
 func (w *writerFileView) Root() *Column {
-	root, _ := openColumns(nil, &w.writer.fileMetaData, w.writer.currentRowGroup.columnIndex, w.writer.currentRowGroup.offsetIndex)
+	root, _ := openColumns(nil, &w.writer.fileMetaData, nil, nil)
 	return root
 }
 
@@ -1397,16 +1431,13 @@ func (w *writer) reset(writer io.Writer) {
 	for i := range w.rowGroups {
 		w.rowGroups[i].Reset()
 	}
+	// Keep the reusable outer slices, but leave nested data shared with File alone.
 	for i := range w.columnIndexes {
-		for j := range w.columnIndexes[i] {
-			w.columnIndexes[i][j].Reset()
-		}
+		clear(w.columnIndexes[i])
 		w.columnIndexes[i] = w.columnIndexes[i][:0]
 	}
 	for i := range w.offsetIndexes {
-		for j := range w.offsetIndexes[i] {
-			w.offsetIndexes[i][j].Reset()
-		}
+		clear(w.offsetIndexes[i])
 		w.offsetIndexes[i] = w.offsetIndexes[i][:0]
 	}
 	w.rowGroups = w.rowGroups[:0]

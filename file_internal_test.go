@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -1800,4 +1801,150 @@ func bloomFilterBackingSize(t *testing.T, filter BloomFilter) int {
 		return 0
 	}
 	return filterBytes(filter)
+}
+
+func TestWriterFileIndexes(t *testing.T) {
+	type row struct {
+		Key   string
+		Value int64
+	}
+	var buf bytes.Buffer
+	w := NewGenericWriter[row](&buf, MaxRowsPerRowGroup(1))
+	for _, rows := range [][]row{{{"a", 1}, {"bb", 2}}, {{"ccc", 3}}, nil} {
+		if _, err := w.Write(rows); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		file := openTestFile(t, buf.Bytes())
+		view := w.File()
+		if got, want := view.OffsetIndexes(), file.OffsetIndexes(); !reflect.DeepEqual(got, want) {
+			t.Errorf("OffsetIndexes() = %+v, want %+v", got, want)
+		}
+		if got, want := view.ColumnIndexes(), file.ColumnIndexes(); !reflect.DeepEqual(got, want) {
+			t.Errorf("ColumnIndexes() = %+v, want %+v", got, want)
+		}
+		buf.Reset()
+		w.Reset(&buf)
+	}
+}
+
+func TestWriterFileSkippedBounds(t *testing.T) {
+	type row struct {
+		Key   int64
+		Value *int64
+	}
+	// Only the all-null page in the last group has a column index.
+	n := int64(7)
+	rows := []row{{1, &n}, {2, &n}, {3, nil}}
+	var buf bytes.Buffer
+	w := NewWriter(&buf, MaxRowsPerRowGroup(1), SkipPageBounds("Key"), SkipPageBounds("Value"))
+	for _, batch := range [][]row{rows, rows[:2]} {
+		for _, r := range batch {
+			if err := w.Write(r); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		file := openTestFile(t, buf.Bytes())
+		if got, want := w.File().ColumnIndexes(), file.ColumnIndexes(); !reflect.DeepEqual(got, want) {
+			t.Errorf("ColumnIndexes() = %+v, want %+v", got, want)
+		}
+		buf.Reset()
+		w.Reset(&buf)
+	}
+}
+
+func TestWriterFileResetLeavesCallerDataIntact(t *testing.T) {
+	src := writeCopyTestFile(t, []copyTestRow{{ID: 1}})
+	src.ColumnIndexes()[2].NaNCounts = []int64{0}
+	var buf bytes.Buffer
+	w := NewGenericWriter[copyTestRow](&buf)
+	// Exercise both a single group and an earlier group copied from a file.
+	for _, copyGroup := range []bool{false, true} {
+		write := func() {
+			t.Helper()
+			if copyGroup {
+				if _, err := w.WriteRowGroup(src.RowGroups()[0]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := w.Write([]copyTestRow{{ID: 2}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		buf.Reset()
+		w.Reset(&buf)
+		write()
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		want := openTestFile(t, bytes.Clone(buf.Bytes()))
+		view := w.File()
+		offsets := view.OffsetIndexes()
+		columns := view.ColumnIndexes()
+
+		// Concurrent readers must not write to shared page bounds.
+		var wg sync.WaitGroup
+		for range 2 {
+			wg.Go(func() { view.ColumnIndexes() })
+		}
+		wg.Wait()
+
+		buf.Reset()
+		w.Reset(&buf)
+		if !reflect.DeepEqual(columns, want.ColumnIndexes()) || !reflect.DeepEqual(offsets, want.OffsetIndexes()) {
+			t.Fatalf("saved indexes after Reset: columns %+v, offsets %+v", columns, offsets)
+		}
+		write()
+		if err := w.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if got := w.File().OffsetIndexes(); got != nil {
+			t.Errorf("OffsetIndexes() after Flush, before Close = %+v, want nil", got)
+		}
+		// Neither the saved slices nor their first group's nested values
+		// may overwrite the next file's committed indexes.
+		clear(columns[0].MinValues[0])
+		clear(columns[0].MaxValues[0])
+		if copyGroup {
+			if len(columns[2].NaNCounts) != 1 {
+				t.Fatal("missing NaN count for copied group")
+			}
+			columns[2].NaNCounts[0] = 1
+		}
+		clear(columns)
+		clear(offsets)
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		got := openTestFile(t, buf.Bytes())
+		if !reflect.DeepEqual(got.ColumnIndexes(), want.ColumnIndexes()) {
+			t.Errorf("second file column indexes = %+v, want %+v", got.ColumnIndexes(), want.ColumnIndexes())
+		}
+		if !reflect.DeepEqual(got.OffsetIndexes(), want.OffsetIndexes()) {
+			t.Errorf("second file offset indexes = %+v, want %+v", got.OffsetIndexes(), want.OffsetIndexes())
+		}
+	}
+}
+
+func TestWriterFileColumnIndexesConcurrentWithRowGroups(t *testing.T) {
+	type row struct{ ID int64 }
+	w := NewGenericWriter[row](io.Discard)
+	if _, err := w.Write([]row{{ID: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// RowGroups fills in the ordinal even for a single row group.
+	view := w.File()
+	var wg sync.WaitGroup
+	wg.Go(func() { view.RowGroups() })
+	wg.Go(func() { view.ColumnIndexes() })
+	wg.Wait()
 }
