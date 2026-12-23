@@ -180,7 +180,7 @@ func TestDictionaryPageRepeatLimit(t *testing.T) {
 	t.Run("boolean rle one", func(t *testing.T) {
 		col := &Column{typ: BooleanType, schema: &format.SchemaElement{Name: "b"}}
 		page := booleanPayload(append(levelRun(1), 1))
-		dict, err := col.decodeDictionary(DictionaryPageHeader{header: &format.DictionaryPageHeader{
+		dict, err := col.decodeDictionary(col.compression, DictionaryPageHeader{header: &format.DictionaryPageHeader{
 			NumValues: 1,
 			Encoding:  format.RLE,
 		}}, newBuffer(page), -1)
@@ -204,7 +204,7 @@ func TestDictionaryPageRepeatLimit(t *testing.T) {
 	t.Run("int32 rle dictionary one", func(t *testing.T) {
 		col := &Column{typ: Int32Type, schema: &format.SchemaElement{Name: "i"}}
 		data := append([]byte{0}, levelRun(1)...)
-		dict, err := col.decodeDictionary(DictionaryPageHeader{header: &format.DictionaryPageHeader{
+		dict, err := col.decodeDictionary(col.compression, DictionaryPageHeader{header: &format.DictionaryPageHeader{
 			NumValues: 1,
 			Encoding:  format.RLEDictionary,
 		}}, newBuffer(data), -1)
@@ -218,7 +218,7 @@ func TestDictionaryPageRepeatLimit(t *testing.T) {
 
 	t.Run("int32 rle dictionary empty", func(t *testing.T) {
 		col := &Column{typ: Int32Type, schema: &format.SchemaElement{Name: "i"}}
-		dict, err := col.decodeDictionary(DictionaryPageHeader{header: &format.DictionaryPageHeader{
+		dict, err := col.decodeDictionary(col.compression, DictionaryPageHeader{header: &format.DictionaryPageHeader{
 			NumValues: 0,
 			Encoding:  format.RLEDictionary,
 		}}, newBuffer([]byte{}), -1)
@@ -303,7 +303,7 @@ func TestDictionaryPageRepeatLimit(t *testing.T) {
 }
 
 func decodeBooleanDataPage(col *Column, n int, body []byte) (Page, error) {
-	return col.decodeDataPageV1(DataPageHeaderV1{header: &format.DataPageHeader{
+	return col.decodeDataPageV1(col.compression, DataPageHeaderV1{header: &format.DataPageHeader{
 		NumValues:               int32(n),
 		Encoding:                format.RLE,
 		DefinitionLevelEncoding: format.RLE,
@@ -340,7 +340,7 @@ func decodeLevelsAlloc(t *testing.T, enc *rle.Encoding, n int, body []byte) (*bu
 func decodeDictAlloc(t *testing.T, col *Column, enc format.Encoding, n int32, data []byte) (Dictionary, error) {
 	t.Helper()
 	before := totalAlloc()
-	dict, err := col.decodeDictionary(DictionaryPageHeader{header: &format.DictionaryPageHeader{
+	dict, err := col.decodeDictionary(col.compression, DictionaryPageHeader{header: &format.DictionaryPageHeader{
 		NumValues: n,
 		Encoding:  enc,
 	}}, newBuffer(data), -1)

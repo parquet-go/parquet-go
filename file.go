@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/parquet-go/parquet-go/compress"
 	"github.com/parquet-go/parquet-go/encoding/thrift"
 	"github.com/parquet-go/parquet-go/format"
 	"github.com/parquet-go/parquet-go/internal/memory"
@@ -834,6 +835,7 @@ func (g *FileRowGroup) init(file *File, columns []*Column, rowGroup *format.RowG
 			column:          columns[i],
 			rowGroup:        rowGroup,
 			chunk:           chunk,
+			compression:     lookupCompressionCodec(file.compressionCodecs(), chunk.MetaData.Codec),
 			columnOrdinal:   legacyAADOrdinal(i),
 			rowGroupOrdinal: rowGroup.Ordinal,
 		}
@@ -959,6 +961,7 @@ type FileColumnChunk struct {
 	column      *Column
 	rowGroup    *format.RowGroup
 	chunk       *format.ColumnChunk
+	compression compress.Codec // codec of this chunk, may differ from column.compression
 	columnIndex atomic.Pointer[FileColumnIndex]
 	offsetIndex atomic.Pointer[FileOffsetIndex]
 	bloomFilter atomic.Pointer[FileBloomFilter]
@@ -1719,7 +1722,7 @@ func (f *FilePages) readDictionaryPage(header *format.PageHeader, page *buffer[b
 	if !header.DictionaryPageHeader.Valid {
 		return ErrMissingPageHeader
 	}
-	d, dictValues, dictOffsets, err := f.chunk.column.decodeDictionaryBuffers(DictionaryPageHeader{&header.DictionaryPageHeader.V}, page, header.UncompressedPageSize, true)
+	d, dictValues, dictOffsets, err := f.chunk.column.decodeDictionaryBuffers(f.chunk.compression, DictionaryPageHeader{&header.DictionaryPageHeader.V}, page, header.UncompressedPageSize, true)
 	if err != nil {
 		return err
 	}
@@ -1744,7 +1747,7 @@ func (f *FilePages) readDataPageV1(header *format.PageHeader, page *buffer[byte]
 			return nil, err
 		}
 	}
-	return f.chunk.column.decodeDataPageV1(DataPageHeaderV1{&header.DataPageHeader.V}, page, f.dictionary, f.dictType, header.UncompressedPageSize)
+	return f.chunk.column.decodeDataPageV1(f.chunk.compression, DataPageHeaderV1{&header.DataPageHeader.V}, page, f.dictionary, f.dictType, header.UncompressedPageSize)
 }
 
 func (f *FilePages) readDataPageV2(header *format.PageHeader, page *buffer[byte]) (Page, error) {
@@ -1759,7 +1762,7 @@ func (f *FilePages) readDataPageV2(header *format.PageHeader, page *buffer[byte]
 			return nil, err
 		}
 	}
-	return f.chunk.column.decodeDataPageV2(DataPageHeaderV2{&header.DataPageHeaderV2.V}, page, f.dictionary, f.dictType, header.UncompressedPageSize)
+	return f.chunk.column.decodeDataPageV2(f.chunk.compression, DataPageHeaderV2{&header.DataPageHeaderV2.V}, page, f.dictionary, f.dictType, header.UncompressedPageSize)
 }
 
 // validatePageHeader rejects page headers whose size or count fields decoded to
