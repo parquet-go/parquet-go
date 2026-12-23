@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/parquet-go/jsonlite"
 	"github.com/parquet-go/parquet-go/deprecated"
 	"github.com/parquet-go/parquet-go/internal/memory"
@@ -2062,4 +2063,111 @@ func TestPointerLeafScratchLease(t *testing.T) {
 		t.Fatal(n, err)
 	}
 	assertRowsEqual(t, bRows, result)
+}
+
+// A string field tagged as uuid must be parsed into the 16 bytes of the column,
+// as the reflection writer does.
+func TestGenericWriterUUIDString(t *testing.T) {
+	type name string
+	type nested struct {
+		ID string `parquet:"id,uuid"`
+	}
+	type row struct {
+		Required string   `parquet:"required,uuid"`
+		Optional string   `parquet:"optional,uuid,optional"`
+		Named    name     `parquet:"named,uuid,dict"`
+		List     []string `parquet:"list,list" parquet-element:",uuid"`
+		Nested   *nested  `parquet:"nested"`
+	}
+
+	const id = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+	rows := []row{
+		{
+			Required: id,
+			Optional: "F47AC10B-58CC-4372-A567-0E02B2C3D479",
+			Named:    "{" + id + "}",
+			List:     []string{"urn:uuid:" + id, "f47ac10b58cc4372a5670e02b2c3d479"},
+			Nested:   &nested{ID: id},
+		},
+		{Required: id, Named: id},
+	}
+
+	columnValues := func(t *testing.T, file []byte) []Row {
+		t.Helper()
+		reader := NewReader(bytes.NewReader(file))
+		defer reader.Close()
+		values := make([]Row, reader.NumRows())
+		if n, err := reader.ReadRows(values); n != len(values) || (err != nil && err != io.EOF) {
+			t.Fatal(n, err)
+		}
+		return values
+	}
+
+	generic := new(bytes.Buffer)
+	g := NewGenericWriter[row](generic)
+	if _, err := g.Write(rows); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reflection := new(bytes.Buffer)
+	w := NewWriter(reflection, SchemaOf(row{}))
+	for _, r := range rows {
+		if err := w.Write(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	got, want := columnValues(t, generic.Bytes()), columnValues(t, reflection.Bytes())
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("column values mismatch:\ngot  %+v\nwant %+v", got, want)
+	}
+
+	// Map values are checked against the parsed bytes: the reflection writer
+	// does not parse them, so it cannot be the reference here.
+	t.Run("map value", func(t *testing.T) {
+		type row struct {
+			Map map[string]string `parquet:"map" parquet-value:",uuid"`
+		}
+		buffer := NewGenericBuffer[row]()
+		if _, err := buffer.Write([]row{{Map: map[string]string{"k": id}}}); err != nil {
+			t.Fatal(err)
+		}
+		values := make([]Value, 1)
+		if _, err := buffer.ColumnBuffers()[1].ReadValuesAt(values, 0); err != nil && err != io.EOF {
+			t.Fatal(err)
+		}
+		want := uuid.MustParse(id)
+		if !bytes.Equal(values[0].ByteArray(), want[:]) {
+			t.Errorf("got %x, want %x", values[0].ByteArray(), want[:])
+		}
+	})
+
+	t.Run("empty", func(t *testing.T) {
+		buffer := NewGenericBuffer[nested]()
+		if _, err := buffer.Write([]nested{{}}); err != nil {
+			t.Fatal(err)
+		}
+		values := make([]Value, 1)
+		if _, err := buffer.ColumnBuffers()[0].ReadValuesAt(values, 0); err != nil && err != io.EOF {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(values[0].ByteArray(), make([]byte, 16)) {
+			t.Errorf("empty string: got %x, want the zero UUID", values[0].ByteArray())
+		}
+	})
+
+	t.Run("invalid", func(t *testing.T) {
+		defer func() {
+			if recover() == nil {
+				t.Error("writing an invalid UUID string did not panic")
+			}
+		}()
+		NewGenericBuffer[nested]().Write([]nested{{ID: "not a uuid"}})
+	})
 }

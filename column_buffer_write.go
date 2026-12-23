@@ -10,6 +10,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/google/uuid"
 	"github.com/parquet-go/jsonlite"
 	"github.com/parquet-go/parquet-go/deprecated"
 	"github.com/parquet-go/parquet-go/format"
@@ -62,9 +63,10 @@ func writeRowsFuncOf(t reflect.Type, schema *Schema, path columnPath, tagReplace
 		return writeRowsFuncOfInt(t, schema, path)
 	case reflect.Bool,
 		reflect.Float32,
-		reflect.Float64,
-		reflect.String:
+		reflect.Float64:
 		return writeRowsFuncOfRequired(t, schema, path)
+	case reflect.String:
+		return writeRowsFuncOfString(t, schema, path)
 	case reflect.Int8, reflect.Int16, reflect.Uint8, reflect.Uint16:
 		return writeRowsFuncOfSmallInt(t, schema, path)
 	case reflect.Slice:
@@ -106,6 +108,52 @@ func writeRowsFuncOfRequired(t reflect.Type, schema *Schema, path columnPath) wr
 	}
 	return func(columns []ColumnBuffer, levels columnLevels, rows sparse.Array) {
 		columns[columnIndex].writeValues(levels, rows)
+	}
+}
+
+// writeRowsFuncOfString writes Go strings. A string tagged as uuid maps to a
+// FIXED_LEN_BYTE_ARRAY(16) column, where the text has to be parsed: the direct
+// memory path would copy the string header instead.
+func writeRowsFuncOfString(t reflect.Type, schema *Schema, path columnPath) writeRowsFunc {
+	column := schema.lazyLoadState().mapping.lookup(path)
+	if column.node == nil || !logicalTypeIs[*format.UUIDType](column.node.Type().LogicalType()) {
+		return writeRowsFuncOfRequired(t, schema, path)
+	}
+
+	columnIndex := column.columnIndex
+	size := column.node.Type().Length()
+	return func(columns []ColumnBuffer, levels columnLevels, rows sparse.Array) {
+		n := rows.Len()
+		if n == 0 {
+			columns[columnIndex].writeValues(levels, rows)
+			return
+		}
+
+		buf := byteSliceBufPool.Get(
+			func() *byteSliceBuf { return new(byteSliceBuf) },
+			func(b *byteSliceBuf) { b.values = b.values[:0] },
+		)
+		buf.values = slices.Grow(buf.values, n*size)[:n*size]
+		clear(buf.values)
+		defer byteSliceBufPool.Put(buf)
+
+		stringArray := rows.StringArray()
+		for i := range n {
+			// An empty string is the Go zero value, including the one written
+			// for a nil pointer or a null row, and stays the zero UUID.
+			s := stringArray.Index(i)
+			if s == "" {
+				continue
+			}
+			u, err := uuid.Parse(s)
+			if err != nil {
+				panic(fmt.Errorf("cannot parse string %q as UUID: %w", s, err))
+			}
+			copy(buf.values[i*size:], u[:])
+		}
+
+		flatArray := sparse.UnsafeArray(unsafe.Pointer(&buf.values[0]), n, uintptr(size))
+		columns[columnIndex].writeValues(levels, flatArray)
 	}
 }
 
