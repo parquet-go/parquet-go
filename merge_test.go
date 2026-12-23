@@ -3944,3 +3944,117 @@ func TestConvertRowGroupTwice(t *testing.T) {
 		t.Errorf("read %v ns, want [1000000]", got)
 	}
 }
+
+func TestConcatRowGroupsAppliesConversion(t *testing.T) {
+	type required struct {
+		Value int64 `parquet:"value"`
+	}
+	type optional struct {
+		Value *int64 `parquet:"value,optional"`
+	}
+	type millis struct {
+		Value int64 `parquet:"value,timestamp(millisecond)"`
+	}
+	type micros struct {
+		Value int64 `parquet:"value,timestamp(microsecond)"`
+	}
+	type list struct {
+		Value []int64 `parquet:"value,list"`
+	}
+	seven := int64(7)
+
+	items := parquet.NewBuffer(parquet.NewSchema("list", parquet.Group{
+		"value": itemList{parquet.Group{
+			"list": parquet.Repeated(parquet.Group{"item": parquet.Leaf(parquet.Int64Type)}),
+		}},
+	}))
+	if _, err := items.WriteRows([]parquet.Row{{parquet.Int64Value(5).Level(0, 1, 0)}}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, test := range []struct {
+		name   string
+		a, b   parquet.RowGroup
+		schema *parquet.Schema
+		want   []string
+	}{
+		{
+			name:   "required to optional",
+			a:      bufferOf(t, required{5}),
+			b:      bufferOf(t, optional{&seven}),
+			schema: parquet.SchemaOf(optional{}),
+			want:   []string{"[C:0 D:1 R:0 V:5]", "[C:0 D:1 R:0 V:7]"},
+		},
+		{
+			name:   "timestamp unit",
+			a:      bufferOf(t, millis{1}),
+			b:      bufferOf(t, micros{2000}),
+			schema: parquet.SchemaOf(micros{}),
+			want:   []string{"[C:0 D:0 R:0 V:1000]", "[C:0 D:0 R:0 V:2000]"},
+		},
+		{
+			name:   "list element name",
+			a:      items,
+			b:      bufferOf(t, list{[]int64{7}}),
+			schema: parquet.SchemaOf(list{}),
+			want:   []string{"[C:0 D:1 R:0 V:5]", "[C:0 D:1 R:0 V:7]"},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			merged, err := parquet.MergeRowGroups([]parquet.RowGroup{test.a, test.b}, test.schema)
+			if err != nil {
+				t.Fatal(err)
+			}
+			nested, err := parquet.MergeRowGroups([]parquet.RowGroup{merged}, test.schema)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conv, err := parquet.Convert(test.schema, test.a.Schema())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for name, rowGroup := range map[string]parquet.RowGroup{
+				"MergeRowGroups": merged,
+				"nested":         nested,
+				"MultiRowGroup":  parquet.MultiRowGroup(parquet.ConvertRowGroup(test.a, conv), test.b),
+			} {
+				var got []string
+				rows := rowGroup.Rows()
+				row := make([]parquet.Row, 1)
+				for {
+					n, err := rows.ReadRows(row)
+					if n > 0 {
+						// The levels matter: a value below its definition level reads as null.
+						got = append(got, fmt.Sprintf("%+v", row[0]))
+					}
+					if err == io.EOF {
+						break
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				rows.Close()
+				if !slices.Equal(got, test.want) {
+					t.Errorf("%s: read %v, want %v", name, got, test.want)
+				}
+			}
+		})
+	}
+}
+
+// itemList is a LIST whose element is named "item", as older PyArrow writes it.
+type itemList struct{ parquet.Group }
+
+func (itemList) Type() parquet.Type {
+	return parquet.List(parquet.Leaf(parquet.Int64Type)).Type()
+}
+
+func bufferOf[T any](t *testing.T, rows ...T) parquet.RowGroup {
+	t.Helper()
+	buffer := parquet.NewGenericBuffer[T]()
+	if _, err := buffer.Write(rows); err != nil {
+		t.Fatal(err)
+	}
+	return buffer
+}
