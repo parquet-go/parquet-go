@@ -18,7 +18,34 @@ func MultiRowGroup(rowGroups ...RowGroup) RowGroup {
 	if err != nil {
 		panic(err)
 	}
-	return newMultiRowGroup(schema, nil, slices.Clone(rowGroups))
+	return concatRowGroups(schema, slices.Clone(rowGroups))
+}
+
+// concatRowGroups concatenates row groups. multiRowGroup reads the column
+// chunks directly, so it is only used when that gives the same rows as Rows().
+func concatRowGroups(schema *Schema, rowGroups []RowGroup) RowGroup {
+	m := newMultiRowGroup(schema, nil, rowGroups)
+	if slices.ContainsFunc(rowGroups, rowsDifferFromChunks) {
+		return &sortedSegmentRowGroup{multiRowGroup: *m, segments: rowGroups}
+	}
+	return m
+}
+
+// rowsDifferFromChunks reports whether Rows() merges, deduplicates or converts
+// values on top of the column chunks. Reordered and missing columns are already
+// handled by the chunks.
+func rowsDifferFromChunks(rowGroup RowGroup) bool {
+	switch g := rowGroup.(type) {
+	case *mergedRowGroup, *sortedSegmentRowGroup, *dedupRowGroup:
+		return true
+	case *convertedRowGroup:
+		conv, ok := g.conv.(*conversion)
+		return !ok || slices.ContainsFunc(conv.columns, func(c conversionColumn) bool {
+			return c.rowsOnly
+		}) || rowsDifferFromChunks(g.rowGroup)
+	default:
+		return false
+	}
 }
 
 func newMultiRowGroup(schema *Schema, sorting []SortingColumn, rowGroups []RowGroup) *multiRowGroup {

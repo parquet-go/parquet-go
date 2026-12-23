@@ -106,6 +106,9 @@ type conversionColumn struct {
 	// missing projects a target column that is absent from the source.
 	// Nil when the column exists in the source.
 	missing *missingProjection
+	// rowsOnly is set when converted rows hold other values than the column
+	// chunk exposed by ConvertRowGroup.
+	rowsOnly bool
 }
 
 type conversionFunc func([]Value) error
@@ -489,12 +492,14 @@ func Convert(to, from Node) (conv Conversion, err error) {
 			targetKind:    ByteArray,
 			variantIndex:  k,
 			variantOutput: 0,
+			rowsOnly:      true,
 		}
 		variantColumns[vc.targetValueCol] = conversionColumn{
 			sourceIndex:   vc.sourceStart + valueSource,
 			targetKind:    ByteArray,
 			variantIndex:  k,
 			variantOutput: 1,
+			rowsOnly:      true,
 		}
 	}
 
@@ -713,6 +718,8 @@ func Convert(to, from Node) (conv Conversion, err error) {
 			isOptional:    isOptional,
 			variantIndex:  -1,
 			missing:       missing,
+			// ConvertRowGroup finds source chunks by the target path only.
+			rowsOnly: len(conversions) > 0 || isMissingColumn != (sourceMapping.lookup(targetColumns[i]).node == nil),
 		}
 	}
 
