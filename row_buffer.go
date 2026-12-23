@@ -506,6 +506,10 @@ func (r *rowBufferRows) ReadRows(rows []Row) (n int, err error) {
 }
 
 func (r *rowBufferRows) WriteRowsTo(w RowWriter) (int64, error) {
+	if r.index < 0 {
+		return 0, nil
+	}
+
 	n, err := w.WriteRows(r.rows[r.index:])
 	r.index += n
 	return int64(n), err
