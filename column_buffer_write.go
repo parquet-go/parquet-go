@@ -41,6 +41,8 @@ func writeRowsFuncOf(t reflect.Type, schema *Schema, path columnPath, tagReplace
 	}
 
 	switch t {
+	case reflect.TypeFor[time.Duration]():
+		return writeRowsFuncOfDuration(t, schema, path)
 	case reflect.TypeFor[deprecated.Int96]():
 		return writeRowsFuncOfRequired(t, schema, path)
 	case reflect.TypeFor[time.Time]():
@@ -252,6 +254,64 @@ func writeRowsFuncOfInt(t reflect.Type, schema *Schema, path columnPath) writeRo
 	// Default: Go type size matches column physical type size.
 	return func(columns []ColumnBuffer, levels columnLevels, rows sparse.Array) {
 		columns[columnIndex].writeValues(levels, rows)
+	}
+}
+
+// writeRowsFuncOfDuration converts time.Duration values to the unit of a TIME
+// column in milliseconds or microseconds. Other columns take the integer path,
+// and so do map keys and values: reading them ignores the TIME unit and expects
+// nanoseconds. Fields of a struct inside a map are converted.
+func writeRowsFuncOfDuration(t reflect.Type, schema *Schema, path columnPath) writeRowsFunc {
+	column := schema.lazyLoadState().mapping.lookup(path)
+	if column.node == nil {
+		return writeRowsFuncOfInt(t, schema, path)
+	}
+	timeType, ok := logicalTypeOf[*format.TimeType](column.node.Type().LogicalType())
+	if !ok || isNanos(timeType.Unit) {
+		return writeRowsFuncOfInt(t, schema, path)
+	}
+	if n := len(path); n >= 2 && path[n-2] == "key_value" {
+		if node := findByPath(schema, path[:n-2]); node != nil && isMap(node) {
+			return writeRowsFuncOfInt(t, schema, path)
+		}
+	}
+
+	columnIndex := column.columnIndex
+	millis := isMillis(timeType.Unit)
+	return func(columns []ColumnBuffer, levels columnLevels, rows sparse.Array) {
+		n := rows.Len()
+		if n == 0 {
+			columns[columnIndex].writeValues(levels, rows)
+			return
+		}
+
+		durations := rows.Int64Array()
+		if millis {
+			buf := smallIntBufPool.Get(
+				func() *smallIntBuf { return new(smallIntBuf) },
+				func(b *smallIntBuf) { b.values = b.values[:0] },
+			)
+			buf.values = slices.Grow(buf.values, n)[:n]
+			defer smallIntBufPool.Put(buf)
+
+			for i := range n {
+				buf.values[i] = int32(time.Duration(durations.Index(i)).Milliseconds())
+			}
+			columns[columnIndex].writeValues(levels, sparse.MakeInt32Array(buf.values).UnsafeArray())
+			return
+		}
+
+		buf := wideIntBufPool.Get(
+			func() *wideIntBuf { return new(wideIntBuf) },
+			func(b *wideIntBuf) { b.values = b.values[:0] },
+		)
+		buf.values = slices.Grow(buf.values, n)[:n]
+		defer wideIntBufPool.Put(buf)
+
+		for i := range n {
+			buf.values[i] = time.Duration(durations.Index(i)).Microseconds()
+		}
+		columns[columnIndex].writeValues(levels, sparse.MakeInt64Array(buf.values).UnsafeArray())
 	}
 }
 
