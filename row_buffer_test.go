@@ -291,6 +291,26 @@ func TestRowBufferMissingColumnIndex(t *testing.T) {
 	}
 }
 
+func TestRowBufferCopyRowsAfterClose(t *testing.T) {
+	type row struct{ V int64 }
+	src := parquet.NewRowBuffer[row]()
+	if _, err := src.Write([]row{{1}, {2}}); err != nil {
+		t.Fatal(err)
+	}
+	rows := src.Rows()
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	dst := parquet.NewRowBuffer[row]()
+	if n, err := parquet.CopyRows(dst, rows); n != 0 || err != nil {
+		t.Fatalf("CopyRows from closed rows returned %d, %v; want 0, nil", n, err)
+	}
+	if n := dst.NumRows(); n != 0 {
+		t.Fatalf("CopyRows from closed rows wrote %d rows", n)
+	}
+}
+
 func TestRowBufferMissingOffsetIndex(t *testing.T) {
 	type row struct {
 		K int64
