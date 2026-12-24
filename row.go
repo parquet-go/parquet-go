@@ -618,15 +618,29 @@ func mapEntryHasCollection(keyValue Node) bool {
 // that byte array to the map's value type. A NULL leaf's Go type is any, and
 // schemaOf turns an interface field into an empty group.
 func mapEntryKeepsSchema(keyValue Node) bool {
+	if mapEntryHasCollection(keyValue) {
+		return false
+	}
 	key := fieldByName(keyValue, "key")
 	value := fieldByName(keyValue, "value")
 	if nullLeaf(key) || nullLeaf(value) {
 		return true
 	}
-	if mapEntryHasCollection(keyValue) {
+	return temporalMapLeaf(key) || temporalMapLeaf(value) || jsonLeaf(key) || jsonLeaf(value)
+}
+
+// nodeHasCollection reports whether node is or contains a LIST or MAP.
+func nodeHasCollection(node Node) bool {
+	if node == nil {
 		return false
 	}
-	return temporalMapLeaf(key) || temporalMapLeaf(value) || jsonLeaf(key) || jsonLeaf(value)
+	has := false
+	forEachNodeOf("", node, func(_ string, n Node) {
+		if isList(n) || isMap(n) {
+			has = true
+		}
+	})
+	return has
 }
 
 // nullLeaf reports whether node is a NULL leaf. Optional leaves count.
@@ -1155,11 +1169,11 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 	}
 	keyNode := fieldByName(keyValue, "key")
 	keyType := keyValueElem.Field(0).Type
-	// A LIST or MAP key reconstructs as a slice or a map, but the schema Go
-	// type of that node is a struct. LIST reconstruction then calls MakeSlice
-	// on the struct. Group keys, including groups with STRING fields, still
-	// reconstruct into their struct type.
-	keyFitsSchema := keyNode == nil || (!isList(keyNode) && !isMap(keyNode))
+	// A LIST or MAP reconstructs as a slice or a map, but the schema Go type
+	// of that node is a struct. LIST reconstruction then calls MakeSlice on
+	// the struct. That includes a group key that contains a LIST or MAP.
+	// Group keys without collections still reconstruct into their struct type.
+	keyFitsSchema := !nodeHasCollection(keyNode)
 	// Same case as deconstruct. The synthetic int32 or int64 schema makes
 	// AssignValue call reflect.Set of that integer into a time.Time.
 	if keyFitsSchema && mapEntryKeepsSchema(keyValue) {
@@ -1177,16 +1191,18 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 	}
 	var hasCollections bool
 	var invalidList bool
-	forEachNodeOf("value", valueNode, func(name string, child Node) {
+	checkList := func(name string, child Node) {
 		hasCollections = hasCollections || isList(child) || isMap(child)
 		if isList(child) {
 			_, _, ok := listLogicalElement(child, name)
 			invalidList = invalidList || !ok
 		}
-	})
+	}
+	forEachNodeOf("key", keyNode, checkList)
+	forEachNodeOf("value", valueNode, checkList)
 	if invalidList {
 		return columnIndex + numLeafColumnsOf(node), func(reflect.Value, columnLevels, [][]Value) error {
-			return fmt.Errorf("map value contains a node with logical type LIST that does not match a supported list shape")
+			return fmt.Errorf("map entry contains a node with logical type LIST that does not match a supported list shape")
 		}
 	}
 	if keyFitsSchema {
@@ -1225,7 +1241,7 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 // the reconstructed list or map, and convertReconstructedMapKey then rejects
 // it as a map key.
 func reconstructMapKeyType(key Node, keyType reflect.Type) reflect.Type {
-	if key != nil && (isList(key) || isMap(key)) {
+	if nodeHasCollection(key) {
 		return reflect.TypeFor[any]()
 	}
 	if keyType != nil {

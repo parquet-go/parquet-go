@@ -3,7 +3,9 @@ package parquet
 import (
 	"bytes"
 	"errors"
+	"io"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/parquet-go/parquet-go/format"
@@ -236,5 +238,74 @@ func TestReadMapWithListKeysTypedError(t *testing.T) {
 	n, err := r.Read(buf)
 	if n != 0 || !errors.Is(err, errMapKeyString) {
 		t.Fatalf("typed read n=%d err=%v, want %v", n, err, errMapKeyString)
+	}
+}
+
+func TestReadMapWithNullKeyAndCollectionValue(t *testing.T) {
+	t.Run("list value", func(t *testing.T) {
+		root := Group{"m": Map(Leaf(NullType), List(Int(32)))}
+		schema := NewSchema("schema", root)
+		key := mustLeaf(t, schema, "m", "key_value", "key")
+		elem := mustLeaf(t, schema, "m", "key_value", "value", "list", "element")
+		one := Row{
+			NullValue().Level(0, key.MaxDefinitionLevel, key.ColumnIndex),
+			Int32Value(7).Level(0, elem.MaxDefinitionLevel, elem.ColumnIndex),
+		}
+		assertAnyMaps(t, root, []Row{levelRow(schema, 0)}, []any{map[string]any{"m": map[string]any{}}})
+		assertMapKeyError(t, root, []Row{one}, errMapKeyString)
+	})
+
+	t.Run("map value", func(t *testing.T) {
+		root := Group{"m": Map(Leaf(NullType), Map(String(), Int(32)))}
+		schema := NewSchema("schema", root)
+		key := mustLeaf(t, schema, "m", "key_value", "key")
+		innerKey := mustLeaf(t, schema, "m", "key_value", "value", "key_value", "key")
+		innerValue := mustLeaf(t, schema, "m", "key_value", "value", "key_value", "value")
+		one := Row{
+			NullValue().Level(0, key.MaxDefinitionLevel, key.ColumnIndex),
+			ByteArrayValue([]byte("a")).Level(0, innerKey.MaxDefinitionLevel, innerKey.ColumnIndex),
+			Int32Value(1).Level(0, innerValue.MaxDefinitionLevel, innerValue.ColumnIndex),
+		}
+		assertAnyMaps(t, root, []Row{levelRow(schema, 0)}, []any{map[string]any{"m": map[string]any{}}})
+		assertMapKeyError(t, root, []Row{one}, errMapKeyString)
+	})
+}
+
+func TestReadMapWithGroupKeyContainingListAndNullValue(t *testing.T) {
+	root := Group{"m": Map(Group{"xs": List(Int(32))}, Leaf(NullType))}
+	schema := NewSchema("schema", root)
+	elem := mustLeaf(t, schema, "m", "key_value", "key", "xs", "list", "element")
+	value := mustLeaf(t, schema, "m", "key_value", "value")
+	one := Row{
+		Int32Value(1).Level(0, elem.MaxDefinitionLevel, elem.ColumnIndex),
+		NullValue().Level(0, value.MaxDefinitionLevel, value.ColumnIndex),
+	}
+	assertAnyMaps(t, root, []Row{levelRow(schema, 0)}, []any{map[string]any{"m": map[string]any{}}})
+	assertMapKeyError(t, root, []Row{one}, errMapKeyString)
+}
+
+func TestReadMapWithMalformedListKey(t *testing.T) {
+	bad := listNode{Group{"x": Int(32)}}
+	nested := listNode{Group{"list": Repeated(Group{"element": bad})}}
+	for _, key := range []Node{bad, nested} {
+		root := Group{"m": Map(key, Int(32))}
+		schema := NewSchema("schema", root)
+		assertMapReadError(t, root, []Row{levelRow(schema, 0)}, "does not match a supported list shape")
+	}
+}
+
+func assertMapReadError(t *testing.T, root Node, rows []Row, want string) {
+	t.Helper()
+	f := writeTestFile(t, root, rows)
+	data := fileBytes(t, f)
+	r := NewGenericReader[map[string]any](bytes.NewReader(data), f.Schema())
+	t.Cleanup(func() { r.Close() })
+	buf := make([]map[string]any, len(rows))
+	n, err := r.Read(buf)
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("Read n=%d err=%v, want error containing %q", n, err, want)
+	}
+	if err == io.EOF {
+		t.Fatal("Read returned EOF")
 	}
 }
