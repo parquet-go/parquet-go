@@ -834,12 +834,12 @@ func schemaRepetitionTypeOf(s *format.SchemaElement) format.FieldRepetitionType 
 	return format.Required
 }
 
-func (c *Column) decompress(compressedPageData []byte, uncompressedPageSize int32) (page *buffer[byte], err error) {
+func (c *Column) decompress(codec compress.Codec, compressedPageData []byte, uncompressedPageSize int32) (page *buffer[byte], err error) {
 	page, err = buffers.get(int(uncompressedPageSize))
 	if err != nil {
 		return nil, fmt.Errorf("allocating decompressed page: %w", err)
 	}
-	decoded, err := c.compression.Decode(page.data.Slice(), compressedPageData)
+	decoded, err := codec.Decode(page.data.Slice(), compressedPageData)
 	switch {
 	case err != nil:
 		page.unref()
@@ -855,10 +855,10 @@ func (c *Column) decompress(compressedPageData []byte, uncompressedPageSize int3
 // DecodeDataPageV1 decodes a data page from the header, compressed data, and
 // optional dictionary passed as arguments.
 func (c *Column) DecodeDataPageV1(header DataPageHeaderV1, page []byte, dict Dictionary) (Page, error) {
-	return c.decodeDataPageV1(header, newBuffer(page), dict, nil, -1)
+	return c.decodeDataPageV1(c.compression, header, newBuffer(page), dict, nil, -1)
 }
 
-func (c *Column) decodeDataPageV1(header DataPageHeaderV1, page *buffer[byte], dict Dictionary, dictType *indexedType, size int32) (Page, error) {
+func (c *Column) decodeDataPageV1(codec compress.Codec, header DataPageHeaderV1, page *buffer[byte], dict Dictionary, dictType *indexedType, size int32) (Page, error) {
 	numValues := int(header.NumValues())
 	if numValues < 0 {
 		return nil, fmt.Errorf("page header declares negative value count %d: %w", numValues, ErrCorrupted)
@@ -869,8 +869,8 @@ func (c *Column) decodeDataPageV1(header DataPageHeaderV1, page *buffer[byte], d
 		err      error
 	)
 
-	if isCompressed(c.compression) {
-		if page, err = c.decompress(pageData, size); err != nil {
+	if isCompressed(codec) {
+		if page, err = c.decompress(codec, pageData, size); err != nil {
 			return nil, fmt.Errorf("decompressing data page v1: %w", err)
 		}
 		defer page.unref()
@@ -910,10 +910,10 @@ func (c *Column) decodeDataPageV1(header DataPageHeaderV1, page *buffer[byte], d
 // DecodeDataPageV2 decodes a data page from the header, compressed data, and
 // optional dictionary passed as arguments.
 func (c *Column) DecodeDataPageV2(header DataPageHeaderV2, page []byte, dict Dictionary) (Page, error) {
-	return c.decodeDataPageV2(header, newBuffer(page), dict, nil, -1)
+	return c.decodeDataPageV2(c.compression, header, newBuffer(page), dict, nil, -1)
 }
 
-func (c *Column) decodeDataPageV2(header DataPageHeaderV2, page *buffer[byte], dict Dictionary, dictType *indexedType, size int32) (Page, error) {
+func (c *Column) decodeDataPageV2(codec compress.Codec, header DataPageHeaderV2, page *buffer[byte], dict Dictionary, dictType *indexedType, size int32) (Page, error) {
 	numValues := int(header.NumValues())
 	if numValues < 0 {
 		return nil, fmt.Errorf("page header declares negative value count %d: %w", numValues, ErrCorrupted)
@@ -972,8 +972,8 @@ func (c *Column) decodeDataPageV2(header DataPageHeaderV2, page *buffer[byte], d
 		}
 	}
 
-	if isCompressed(c.compression) && header.IsCompressed() {
-		if page, err = c.decompress(pageData, size); err != nil {
+	if isCompressed(codec) && header.IsCompressed() {
+		if page, err = c.decompress(codec, pageData, size); err != nil {
 			return nil, fmt.Errorf("decompressing data page v2: %w", err)
 		}
 		defer page.unref()
@@ -1169,24 +1169,24 @@ func skipLevelsV2(data []byte, length int64) ([]byte, error) {
 // DecodeDictionary decodes a data page from the header and compressed data
 // passed as arguments.
 func (c *Column) DecodeDictionary(header DictionaryPageHeader, page []byte) (Dictionary, error) {
-	return c.decodeDictionary(header, newBuffer(page), -1)
+	return c.decodeDictionary(c.compression, header, newBuffer(page), -1)
 }
 
-func (c *Column) decodeDictionary(header DictionaryPageHeader, page *buffer[byte], size int32) (Dictionary, error) {
-	dict, _, _, err := c.decodeDictionaryBuffers(header, page, size, false)
+func (c *Column) decodeDictionary(codec compress.Codec, header DictionaryPageHeader, page *buffer[byte], size int32) (Dictionary, error) {
+	dict, _, _, err := c.decodeDictionaryBuffers(codec, header, page, size, false)
 	return dict, err
 }
 
-func (c *Column) decodeDictionaryBuffers(header DictionaryPageHeader, page *buffer[byte], size int32, pooled bool) (Dictionary, *buffer[byte], *buffer[uint32], error) {
+func (c *Column) decodeDictionaryBuffers(codec compress.Codec, header DictionaryPageHeader, page *buffer[byte], size int32, pooled bool) (Dictionary, *buffer[byte], *buffer[uint32], error) {
 	numValues := int(header.NumValues())
 	if numValues < 0 {
 		return nil, nil, nil, fmt.Errorf("dictionary page header declares negative value count %d: %w", numValues, ErrCorrupted)
 	}
 	pageData := page.data.Slice()
 
-	if isCompressed(c.compression) {
+	if isCompressed(codec) {
 		var err error
-		if page, err = c.decompress(pageData, size); err != nil {
+		if page, err = c.decompress(codec, pageData, size); err != nil {
 			return nil, nil, nil, fmt.Errorf("decompressing dictionary page: %w", err)
 		}
 		defer page.unref()

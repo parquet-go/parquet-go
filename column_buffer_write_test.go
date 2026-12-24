@@ -2171,3 +2171,83 @@ func TestGenericWriterUUIDString(t *testing.T) {
 		NewGenericBuffer[nested]().Write([]nested{{ID: "not a uuid"}})
 	})
 }
+
+// A time.Duration field has to be converted to the unit of its TIME column.
+func TestGenericWriterDurationUnit(t *testing.T) {
+	type nested struct {
+		Millis time.Duration `parquet:"millis,time(millisecond)"`
+	}
+	type row struct {
+		Millis   time.Duration     `parquet:"millis,time(millisecond)"`
+		Micros   time.Duration     `parquet:"micros,time(microsecond)"`
+		Nanos    time.Duration     `parquet:"nanos,time(nanosecond)"`
+		Pointer  *time.Duration    `parquet:"pointer,time(millisecond)"`
+		Optional time.Duration     `parquet:"optional,time(microsecond),optional"`
+		List     []time.Duration   `parquet:"list,list" parquet-element:",time(millisecond)"`
+		Nested   *nested           `parquet:"nested"`
+		InMap    map[string]nested `parquet:"inmap"`
+		Int32    int32             `parquet:"int32,time(millisecond)"`
+		Int64    int64             `parquet:"int64,time(microsecond)"`
+		// Named like the repeated group of a map, but not in one.
+		KeyValue nested `parquet:"key_value"`
+	}
+
+	long := 25*time.Hour + time.Millisecond
+	negative := -90 * time.Minute
+	rows := []row{
+		{long, long, long, &long, long, []time.Duration{long, negative}, &nested{long}, map[string]nested{"k": {long}}, 1, 2, nested{long}},
+		{List: []time.Duration{}, InMap: map[string]nested{}},
+		{negative, negative, negative, &negative, negative, []time.Duration{negative}, &nested{negative}, map[string]nested{"k": {negative}}, -1, -2, nested{negative}},
+	}
+	// Enough rows to take the batched path for pointers.
+	for range 20 {
+		rows = append(rows, rows[0])
+	}
+
+	file := new(bytes.Buffer)
+	writer := NewGenericWriter[row](file)
+	if _, err := writer.Write(rows); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := Read[row](bytes.NewReader(file.Bytes()), int64(file.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRowsEqual(t, rows, got)
+
+	reader := NewReader(bytes.NewReader(file.Bytes()))
+	defer reader.Close()
+	var first row
+	if err := reader.Read(&first); err != nil {
+		t.Fatal(err)
+	}
+	assertRowsEqual(t, rows[:1], []row{first})
+}
+
+// Reading a map value does not apply the TIME unit, so these are not converted
+// and keep reading back as written.
+func TestGenericWriterDurationMapValue(t *testing.T) {
+	type row struct {
+		Map map[string]time.Duration `parquet:"map" parquet-value:",time(microsecond)"`
+	}
+	rows := []row{{Map: map[string]time.Duration{"k": 90 * time.Minute}}}
+
+	file := new(bytes.Buffer)
+	writer := NewGenericWriter[row](file)
+	if _, err := writer.Write(rows); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := Read[row](bytes.NewReader(file.Bytes()), int64(file.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRowsEqual(t, rows, got)
+}

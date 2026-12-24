@@ -77,7 +77,7 @@ func MergeRowGroups(rowGroups []RowGroup, options ...RowGroupOption) (RowGroup, 
 		// concatenation path. Instead of returning the multiRowGroup directly
 		// (which bypasses row-level conversion), we create a simple concatenating
 		// row reader that preserves the conversion logic.
-		return newMultiRowGroup(schema, nil, mergedRowGroups), nil
+		return concatRowGroups(schema, mergedRowGroups), nil
 	}
 
 	mergedCompare := compareRowsFuncOf(schema, mergedSortingColumns)
