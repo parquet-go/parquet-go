@@ -510,10 +510,44 @@ func deconstructFuncOfList(columnIndex uint16, node Node) (uint16, deconstructFu
 	elem := listElementOf(node)
 	// An optional element is passed as is, since Repeated would hide it and
 	// its definition level would not be counted.
+	var next uint16
+	var deconstruct deconstructFunc
 	if elem.Optional() {
-		return deconstructFuncOfRepeated(columnIndex, elem)
+		next, deconstruct = deconstructFuncOfRepeated(columnIndex, elem)
+	} else {
+		next, deconstruct = deconstructFuncOf(columnIndex, Repeated(elem))
 	}
-	return deconstructFuncOf(columnIndex, Repeated(elem))
+	_, deconstructGroup := deconstructFuncOfGroup(columnIndex, node)
+	return next, func(columns [][]Value, levels columnLevels, value reflect.Value) {
+		// A LIST node's Go type is a struct with one repeated field, and each
+		// element is itself a struct. Map entries that keep the original LIST
+		// node still receive that struct from schema-shaped values. Deconstruct
+		// it as the LIST group. A slice keeps the list deconstructor.
+		if listValueIsStruct(value) {
+			deconstructGroup(columns, levels, value)
+			return
+		}
+		deconstruct(columns, levels, value)
+	}
+}
+
+// listValueIsStruct reports whether value is the schema Go type of a LIST:
+// a struct with one slice field, or a pointer or interface holding one.
+// Other structs, including *jsonlite.Value, are left to the slice writer.
+func listValueIsStruct(value reflect.Value) bool {
+	for value.IsValid() && (value.Kind() == reflect.Interface || value.Kind() == reflect.Pointer) {
+		if value.IsNil() {
+			return false
+		}
+		value = value.Elem()
+	}
+	return listSchemaStruct(value)
+}
+
+// listSchemaStruct reports whether value is a LIST schema struct: one field
+// whose type is a slice.
+func listSchemaStruct(value reflect.Value) bool {
+	return value.IsValid() && value.Kind() == reflect.Struct && value.NumField() == 1 && value.Field(0).Kind() == reflect.Slice
 }
 
 // makeKeyValueType returns a key-value struct type for use with actual map
@@ -632,17 +666,26 @@ func mapEntryKeepsSchema(keyValue Node) bool {
 // nodeHasNull reports whether node is or contains a NULL leaf.
 // schemaOf turns a NULL leaf's Go type, any, into an empty group, so a map
 // entry that contains one has to keep the original schema node.
+// Repeated NULL leaves count: schemaOf turns []any into an empty group too.
 func nodeHasNull(node Node) bool {
 	if node == nil {
 		return false
 	}
 	has := false
 	forEachNodeOf("", node, func(_ string, n Node) {
-		if nullLeaf(n) {
+		if nullTypeLeaf(n) {
 			has = true
 		}
 	})
 	return has
+}
+
+// nullTypeLeaf reports whether node is a NULL leaf, including a repeated one.
+func nullTypeLeaf(node Node) bool {
+	if node == nil || !node.Leaf() {
+		return false
+	}
+	return logicalTypeIs[*format.NullType](node.Type().LogicalType())
 }
 
 // nodeHasCollection reports whether node is or contains a LIST or MAP.
@@ -1143,7 +1186,31 @@ func reconstructFuncOfList(columnIndex uint16, node Node, name string) (uint16, 
 	if !ok {
 		panic("node with logical type LIST does not match a supported list shape")
 	}
-	return reconstructFuncOfRepeated(columnIndex, elem, elemName)
+	next, reconstruct := reconstructFuncOfRepeated(columnIndex, elem, elemName)
+	_, reconstructGroup := reconstructFuncOfGroup(columnIndex, node)
+	return next, func(value reflect.Value, levels columnLevels, columns [][]Value) error {
+		// The schema Go type of a LIST is a struct. Reconstructing that
+		// struct as a repeated slice calls MakeSlice on a non-slice.
+		if listDestIsStruct(value) {
+			return reconstructGroup(value, levels, columns)
+		}
+		return reconstruct(value, levels, columns)
+	}
+}
+
+// listDestIsStruct reports whether a LIST is being reconstructed into its
+// schema Go type, a one-field struct, including a pointer to that struct.
+func listDestIsStruct(value reflect.Value) bool {
+	for value.IsValid() && value.Kind() == reflect.Pointer {
+		if value.IsNil() {
+			if !value.CanSet() {
+				return false
+			}
+			value.Set(reflect.New(value.Type().Elem()))
+		}
+		value = value.Elem()
+	}
+	return listSchemaStruct(value)
 }
 
 //go:noinline

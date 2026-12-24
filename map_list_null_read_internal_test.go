@@ -462,6 +462,274 @@ func structMapNullAndInt(t *testing.T, row any) (any, int32) {
 	return nv, int32(x.Int())
 }
 
+func TestReadMapWithRepeatedNull(t *testing.T) {
+	t.Run("struct field", func(t *testing.T) {
+		root := Group{"m": Map(String(), Group{
+			"n": Repeated(Leaf(NullType)),
+			"x": Int(32),
+		})}
+		schema := NewSchema("schema", root)
+		key := mustLeaf(t, schema, "m", "key_value", "key")
+		n := mustLeaf(t, schema, "m", "key_value", "value", "n")
+		x := mustLeaf(t, schema, "m", "key_value", "value", "x")
+		row := Row{
+			ByteArrayValue([]byte("a")).Level(0, key.MaxDefinitionLevel, key.ColumnIndex),
+			NullValue().Level(0, n.MaxDefinitionLevel, n.ColumnIndex),
+			Int32Value(7).Level(0, x.MaxDefinitionLevel, x.ColumnIndex),
+		}
+		f := writeTestFile(t, root, []Row{row})
+		data := fileBytes(t, f)
+		for _, got := range []any{
+			readGenericRows(t, data)[0],
+			readClassicRows(t, data)[0],
+			readNullStructMap(t, data)[0],
+			readMapField(t, data),
+		} {
+			ns, xv := repeatedNullStructMap(t, got)
+			if len(ns) != 1 || ns[0] != nil || xv != 7 {
+				t.Fatalf("got n=%#v x=%d, want n=[nil] x=7 from %#v", ns, xv, got)
+			}
+		}
+
+		buf := new(bytes.Buffer)
+		w := NewGenericWriter[any](buf, schema)
+		value := readGenericRows(t, data)[0]
+		if _, err := w.Write([]any{value}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		written := openTestFile(t, buf.Bytes())
+		got := make([]Row, 1)
+		nread, err := written.RowGroups()[0].Rows().ReadRows(got)
+		if err != nil && err != io.EOF {
+			t.Fatal(err)
+		}
+		if nread != 1 || len(got[0]) != 3 || string(got[0][0].ByteArray()) != "a" || !got[0][1].IsNull() || got[0][2].Int32() != 7 {
+			t.Fatalf("written row = %v, want [a <null> 7]", got[0])
+		}
+	})
+
+	t.Run("repeated value", func(t *testing.T) {
+		root := Group{"m": Map(String(), Repeated(Leaf(NullType)))}
+		schema := NewSchema("schema", root)
+		key := mustLeaf(t, schema, "m", "key_value", "key")
+		n := mustLeaf(t, schema, "m", "key_value", "value")
+		row := Row{
+			ByteArrayValue([]byte("a")).Level(0, key.MaxDefinitionLevel, key.ColumnIndex),
+			NullValue().Level(0, n.MaxDefinitionLevel, n.ColumnIndex),
+			NullValue().Level(n.MaxRepetitionLevel, n.MaxDefinitionLevel, n.ColumnIndex),
+		}
+		want := []any{map[string]any{"m": map[string]any{"a": []any{nil, nil}}}}
+		assertAnyMaps(t, root, []Row{row}, want)
+	})
+}
+
+func repeatedNullStructMap(t *testing.T, row any) ([]any, int32) {
+	t.Helper()
+	m := row.(map[string]any)["m"].(map[string]any)["a"]
+	v := reflect.ValueOf(m)
+	for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
+		if v.IsNil() {
+			t.Fatalf("null struct value in %#v", row)
+		}
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		t.Fatalf("map value %T, want struct", m)
+	}
+	n := v.FieldByName("N")
+	x := v.FieldByName("X")
+	if !n.IsValid() || !x.IsValid() {
+		t.Fatalf("struct fields %#v", m)
+	}
+	if n.Kind() != reflect.Slice {
+		t.Fatalf("repeated NULL field %s, want slice", n.Kind())
+	}
+	out := make([]any, n.Len())
+	for i := range out {
+		elem := n.Index(i)
+		if elem.Kind() == reflect.Interface && elem.IsNil() {
+			continue
+		}
+		out[i] = elem.Interface()
+	}
+	return out, int32(x.Int())
+}
+
+func fillListGoValue(t *testing.T, listType reflect.Type, values ...int32) reflect.Value {
+	t.Helper()
+	v := reflect.New(listType).Elem()
+	listField := v.Field(0)
+	elemType := listField.Type().Elem()
+	s := reflect.MakeSlice(listField.Type(), len(values), len(values))
+	for i, n := range values {
+		elem := reflect.New(elemType).Elem()
+		elem.Field(0).SetInt(int64(n))
+		s.Index(i).Set(elem)
+	}
+	listField.Set(s)
+	return v
+}
+
+func TestMapListStructValue(t *testing.T) {
+	t.Run("null key", func(t *testing.T) {
+		root := Group{"m": Map(Leaf(NullType), List(Int(32)))}
+		schema := NewSchema("schema", root)
+		listType := schema.Fields()[0].Fields()[0].Fields()[1].GoType()
+		listVal := fillListGoValue(t, listType, 7, 8)
+		row := map[string]any{"m": map[any]any{nil: listVal.Interface()}}
+		got := schema.Deconstruct(nil, row)
+		if len(got) != 3 || !got[0].IsNull() || got[1].Int32() != 7 || got[2].Int32() != 8 {
+			t.Fatalf("Deconstruct = %v, want [<null> 7 8]", got)
+		}
+
+		buf := new(bytes.Buffer)
+		w := NewGenericWriter[any](buf, schema)
+		if _, err := w.Write([]any{row}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		f := openTestFile(t, buf.Bytes())
+		written := make([]Row, 1)
+		n, err := f.RowGroups()[0].Rows().ReadRows(written)
+		if err != nil && err != io.EOF {
+			t.Fatal(err)
+		}
+		if n != 1 || len(written[0]) != 3 || !written[0][0].IsNull() || written[0][1].Int32() != 7 || written[0][2].Int32() != 8 {
+			t.Fatalf("written row = %v, want [<null> 7 8]", written[0])
+		}
+
+		key := mustLeaf(t, schema, "m", "key_value", "key")
+		elem := mustLeaf(t, schema, "m", "key_value", "value", "list", "element")
+		src := writeTestFile(t, root, []Row{{
+			NullValue().Level(0, key.MaxDefinitionLevel, key.ColumnIndex),
+			Int32Value(7).Level(0, elem.MaxDefinitionLevel, elem.ColumnIndex),
+			Int32Value(8).Level(elem.MaxRepetitionLevel, elem.MaxDefinitionLevel, elem.ColumnIndex),
+		}})
+		data := fileBytes(t, src)
+		rows := make([]Row, 1)
+		if _, err := src.RowGroups()[0].Rows().ReadRows(rows); err != nil && err != io.EOF {
+			t.Fatal(err)
+		}
+		var anyRow any
+		if err := schema.Reconstruct(&anyRow, rows[0]); !errors.Is(err, errMapKeyString) {
+			t.Fatalf("Reconstruct any err=%v, want %v", err, errMapKeyString)
+		}
+		r := NewGenericReader[any](bytes.NewReader(data), src.Schema())
+		t.Cleanup(func() { r.Close() })
+		out := make([]any, 1)
+		if n, err := r.Read(out); n != 0 || !errors.Is(err, errMapKeyString) {
+			t.Fatalf("GenericReader n=%d err=%v, want %v", n, err, errMapKeyString)
+		}
+
+		mapType := reflect.MapOf(reflect.TypeFor[any](), listType)
+		dest := reflect.New(reflect.StructOf([]reflect.StructField{{
+			Name: "M",
+			Type: mapType,
+			Tag:  `parquet:"m"`,
+		}}))
+		if err := schema.Reconstruct(dest.Interface(), rows[0]); !errors.Is(err, errRepeatedDest) {
+			t.Fatalf("Reconstruct list struct err=%v, want %v", err, errRepeatedDest)
+		}
+	})
+
+	t.Run("struct value with null and list", func(t *testing.T) {
+		root := Group{"m": Map(String(), Group{
+			"n": Leaf(NullType),
+			"v": List(Int(32)),
+		})}
+		schema := NewSchema("schema", root)
+		key := mustLeaf(t, schema, "m", "key_value", "key")
+		n := mustLeaf(t, schema, "m", "key_value", "value", "n")
+		elem := mustLeaf(t, schema, "m", "key_value", "value", "v", "list", "element")
+		src := writeTestFile(t, root, []Row{{
+			ByteArrayValue([]byte("a")).Level(0, key.MaxDefinitionLevel, key.ColumnIndex),
+			NullValue().Level(0, n.MaxDefinitionLevel, n.ColumnIndex),
+			Int32Value(7).Level(0, elem.MaxDefinitionLevel, elem.ColumnIndex),
+			Int32Value(8).Level(elem.MaxRepetitionLevel, elem.MaxDefinitionLevel, elem.ColumnIndex),
+		}})
+		data := fileBytes(t, src)
+		got := readGenericRows(t, data)[0].(map[string]any)["m"].(map[string]any)["a"].(map[string]any)
+		if got["n"] != nil {
+			t.Fatalf("n = %#v, want nil", got["n"])
+		}
+		if !reflect.DeepEqual(got["v"], []any{int32(7), int32(8)}) {
+			t.Fatalf("v = %#v, want [7 8]", got["v"])
+		}
+		classic := readClassicRows(t, data)[0].(map[string]any)["m"].(map[string]any)["a"].(map[string]any)
+		if classic["n"] != nil || !reflect.DeepEqual(classic["v"], []any{int32(7), int32(8)}) {
+			t.Fatalf("Reader = %#v", classic)
+		}
+
+		valueType := schema.Fields()[0].Fields()[0].Fields()[1].GoType()
+		entry := reflect.New(valueType).Elem()
+		entry.Field(0).Set(reflect.Zero(valueType.Field(0).Type))
+		entry.Field(1).Set(fillListGoValue(t, valueType.Field(1).Type, 7, 8))
+		m := reflect.MakeMap(reflect.MapOf(reflect.TypeFor[string](), valueType))
+		m.SetMapIndex(reflect.ValueOf("a"), entry)
+		row := map[string]any{"m": m.Interface()}
+		deconstructed := schema.Deconstruct(nil, row)
+		if len(deconstructed) != 4 || string(deconstructed[0].ByteArray()) != "a" || !deconstructed[1].IsNull() || deconstructed[2].Int32() != 7 || deconstructed[3].Int32() != 8 {
+			t.Fatalf("Deconstruct = %v, want [a <null> 7 8]", deconstructed)
+		}
+
+		buf := new(bytes.Buffer)
+		w := NewGenericWriter[any](buf, schema)
+		if _, err := w.Write([]any{row}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		writtenFile := openTestFile(t, buf.Bytes())
+		written := make([]Row, 1)
+		nread, err := writtenFile.RowGroups()[0].Rows().ReadRows(written)
+		if err != nil && err != io.EOF {
+			t.Fatal(err)
+		}
+		if nread != 1 || len(written[0]) != 4 || string(written[0][0].ByteArray()) != "a" || !written[0][1].IsNull() || written[0][2].Int32() != 7 || written[0][3].Int32() != 8 {
+			t.Fatalf("written row = %v, want [a <null> 7 8]", written[0])
+		}
+
+		rows := make([]Row, 1)
+		if _, err := src.RowGroups()[0].Rows().ReadRows(rows); err != nil && err != io.EOF {
+			t.Fatal(err)
+		}
+		var anyRow any
+		if err := schema.Reconstruct(&anyRow, rows[0]); err != nil {
+			t.Fatal(err)
+		}
+		listType := valueType.Field(1).Type
+		mapType := reflect.MapOf(reflect.TypeFor[string](), reflect.StructOf([]reflect.StructField{
+			{Name: "N", Type: reflect.TypeFor[any](), Tag: `parquet:"n"`},
+			{Name: "V", Type: listType, Tag: `parquet:"v"`},
+		}))
+		dest := reflect.New(reflect.StructOf([]reflect.StructField{{
+			Name: "M",
+			Type: mapType,
+			Tag:  `parquet:"m"`,
+		}}))
+		if err := schema.Reconstruct(dest.Interface(), rows[0]); err != nil {
+			t.Fatalf("Reconstruct schema-shaped map value: %v", err)
+		}
+		reconstructed := dest.Elem().Field(0).MapIndex(reflect.ValueOf("a"))
+		if !reconstructed.IsValid() {
+			t.Fatal("missing reconstructed map entry")
+		}
+		listField := reconstructed.Field(1)
+		if listField.Kind() != reflect.Struct || listField.NumField() != 1 || listField.Field(0).Len() != 2 {
+			t.Fatalf("reconstructed LIST = %#v, want two elements", listField.Interface())
+		}
+		if listField.Field(0).Index(0).Field(0).Int() != 7 || listField.Field(0).Index(1).Field(0).Int() != 8 {
+			t.Fatalf("reconstructed LIST elements = %#v", listField.Interface())
+		}
+	})
+}
+
 func assertMapReadError(t *testing.T, root Node, rows []Row, want string) {
 	t.Helper()
 	f := writeTestFile(t, root, rows)
