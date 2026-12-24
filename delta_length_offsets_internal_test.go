@@ -444,7 +444,7 @@ func TestByteArrayOffsetsBounds(t *testing.T) {
 
 			t.Run(tc.name+"/dictionary_pooled", func(t *testing.T) {
 				col := byteArrayColumnForTest()
-				dict, vbuf, obuf, err := col.decodeDictionaryBuffers(DictionaryPageHeader{header: &format.DictionaryPageHeader{
+				dict, vbuf, obuf, err := col.decodeDictionaryBuffers(col.compression, DictionaryPageHeader{header: &format.DictionaryPageHeader{
 					NumValues: numValues,
 					Encoding:  format.DeltaByteArray,
 				}}, newBuffer(bytes.Clone(payload)), -1, true)
@@ -537,7 +537,7 @@ func readByteArrayDictionary(t *testing.T, enc format.Encoding, payload []byte, 
 func readByteArrayDictionaryPooled(t *testing.T, enc format.Encoding, payload []byte, numValues int32) (Page, error) {
 	t.Helper()
 	col := byteArrayColumnForTest()
-	dict, vbuf, obuf, err := col.decodeDictionaryBuffers(DictionaryPageHeader{header: &format.DictionaryPageHeader{
+	dict, vbuf, obuf, err := col.decodeDictionaryBuffers(col.compression, DictionaryPageHeader{header: &format.DictionaryPageHeader{
 		NumValues: numValues,
 		Encoding:  enc,
 	}}, newBuffer(bytes.Clone(payload)), -1, true)
@@ -944,7 +944,7 @@ func assertPooledDataPageOffsets(t *testing.T, page Page) {
 func assertPooledDictionaryOffsets(t *testing.T, enc format.Encoding, payload []byte, numValues int32) {
 	t.Helper()
 	col := byteArrayColumnForTest()
-	dict, vbuf, obuf, err := col.decodeDictionaryBuffers(DictionaryPageHeader{header: &format.DictionaryPageHeader{
+	dict, vbuf, obuf, err := col.decodeDictionaryBuffers(col.compression, DictionaryPageHeader{header: &format.DictionaryPageHeader{
 		NumValues: numValues,
 		Encoding:  enc,
 	}}, newBuffer(bytes.Clone(payload)), -1, true)

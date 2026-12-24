@@ -85,7 +85,7 @@ func TestDictionaryIndexBounds(t *testing.T) {
 
 	t.Run("data page v2", func(t *testing.T) {
 		encoded := encodeDictionaryIndexes(t, []int32{0, 1, 7})
-		page, err := col.decodeDataPageV2(DataPageHeaderV2{header: &format.DataPageHeaderV2{
+		page, err := col.decodeDataPageV2(col.compression, DataPageHeaderV2{header: &format.DataPageHeaderV2{
 			NumValues: 3,
 			NumRows:   3,
 			Encoding:  format.RLEDictionary,
@@ -210,7 +210,7 @@ func decodeDictionaryPage(t *testing.T, col *Column, dict Dictionary, enc format
 }
 
 func decodeDictionaryPageResult(col *Column, dict Dictionary, enc format.Encoding, numValues int, data []byte) (Page, error) {
-	return col.decodeDataPageV1(DataPageHeaderV1{header: &format.DataPageHeader{
+	return col.decodeDataPageV1(col.compression, DataPageHeaderV1{header: &format.DataPageHeader{
 		NumValues:               int32(numValues),
 		Encoding:                enc,
 		DefinitionLevelEncoding: format.RLE,
