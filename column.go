@@ -1128,6 +1128,9 @@ func levelBlockEnd(dataLen, n int) (int, bool) {
 }
 
 func decodeLevelsV2(enc encoding.Encoding, numValues int, data []byte, length int64) (*buffer[byte], []byte, error) {
+	if length > int64(len(data)) {
+		return nil, data, io.ErrUnexpectedEOF
+	}
 	levels, err := decodeLevels(enc, numValues, data[:length])
 	return levels, data[length:], err
 }
