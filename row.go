@@ -615,14 +615,27 @@ func mapEntryHasCollection(keyValue Node) bool {
 // node. schemaOf stores a time.Time as Unix nanoseconds and panics on read,
 // setting the physical integer into the time.Time. A JSON leaf's Go type is
 // []byte, so the same rebuild drops the annotation and then tries to assign
-// that byte array to the map's value type.
+// that byte array to the map's value type. A NULL leaf's Go type is any, and
+// schemaOf turns an interface field into an empty group.
 func mapEntryKeepsSchema(keyValue Node) bool {
+	key := fieldByName(keyValue, "key")
+	value := fieldByName(keyValue, "value")
+	if nullLeaf(key) || nullLeaf(value) {
+		return true
+	}
 	if mapEntryHasCollection(keyValue) {
 		return false
 	}
-	key := fieldByName(keyValue, "key")
-	value := fieldByName(keyValue, "value")
 	return temporalMapLeaf(key) || temporalMapLeaf(value) || jsonLeaf(key) || jsonLeaf(value)
+}
+
+// nullLeaf reports whether node is a NULL leaf. Optional leaves count.
+// Repeated groups do not.
+func nullLeaf(node Node) bool {
+	if node == nil || !node.Leaf() || node.Repeated() {
+		return false
+	}
+	return logicalTypeIs[*format.NullType](node.Type().LogicalType())
 }
 
 // jsonLeaf reports whether node is a JSON leaf. Optional leaves count.
@@ -1134,9 +1147,22 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 	if logicalTypeIs[*format.StringType](valueNode.Type().LogicalType()) && keyValueElem.Field(1).Type == reflect.TypeFor[[]byte]() {
 		untypedEntryType = makeKeyValueType(keyValueElem, keyValueElem.Field(0).Type, reflect.TypeFor[any](), false)
 	}
+	// Optional NULL values have Go type *any. Reconstructing into that pointer
+	// and converting to any boxes (*any)(nil) or a pointer to a nil interface.
+	// An empty interface destination keeps the NULL as a nil interface.
+	if nullLeaf(valueNode) {
+		untypedEntryType = makeKeyValueType(keyValueElem, keyValueElem.Field(0).Type, reflect.TypeFor[any](), false)
+	}
+	keyNode := fieldByName(keyValue, "key")
+	keyType := keyValueElem.Field(0).Type
+	// A LIST or MAP key reconstructs as a slice or a map, but the schema Go
+	// type of that node is a struct. LIST reconstruction then calls MakeSlice
+	// on the struct. Group keys, including groups with STRING fields, still
+	// reconstruct into their struct type.
+	keyFitsSchema := keyNode == nil || (!isList(keyNode) && !isMap(keyNode))
 	// Same case as deconstruct. The synthetic int32 or int64 schema makes
 	// AssignValue call reflect.Set of that integer into a time.Time.
-	if mapEntryKeepsSchema(keyValue) {
+	if keyFitsSchema && mapEntryKeepsSchema(keyValue) {
 		nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, Required(keyValue), "")
 		return nextColumnIndex, installMapRead(node, mapReconstructFunc(&mapReconstructor{
 			entryType:        keyValueElem,
@@ -1149,7 +1175,6 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 			valueUint64:      valueUint64,
 		}))
 	}
-	keyValueSchema := schemaOf(keyValueElem)
 	var hasCollections bool
 	var invalidList bool
 	forEachNodeOf("value", valueNode, func(name string, child Node) {
@@ -1164,25 +1189,27 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 			return fmt.Errorf("map value contains a node with logical type LIST that does not match a supported list shape")
 		}
 	}
-	if !hasCollections || EqualNodes(Required(keyValue), keyValueSchema) {
-		nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, keyValueSchema, "")
-		return nextColumnIndex, installMapRead(node, mapReconstructFunc(&mapReconstructor{
-			entryType:        keyValueElem,
-			untypedEntryType: untypedEntryType,
-			reconstructEntry: reconstruct,
-			keyInteger:       keyInteger,
-			keyUnsigned:      keyUnsigned,
-			keyBits:          keyBits,
-			keyJSON:          jsonLeaf(fieldByName(keyValue, "key")),
-			valueUint64:      valueUint64,
-		}))
+	if keyFitsSchema {
+		keyValueSchema := schemaOf(keyValueElem)
+		if !hasCollections || EqualNodes(Required(keyValue), keyValueSchema) {
+			nextColumnIndex, reconstruct := reconstructFuncOf(columnIndex, keyValueSchema, "")
+			return nextColumnIndex, installMapRead(node, mapReconstructFunc(&mapReconstructor{
+				entryType:        keyValueElem,
+				untypedEntryType: untypedEntryType,
+				reconstructEntry: reconstruct,
+				keyInteger:       keyInteger,
+				keyUnsigned:      keyUnsigned,
+				keyBits:          keyBits,
+				keyJSON:          jsonLeaf(fieldByName(keyValue, "key")),
+				valueUint64:      valueUint64,
+			}))
+		}
 	}
 
-	keyNode := fieldByName(keyValue, "key")
 	valueColumnIndex, reconstructKey := reconstructFuncOf(columnIndex, keyNode, "key")
 	nextColumnIndex, reconstructValue := reconstructFuncOf(valueColumnIndex, valueNode, "value")
 	return nextColumnIndex, installMapRead(node, (&collectionMapReconstructor{
-		keyType:          keyValueElem.Field(0).Type,
+		keyType:          reconstructMapKeyType(keyNode, keyType),
 		keyColumns:       int(valueColumnIndex - columnIndex),
 		reconstructKey:   reconstructKey,
 		reconstructValue: reconstructValue,
@@ -1190,6 +1217,21 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 		keyUnsigned:      keyUnsigned,
 		keyBits:          keyBits,
 	}).reconstruct)
+}
+
+// reconstructMapKeyType is the Go type used to rebuild one map key. A LIST or
+// MAP key's schema Go type is a struct that holds a slice, and reconstructing
+// a LIST into that struct calls reflect.MakeSlice on a non-slice. any accepts
+// the reconstructed list or map, and convertReconstructedMapKey then rejects
+// it as a map key.
+func reconstructMapKeyType(key Node, keyType reflect.Type) reflect.Type {
+	if key != nil && (isList(key) || isMap(key)) {
+		return reflect.TypeFor[any]()
+	}
+	if keyType != nil {
+		return keyType
+	}
+	return reflect.TypeFor[any]()
 }
 
 type collectionMapReconstructor struct {
@@ -1273,6 +1315,12 @@ func (r *collectionMapReconstructor) reconstruct(value reflect.Value, levels col
 				b.release()
 				return fmt.Errorf("key → %w", err)
 			}
+		}
+		if r.keyType.Kind() == reflect.Interface && !hashableMapKey(mapKey) {
+			key.SetZero()
+			elem.SetZero()
+			b.release()
+			return fmt.Errorf("key → %w", mapKeyConvertError(key, t.Key()))
 		}
 		m.SetMapIndex(mapKey, elem)
 		key.SetZero()
@@ -1693,6 +1741,19 @@ func mapKeyConvertError(key reflect.Value, dst reflect.Type) error {
 		return fmt.Errorf("%w (%s)", errMapKeyString, key.Type())
 	}
 	return fmt.Errorf("%w (%s to %s)", errMapKeyType, key.Type(), dst)
+}
+
+// hashableMapKey reports whether key can be stored in a Go map.
+// Interface values are hashable only when the value they hold is hashable.
+// A nil interface is a valid key. LIST, MAP, and slice keys are not.
+func hashableMapKey(key reflect.Value) bool {
+	for key.IsValid() && key.Kind() == reflect.Interface {
+		if key.IsNil() {
+			return true
+		}
+		key = key.Elem()
+	}
+	return key.IsValid() && key.Comparable()
 }
 
 // formatArrayMapKey returns the string form of an array key.
