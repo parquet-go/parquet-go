@@ -79,6 +79,70 @@ func TestDecodeLevelsV1Length(t *testing.T) {
 	}
 }
 
+func TestDecodeLevelsV2Length(t *testing.T) {
+	enc := &levelEncodingsRLE[0]
+	levels := []byte{1, 0, 1, 1, 0}
+	payload := encodeLevelPayload(t, enc, levels)
+
+	for _, length := range []int64{int64(len(payload)) + 1, math.MaxInt32} {
+		t.Run(fmt.Sprintf("length %d of %d bytes", length, len(payload)), func(t *testing.T) {
+			got, rest, err := decodeLevelsV2(enc, len(levels), payload, length)
+			if got != nil {
+				defer got.unref()
+				t.Fatalf("levels buffer = %d bytes, want nil", got.data.Len())
+			}
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("err = %v, want %v", err, io.ErrUnexpectedEOF)
+			}
+			if !bytes.Equal(rest, payload) {
+				t.Fatalf("rest = %x, want the input unchanged", rest)
+			}
+		})
+	}
+
+	data := append(append([]byte{}, payload...), 0x5a)
+	got, rest, err := decodeLevelsV2(enc, len(levels), data, int64(len(payload)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.unref()
+	if !bytes.Equal(got.data.Slice(), levels) {
+		t.Fatalf("levels = %x, want %x", got.data.Slice(), levels)
+	}
+	if !bytes.Equal(rest, []byte{0x5a}) {
+		t.Fatalf("rest = %x, want 5a", rest)
+	}
+}
+
+func TestDecodeDataPageV2LevelLengthPastPage(t *testing.T) {
+	// A data page v2 header declares the byte length of its level sections.
+	// A corrupted header can declare more bytes than the page holds, which
+	// must be reported as an error instead of slicing past the page.
+	for _, kind := range []string{"repetition", "definition"} {
+		t.Run(kind, func(t *testing.T) {
+			col := &Column{typ: Int32Type, maxDefinitionLevel: 1, maxRepetitionLevel: 1,
+				schema: &format.SchemaElement{Name: "value"}}
+			data := []byte{2, 0, 2, 1, 10, 0, 0, 0}
+			header := &format.DataPageHeaderV2{
+				NumValues: 1, NumRows: 1, Encoding: format.Plain,
+				RepetitionLevelsByteLength: 2, DefinitionLevelsByteLength: 2,
+			}
+			if kind == "repetition" {
+				header.RepetitionLevelsByteLength = 24
+			} else {
+				header.DefinitionLevelsByteLength = 24
+			}
+			page, err := col.DecodeDataPageV2(DataPageHeaderV2{header: header}, data, nil)
+			if page != nil {
+				defer Release(page)
+			}
+			if page != nil || !errors.Is(err, io.ErrUnexpectedEOF) || !strings.Contains(err.Error(), "decoding "+kind+" levels") {
+				t.Fatalf("%s levels past the page: page=%v err=%v, want no page and an unexpected EOF", kind, page, err)
+			}
+		})
+	}
+}
+
 func TestLevelBlockEnd(t *testing.T) {
 	// These are the lengths a uint32 prefix becomes. On 32-bit the
 	// conversion is negative, which is the case a 64-bit int does not
