@@ -623,10 +623,26 @@ func mapEntryKeepsSchema(keyValue Node) bool {
 	}
 	key := fieldByName(keyValue, "key")
 	value := fieldByName(keyValue, "value")
-	if nullLeaf(key) || nullLeaf(value) {
+	if nodeHasNull(key) || nodeHasNull(value) {
 		return true
 	}
 	return temporalMapLeaf(key) || temporalMapLeaf(value) || jsonLeaf(key) || jsonLeaf(value)
+}
+
+// nodeHasNull reports whether node is or contains a NULL leaf.
+// schemaOf turns a NULL leaf's Go type, any, into an empty group, so a map
+// entry that contains one has to keep the original schema node.
+func nodeHasNull(node Node) bool {
+	if node == nil {
+		return false
+	}
+	has := false
+	forEachNodeOf("", node, func(_ string, n Node) {
+		if nullLeaf(n) {
+			has = true
+		}
+	})
+	return has
 }
 
 // nodeHasCollection reports whether node is or contains a LIST or MAP.
@@ -1190,19 +1206,27 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 		}))
 	}
 	var hasCollections bool
-	var invalidList bool
-	checkList := func(name string, child Node) {
+	var invalidValueList bool
+	var invalidKeyList bool
+	checkValueList := func(name string, child Node) {
 		hasCollections = hasCollections || isList(child) || isMap(child)
 		if isList(child) {
 			_, _, ok := listLogicalElement(child, name)
-			invalidList = invalidList || !ok
+			invalidValueList = invalidValueList || !ok
 		}
 	}
-	forEachNodeOf("key", keyNode, checkList)
-	forEachNodeOf("value", valueNode, checkList)
-	if invalidList {
+	checkKeyList := func(name string, child Node) {
+		hasCollections = hasCollections || isList(child) || isMap(child)
+		if isList(child) {
+			_, _, ok := listLogicalElement(child, name)
+			invalidKeyList = invalidKeyList || !ok
+		}
+	}
+	forEachNodeOf("key", keyNode, checkKeyList)
+	forEachNodeOf("value", valueNode, checkValueList)
+	if invalidValueList {
 		return columnIndex + numLeafColumnsOf(node), func(reflect.Value, columnLevels, [][]Value) error {
-			return fmt.Errorf("map entry contains a node with logical type LIST that does not match a supported list shape")
+			return fmt.Errorf("map value contains a node with logical type LIST that does not match a supported list shape")
 		}
 	}
 	if keyFitsSchema {
@@ -1222,7 +1246,18 @@ func reconstructFuncOfMap(columnIndex uint16, node Node) (uint16, reconstructFun
 		}
 	}
 
-	valueColumnIndex, reconstructKey := reconstructFuncOf(columnIndex, keyNode, "key")
+	var valueColumnIndex uint16
+	var reconstructKey reconstructFunc
+	if invalidKeyList {
+		// An empty map never reconstructs a key. Main read those maps, so the
+		// shape error is returned only when a key is present.
+		valueColumnIndex = columnIndex + numLeafColumnsOf(keyNode)
+		reconstructKey = func(reflect.Value, columnLevels, [][]Value) error {
+			return errInvalidMapKeyList
+		}
+	} else {
+		valueColumnIndex, reconstructKey = reconstructFuncOf(columnIndex, keyNode, "key")
+	}
 	nextColumnIndex, reconstructValue := reconstructFuncOf(valueColumnIndex, valueNode, "value")
 	return nextColumnIndex, installMapRead(node, (&collectionMapReconstructor{
 		keyType:          reconstructMapKeyType(keyNode, keyType),
@@ -1578,6 +1613,10 @@ func mapKeyIntegerFormat(key Node) (integer, unsigned bool, bits uint) {
 		return false, false, 0
 	}
 }
+
+// errInvalidMapKeyList is returned when a MAP key contains a LIST whose shape
+// is not supported. An empty map does not reconstruct the key and still reads.
+var errInvalidMapKeyList = errors.New("map key contains a node with logical type LIST that does not match a supported list shape")
 
 // errMapKeyString is returned when a reconstructed map key has no string form.
 // Boolean, floating-point, integer, byte-array, fixed-length byte-array, and

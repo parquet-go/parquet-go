@@ -290,8 +290,130 @@ func TestReadMapWithMalformedListKey(t *testing.T) {
 	for _, key := range []Node{bad, nested} {
 		root := Group{"m": Map(key, Int(32))}
 		schema := NewSchema("schema", root)
-		assertMapReadError(t, root, []Row{levelRow(schema, 0)}, "does not match a supported list shape")
+		// Main read an empty map with a malformed LIST key. Keep that.
+		assertAnyMaps(t, root, []Row{levelRow(schema, 0)}, []any{map[string]any{"m": map[string]any{}}})
+		leaf := schema.Columns()[0]
+		col := mustLeaf(t, schema, leaf...)
+		one := Row{
+			Int32Value(1).Level(0, col.MaxDefinitionLevel, col.ColumnIndex),
+			Int32Value(7).Level(0, mustLeaf(t, schema, schema.Columns()[1]...).MaxDefinitionLevel, 1),
+		}
+		assertMapReadError(t, root, []Row{one}, "does not match a supported list shape")
 	}
+}
+
+func TestReadMapWithStructValueContainingNull(t *testing.T) {
+	value := Group{
+		"n": Leaf(NullType),
+		"x": Int(32),
+	}
+	check := func(t *testing.T, root Node, row Row) {
+		t.Helper()
+		f := writeTestFile(t, root, []Row{row})
+		data := fileBytes(t, f)
+		for _, got := range []any{
+			readGenericRows(t, data)[0],
+			readNullStructMap(t, data)[0],
+			readMapField(t, data),
+		} {
+			n, x := structMapNullAndInt(t, got)
+			if n != nil || x != 7 {
+				t.Fatalf("got n=%#v x=%d, want n=nil x=7 from %#v", n, x, got)
+			}
+		}
+	}
+
+	root := Group{"m": Map(String(), value)}
+	schema := NewSchema("schema", root)
+	key := mustLeaf(t, schema, "m", "key_value", "key")
+	n := mustLeaf(t, schema, "m", "key_value", "value", "n")
+	x := mustLeaf(t, schema, "m", "key_value", "value", "x")
+	check(t, root, Row{
+		ByteArrayValue([]byte("a")).Level(0, key.MaxDefinitionLevel, key.ColumnIndex),
+		NullValue().Level(0, n.MaxDefinitionLevel, n.ColumnIndex),
+		Int32Value(7).Level(0, x.MaxDefinitionLevel, x.ColumnIndex),
+	})
+
+	opt := Group{"m": Map(String(), Optional(value))}
+	optSchema := NewSchema("schema", opt)
+	okey := mustLeaf(t, optSchema, "m", "key_value", "key")
+	on := mustLeaf(t, optSchema, "m", "key_value", "value", "n")
+	ox := mustLeaf(t, optSchema, "m", "key_value", "value", "x")
+	check(t, opt, Row{
+		ByteArrayValue([]byte("a")).Level(0, okey.MaxDefinitionLevel, okey.ColumnIndex),
+		NullValue().Level(0, on.MaxDefinitionLevel, on.ColumnIndex),
+		Int32Value(7).Level(0, ox.MaxDefinitionLevel, ox.ColumnIndex),
+	})
+
+	nested := Group{"m": Map(String(), Group{"inner": value})}
+	nestedSchema := NewSchema("schema", nested)
+	nkey := mustLeaf(t, nestedSchema, "m", "key_value", "key")
+	nn := mustLeaf(t, nestedSchema, "m", "key_value", "value", "inner", "n")
+	nx := mustLeaf(t, nestedSchema, "m", "key_value", "value", "inner", "x")
+	f := writeTestFile(t, nested, []Row{{
+		ByteArrayValue([]byte("a")).Level(0, nkey.MaxDefinitionLevel, nkey.ColumnIndex),
+		NullValue().Level(0, nn.MaxDefinitionLevel, nn.ColumnIndex),
+		Int32Value(7).Level(0, nx.MaxDefinitionLevel, nx.ColumnIndex),
+	}})
+	got := readGenericRows(t, fileBytes(t, f))[0].(map[string]any)["m"].(map[string]any)["a"]
+	inner := reflect.ValueOf(got).FieldByName("Inner")
+	if !inner.IsValid() || inner.FieldByName("N").Interface() != nil || inner.FieldByName("X").Int() != 7 {
+		t.Fatalf("nested struct value %#v", got)
+	}
+}
+
+func readNullStructMap(t *testing.T, data []byte) []map[string]any {
+	t.Helper()
+	r := NewGenericReader[map[string]any](bytes.NewReader(data), openTestFile(t, data).Schema())
+	t.Cleanup(func() { r.Close() })
+	buf := make([]map[string]any, 2)
+	for i := range buf {
+		buf[i] = map[string]any{}
+	}
+	n, err := r.Read(buf)
+	if err != nil && err != io.EOF {
+		t.Fatal(err)
+	}
+	return buf[:n]
+}
+
+func readMapField(t *testing.T, data []byte) map[string]any {
+	t.Helper()
+	type row struct {
+		M map[string]any `parquet:"m"`
+	}
+	got := readWithFileSchema[row](t, openTestFile(t, data))
+	if len(got) != 1 {
+		t.Fatalf("rows = %#v", got)
+	}
+	return map[string]any{"m": got[0].M}
+}
+
+func structMapNullAndInt(t *testing.T, row any) (any, int32) {
+	t.Helper()
+	m := row.(map[string]any)["m"].(map[string]any)["a"]
+	v := reflect.ValueOf(m)
+	for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
+		if v.IsNil() {
+			t.Fatalf("null struct value in %#v", row)
+		}
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		t.Fatalf("map value %T, want struct", m)
+	}
+	n := v.FieldByName("N")
+	x := v.FieldByName("X")
+	if !n.IsValid() || !x.IsValid() {
+		t.Fatalf("struct fields %#v", m)
+	}
+	var nv any
+	if n.Kind() == reflect.Interface && !n.IsNil() {
+		nv = n.Interface()
+	} else if n.Kind() != reflect.Interface {
+		nv = n.Interface()
+	}
+	return nv, int32(x.Int())
 }
 
 func assertMapReadError(t *testing.T, root Node, rows []Row, want string) {
