@@ -302,6 +302,52 @@ func TestReadMapWithMalformedListKey(t *testing.T) {
 	}
 }
 
+func TestWriteMapWithNullAndCollection(t *testing.T) {
+	root := Group{"m": Map(Leaf(NullType), List(Int(32)))}
+	schema := NewSchema("schema", root)
+	buf := new(bytes.Buffer)
+	w := NewGenericWriter[any](buf, schema)
+	row := map[string]any{"m": map[any]any{nil: []int32{7}}}
+	if _, err := w.Write([]any{row}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f := openTestFile(t, buf.Bytes())
+	key := mustLeaf(t, f.Schema(), "m", "key_value", "key")
+	elem := mustLeaf(t, f.Schema(), "m", "key_value", "value", "list", "element")
+	if key.Node.Type().LogicalType() == nil || !logicalTypeIs[*format.NullType](key.Node.Type().LogicalType()) {
+		t.Fatalf("written key type = %v, want NULL", key.Node.Type())
+	}
+	got := make([]Row, 1)
+	n, err := f.RowGroups()[0].Rows().ReadRows(got)
+	if err != nil && err != io.EOF {
+		t.Fatal(err)
+	}
+	if n != 1 || len(got[0]) != 2 || !got[0][0].IsNull() || got[0][1].Int32() != 7 {
+		t.Fatalf("written row = %v, want null key and list value 7", got[0])
+	}
+	_ = elem
+
+	root = Group{"m": Map(Leaf(NullType), Map(String(), Int(32)))}
+	schema = NewSchema("schema", root)
+	buf.Reset()
+	w = NewGenericWriter[any](buf, schema)
+	row = map[string]any{"m": map[any]any{nil: map[string]any{"a": int32(1)}}}
+	if _, err := w.Write([]any{row}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f = openTestFile(t, buf.Bytes())
+	key = mustLeaf(t, f.Schema(), "m", "key_value", "key")
+	if key.Node.Type().LogicalType() == nil || !logicalTypeIs[*format.NullType](key.Node.Type().LogicalType()) {
+		t.Fatalf("written nested map key type = %v, want NULL", key.Node.Type())
+	}
+}
+
 func TestReadMapWithStructValueContainingNull(t *testing.T) {
 	value := Group{
 		"n": Leaf(NullType),

@@ -679,7 +679,10 @@ func jsonLeaf(node Node) bool {
 
 // mapEntryNode is the node used to read and write one map entry.
 func mapEntryNode(keyValue Node) Node {
-	if mapEntryKeepsSchema(keyValue) {
+	if mapEntryKeepsSchema(keyValue) || nodeHasNull(fieldByName(keyValue, "key")) || nodeHasNull(fieldByName(keyValue, "value")) {
+		// A collection entry is rebuilt with schemaOf on the read path only
+		// when the key and value have no NULL leaf. schemaOf turns a NULL
+		// leaf's Go type, any, into an empty group and drops that column.
 		return Required(keyValue)
 	}
 	return schemaOf(keyValue.GoType().Elem())
