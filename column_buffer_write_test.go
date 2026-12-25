@@ -2251,3 +2251,46 @@ func TestGenericWriterDurationMapValue(t *testing.T) {
 	}
 	assertRowsEqual(t, rows, got)
 }
+
+// Writer.Write deconstructs rows on its own path, which has to convert a
+// time.Duration to the unit of its TIME column as well.
+func TestWriterWriteDurationUnit(t *testing.T) {
+	type nested struct {
+		Millis time.Duration `parquet:"millis,time(millisecond)"`
+	}
+	type row struct {
+		Millis   time.Duration            `parquet:"millis,time(millisecond)"`
+		Micros   time.Duration            `parquet:"micros,time(microsecond)"`
+		Nanos    time.Duration            `parquet:"nanos,time(nanosecond)"`
+		Pointer  *time.Duration           `parquet:"pointer,time(millisecond)"`
+		Optional time.Duration            `parquet:"optional,time(microsecond),optional"`
+		Nested   *nested                  `parquet:"nested"`
+		InMap    map[string]nested        `parquet:"inmap"`
+		MapValue map[string]time.Duration `parquet:"mapvalue" parquet-value:",time(microsecond)"`
+		Int64    int64                    `parquet:"int64,time(microsecond)"`
+	}
+
+	long := 25*time.Hour + time.Millisecond
+	negative := -90 * time.Minute
+	rows := []row{
+		{long, long, long, &long, long, &nested{long}, map[string]nested{"k": {long}}, map[string]time.Duration{"k": long}, 2},
+		{negative, negative, negative, &negative, negative, &nested{negative}, map[string]nested{"k": {negative}}, map[string]time.Duration{"k": negative}, -2},
+	}
+
+	file := new(bytes.Buffer)
+	writer := NewWriter(file, SchemaOf(row{}))
+	for i := range rows {
+		if err := writer.Write(&rows[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := Read[row](bytes.NewReader(file.Bytes()), int64(file.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRowsEqual(t, rows, got)
+}
