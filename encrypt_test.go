@@ -195,7 +195,7 @@ func TestEncryptionPerColumnKeys(t *testing.T) {
 }
 
 // TestEncryptionNoKeyReturnsError verifies that opening an encrypted file without
-// providing a DecryptionConfig returns an error rather than silently wrong data.
+// a decryption config or key retriever returns an error.
 func TestEncryptionNoKeyReturnsError(t *testing.T) {
 	footerKey := aes128Key(0xEE)
 	cfg := &parquet.EncryptionConfig{
@@ -205,11 +205,28 @@ func TestEncryptionNoKeyReturnsError(t *testing.T) {
 	}
 	data := writeEncrypted(t, testRows, cfg)
 
-	// Open without any decryption config — must return an error.
-	_, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)))
-	if err == nil {
-		t.Fatal("expected error opening encrypted file without decryption config, got nil")
+	check := func(data []byte, want string, opts ...parquet.FileOption) {
+		t.Helper()
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("OpenFile panicked: %v", r)
+			}
+		}()
+		f, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)), opts...)
+		if f != nil || err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("OpenFile returned (%p, %v), want nil file and error mentioning %s", f, err, want)
+		}
 	}
+	check(data, "DecryptionConfig")
+	check(data, "DecryptionConfig", parquet.SkipMagicBytes(true))
+	check(data, "KeyRetriever", parquet.WithDecryption(nil))
+
+	// The header alone does not tell us whether the footer is encrypted.
+	copy(data[:4], "PAR1")
+	check(data, "DecryptionConfig")
+
+	cfg.EncryptedFooter = false
+	check(writeEncrypted(t, testRows, cfg), "KeyRetriever", parquet.WithDecryption(nil))
 }
 
 // TestEncryptionFooterSignatureTamper verifies that tampering with the footer bytes of
