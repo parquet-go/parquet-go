@@ -3,9 +3,9 @@ package parquet
 import (
 	"encoding/json"
 	"fmt"
-	"math"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -182,6 +182,72 @@ func writeJSONString(col ColumnBuffer, levels columnLevels, str string, node Nod
 	col.writeByteArray(levels, unsafeByteArrayFromString(str))
 }
 
+// Split decimal seconds before converting to the column's unit. A float64
+// can round a timestamp across a millisecond boundary or into the next second.
+func splitJSONSeconds(num json.Number) (int64, int64, error) {
+	s := num.String()
+	if !strings.ContainsAny(s, ".eE") {
+		sec, err := num.Int64()
+		return sec, 0, err
+	}
+
+	s, negative := strings.CutPrefix(s, "-")
+	var exponent int64
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		e, err := strconv.ParseInt(s[i+1:], 10, 32)
+		if err != nil {
+			return 0, 0, err
+		}
+		exponent = e
+		s = s[:i]
+	}
+	whole, fraction, dot := strings.Cut(s, ".")
+	if whole == "" || (dot && fraction == "") {
+		return 0, 0, strconv.ErrSyntax
+	}
+	digits := strings.TrimLeft(whole+fraction, "0")
+	for i := range len(digits) {
+		if digits[i] < '0' || digits[i] > '9' {
+			return 0, 0, strconv.ErrSyntax
+		}
+	}
+
+	// The decimal point separates the whole seconds from the next nine
+	// digits. Ignore finer precision, just as for RFC 3339 input.
+	point := int64(len(digits)-len(fraction)) + exponent
+	if len(digits) == 0 || point <= -9 {
+		return 0, 0, nil
+	}
+	if point > 19 {
+		return 0, 0, strconv.ErrRange
+	}
+	var sec, nsec int64
+	if point > 0 {
+		if int(point) > len(digits) {
+			digits += strings.Repeat("0", int(point)-len(digits))
+		}
+		seconds := digits[:point]
+		if negative {
+			seconds = "-" + seconds
+		}
+		var err error
+		sec, err = strconv.ParseInt(seconds, 10, 64)
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+	for i := max(0, int(point)); i < int(point)+9; i++ {
+		nsec *= 10
+		if i < len(digits) {
+			nsec += int64(digits[i] - '0')
+		}
+	}
+	if negative {
+		nsec = -nsec
+	}
+	return sec, nsec, nil
+}
+
 func writeJSONNumber(col ColumnBuffer, levels columnLevels, num json.Number, node Node) {
 	typ := node.Type()
 	str := num.String()
@@ -190,12 +256,11 @@ func writeJSONNumber(col ColumnBuffer, levels columnLevels, num json.Number, nod
 		switch logicalType.Value.(type) {
 		case *format.TimestampType:
 			// Interpret number as seconds since Unix epoch (with sub-second precision)
-			f, err := num.Float64()
+			sec, nsec, err := splitJSONSeconds(num)
 			if err != nil {
-				panic(fmt.Errorf("cannot convert json.Number %q to float64 for timestamp: %w", num, err))
+				panic(fmt.Errorf("cannot convert json.Number %q to seconds for timestamp: %w", num, err))
 			}
-			sec, frac := math.Modf(f)
-			t := time.Unix(int64(sec), int64(frac*1e9)).UTC()
+			t := time.Unix(sec, nsec).UTC()
 			writeTime(col, levels, t, node)
 			return
 
@@ -211,11 +276,11 @@ func writeJSONNumber(col ColumnBuffer, levels columnLevels, num json.Number, nod
 
 		case *format.TimeType:
 			// Interpret number as seconds since midnight
-			f, err := num.Float64()
+			sec, nsec, err := splitJSONSeconds(num)
 			if err != nil {
-				panic(fmt.Errorf("cannot convert json.Number %q to float64 for time: %w", num, err))
+				panic(fmt.Errorf("cannot convert json.Number %q to seconds for time: %w", num, err))
 			}
-			d := time.Duration(f * float64(time.Second))
+			d := time.Duration(sec)*time.Second + time.Duration(nsec)
 			writeDuration(col, levels, d, node)
 			return
 		}
