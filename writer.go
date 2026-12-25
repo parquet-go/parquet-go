@@ -2882,17 +2882,14 @@ func (c *ColumnWriter) resizeBloomFilter(numValues int64) {
 }
 
 func (c *ColumnWriter) newColumnBuffer() ColumnBuffer {
-	columnIndex := int(c.bufferIndex)
+	column := c.columnType.NewColumnBuffer(int(c.bufferIndex), 0)
 	switch {
 	case c.maxRepetitionLevel > 0:
-		column := c.columnType.NewColumnBuffer(columnIndex, 0)
 		return newRepeatedColumnBuffer(column, c.maxRepetitionLevel, c.maxDefinitionLevel, nullsGoLast)
 	case c.maxDefinitionLevel > 0:
-		column := c.columnType.NewColumnBuffer(columnIndex, 0)
 		return newOptionalColumnBuffer(column, c.maxDefinitionLevel, nullsGoLast)
 	default:
-		numValues := c.columnType.EstimateNumValues(int(c.bufferSize))
-		return c.columnType.NewColumnBuffer(columnIndex, numValues)
+		return column
 	}
 }
 
