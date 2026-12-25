@@ -931,7 +931,9 @@ func (c *Column) decodeDataPageV2(codec compress.Codec, header DataPageHeaderV2,
 	var repetitionLevels *buffer[byte]
 	var definitionLevels *buffer[byte]
 
-	if length := header.RepetitionLevelsByteLength(); length > 0 {
+	// A page without values has no level data, but it still needs the (empty)
+	// level buffers when the column is repeated or optional.
+	if length := header.RepetitionLevelsByteLength(); length > 0 || c.maxRepetitionLevel > 0 {
 		if c.maxRepetitionLevel == 0 {
 			// In some cases we've observed files which have a non-zero
 			// repetition level despite the column not being repeated
@@ -957,7 +959,7 @@ func (c *Column) decodeDataPageV2(codec compress.Codec, header DataPageHeaderV2,
 		}
 	}
 
-	if length := header.DefinitionLevelsByteLength(); length > 0 {
+	if length := header.DefinitionLevelsByteLength(); length > 0 || c.maxDefinitionLevel > 0 {
 		if c.maxDefinitionLevel == 0 {
 			pageData, err = skipLevelsV2(pageData, length)
 		} else {
