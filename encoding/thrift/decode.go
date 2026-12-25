@@ -304,6 +304,11 @@ func decodeFuncSliceOf(t reflect.Type, seen DecodeFuncCache) DecodeFunc {
 	}
 }
 
+func mapTypeMatches(r Reader, want, wire Type) bool {
+	// Compact can use TRUE as the type, but each entry still carries a boolean byte.
+	return want == wire || (want == BOOL && wire == TRUE && r.Protocol().Features()&CoalesceBoolFields != 0)
+}
+
 func decodeFuncMapOf(t reflect.Type, seen DecodeFuncCache) DecodeFunc {
 	key, elem := t.Key(), t.Elem()
 	if elem.Size() == 0 { // map[?]struct{}
@@ -336,14 +341,14 @@ func decodeFuncMapOf(t reflect.Type, seen DecodeFuncCache) DecodeFunc {
 		}
 
 		// TODO: implement type conversions?
-		if keyType != m.Key {
+		if !mapTypeMatches(r, keyType, m.Key) {
 			if flags.Have(Strict) {
 				return &TypeMismatch{item: "map key", Expect: keyType, Found: m.Key}
 			}
 			return skipMapItems(r, m)
 		}
 
-		if elemType != m.Value {
+		if !mapTypeMatches(r, elemType, m.Value) {
 			if flags.Have(Strict) {
 				return &TypeMismatch{item: "map value", Expect: elemType, Found: m.Value}
 			}
