@@ -2,7 +2,9 @@ package parquet_test
 
 import (
 	"bytes"
+	"fmt"
 	"io"
+	"math"
 	"reflect"
 	"runtime"
 	"runtime/debug"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/parquet-go/parquet-go"
+	"github.com/parquet-go/parquet-go/encoding"
 )
 
 func TestSchemaOf(t *testing.T) {
@@ -550,6 +553,20 @@ func TestSchemaOf(t *testing.T) {
 			}),
 			print: `message {
 	optional int64 timestamp (TIMESTAMP(isAdjustedToUTC=true,unit=MILLIS));
+}`,
+		},
+
+		// Optional pointers with enum and uuid tags
+		{
+			value: new(struct {
+				Enum       *string   `parquet:"enum,enum"`
+				UUIDString *string   `parquet:"uuid_string,uuid"`
+				UUIDBytes  *[16]byte `parquet:"uuid_bytes,uuid,optional"`
+			}),
+			print: `message {
+	optional binary enum (ENUM);
+	optional fixed_len_byte_array(16) uuid_string (UUID);
+	optional fixed_len_byte_array(16) uuid_bytes (UUID);
 }`,
 		},
 
@@ -1761,5 +1778,82 @@ func TestReconstructMapKeyError(t *testing.T) {
 	}
 	if !reflect.DeepEqual(retained, want) {
 		t.Errorf("changed retained map: got %#v, want %#v", retained, want)
+	}
+}
+
+func TestPointerFieldsWithEncodingAndLogicalTypeTags(t *testing.T) {
+	type Row struct {
+		Int32  *int32     `parquet:"int32,delta"`
+		Int64  *int64     `parquet:"int64,optional,delta"`
+		Uint64 *uint64    `parquet:"uint64,delta"`
+		String *string    `parquet:"string,delta"`
+		Bytes  *[4]byte   `parquet:"bytes,delta"`
+		Time   *time.Time `parquet:"time,delta"`
+		Enum   *string    `parquet:"enum,enum"`
+		UUID   *string    `parquet:"uuid,uuid"`
+		UUID16 *[16]byte  `parquet:"uuid16,uuid"`
+	}
+
+	rows := make([]Row, 100)
+	for i := range rows {
+		if i%3 == 0 {
+			continue // all fields are null
+		}
+		rows[i] = Row{
+			Int32:  new(int32(i - 50)),
+			Int64:  new(int64(i) << 40),
+			Uint64: new(math.MaxUint64 - uint64(i)),
+			String: new(fmt.Sprintf("string-%d", i)),
+			Bytes:  &[4]byte{1, 2, 3, byte(i)},
+			Time:   new(time.Unix(int64(i), 0).UTC()),
+			Enum:   new([]string{"A", "B"}[i%2]),
+			UUID:   new(fmt.Sprintf("a65b576d-9299-4769-9d93-04be0583f0%02d", i)),
+			UUID16: &[16]byte{15: byte(i)},
+		}
+	}
+
+	schema := parquet.SchemaOf(Row{})
+	for name, want := range map[string]encoding.Encoding{
+		"int32":  &parquet.DeltaBinaryPacked,
+		"int64":  &parquet.DeltaBinaryPacked,
+		"uint64": &parquet.DeltaBinaryPacked,
+		"string": &parquet.DeltaByteArray,
+		"bytes":  &parquet.DeltaByteArray,
+		"time":   &parquet.DeltaBinaryPacked,
+	} {
+		column, _ := schema.Lookup(name)
+		if got := column.Node.Encoding(); got != want {
+			t.Errorf("encoding of %s: want=%v got=%v", name, want, got)
+		}
+	}
+
+	writers := map[string]func(io.Writer) error{
+		"GenericWriter": func(output io.Writer) error {
+			return parquet.Write(output, rows)
+		},
+		"Writer": func(output io.Writer) error {
+			w := parquet.NewWriter(output)
+			for i := range rows {
+				if err := w.Write(&rows[i]); err != nil {
+					return err
+				}
+			}
+			return w.Close()
+		},
+	}
+	for name, write := range writers {
+		t.Run(name, func(t *testing.T) {
+			buffer := new(bytes.Buffer)
+			if err := write(buffer); err != nil {
+				t.Fatal(err)
+			}
+			got, err := parquet.Read[Row](bytes.NewReader(buffer.Bytes()), int64(buffer.Len()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, rows) {
+				t.Errorf("rows mismatch:\nwant: %+v\ngot:  %+v", rows, got)
+			}
+		})
 	}
 }
