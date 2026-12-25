@@ -553,16 +553,15 @@ func TestGenericReaderPartialSeekFailureNoUAF(t *testing.T) {
 		}
 		churnPool[twoCol](t, rawB)
 
-		// Column 0's stale buffered values were cleared before returning the error,
-		// so reading does not expose bytes from the released page.
+		// Column 0's stale buffered values were cleared and the reader realigns
+		// to row 10 on the next read, exposing neither torn rows nor bytes from
+		// the released page.
 		after := make([]twoCol, 5)
 		if n, err := r.Read(after); err != nil || n != 5 {
 			t.Fatalf("Read after partial seek: n=%d err=%v", n, err)
 		}
-		for i, row := range after {
-			if row.A != wantA[150+i].A {
-				t.Fatalf("after[%d].A = %q, want %q", i, row.A, wantA[150+i].A)
-			}
+		if !reflect.DeepEqual(after, wantA[10:15]) {
+			t.Fatalf("after = %#v, want %#v", after, wantA[10:15])
 		}
 
 		if err := r.SeekToRow(50); err != nil {
@@ -580,32 +579,31 @@ func TestGenericReaderPartialSeekFailureNoUAF(t *testing.T) {
 	t.Run("Column0EarlyEOFClearsScratchTail", func(t *testing.T) {
 		f := openParquet(t, rawA)
 		rgs := f.RowGroups()
-		rg := parquet.MultiRowGroup(rgs[0], failSeekRowGroup{
+		shortRG := openParquet(t, writeParquet(t, wantA[100:102], parquet.PageBufferSize(256))).RowGroups()[0]
+		rg := parquet.MultiRowGroup(rgs[0], col0OverrideRowGroup{
 			RowGroup: rgs[1],
-			failCol:  1,
-			failOn:   98,
+			col0:     shortRG.ColumnChunks()[0],
 		})
 		r := parquet.NewGenericRowGroupReader[twoCol](rg)
 		defer r.Close()
 
-		if n, err := r.Read(make([]twoCol, 10)); err != nil || n != 10 {
+		if n, err := r.Read(make([]twoCol, 5)); err != nil || n != 5 {
 			t.Fatalf("initial Read: n=%d err=%v", n, err)
 		}
-		// Column 0 seeks to row 198 (2 rows left); column 1 stays at row 10.
-		if err := r.SeekToRow(198); err == nil {
-			t.Fatalf("expected injected SeekToRow error")
+		if err := r.SeekToRow(100); err != nil {
+			t.Fatalf("SeekToRow(100): %v", err)
 		}
 		churnPool[twoCol](t, rawB)
 
 		after := make([]twoCol, 5)
 		n, err := r.Read(after)
-		// Column 0 hit EOF after 2 rows while column 1 still had rows, so row 2
+		// Column 0 hits EOF after 2 rows while column 1 still has rows, so row 2
 		// is torn and Reconstruct errors rather than exposing stale pooled bytes.
 		if err == nil {
 			t.Fatalf("expected error on torn row after column-0 EOF, got n=%d", n)
 		}
-		if n != 2 || after[0].A != wantA[198].A || after[1].A != wantA[199].A {
-			t.Fatalf("got n=%d after[:2]=%#v, want 2 rows with A=%q, %q", n, after[:2], wantA[198].A, wantA[199].A)
+		if n != 2 || after[0] != wantA[100] || after[1] != wantA[101] {
+			t.Fatalf("got n=%d after[:2]=%#v, want 2 rows %#v", n, after[:2], wantA[100:102])
 		}
 		for i, row := range after {
 			if strings.Contains(row.A, "zzzzz-") || strings.Contains(row.B, "zzzzz-") {
@@ -613,6 +611,18 @@ func TestGenericReaderPartialSeekFailureNoUAF(t *testing.T) {
 			}
 		}
 	})
+}
+
+type col0OverrideRowGroup struct {
+	parquet.RowGroup
+	col0 parquet.ColumnChunk
+}
+
+func (g col0OverrideRowGroup) ColumnChunks() []parquet.ColumnChunk {
+	orig := g.RowGroup.ColumnChunks()
+	out := append([]parquet.ColumnChunk(nil), orig...)
+	out[0] = g.col0
+	return out
 }
 
 type retainingScalarInt32Type struct{ parquet.Type }
