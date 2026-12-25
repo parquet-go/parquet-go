@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"maps"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -240,6 +241,58 @@ func TestSkipBinaryWithoutDiscard(t *testing.T) {
 			if err := thrift.NewDecoder(r).Decode(&dst); err != nil || dst.V != 42 {
 				t.Errorf("%s %T: got %d, %v, want 42", p.name, src, dst.V, err)
 			}
+		}
+	}
+}
+
+func TestDecodeCompactBoolMap(t *testing.T) {
+	p := thrift.CompactProtocol{}
+	want := map[bool]bool{true: false, false: true}
+	// Each type nibble can be TRUE or BOOL. The entries still carry the values.
+	for _, types := range []byte{0x11, 0x12, 0x21, 0x22} {
+		data := []byte{2, types, 1, 2, 2, 1}
+		for _, strict := range []bool{false, true} {
+			d := thrift.NewDecoder(p.NewReaderFromBytes(data))
+			d.SetStrict(strict)
+			var got map[bool]bool
+			if err := d.Decode(&got); err != nil {
+				t.Errorf("types=%#x strict=%t: %v", types, strict, err)
+			} else if !maps.Equal(got, want) {
+				t.Errorf("types=%#x strict=%t: got %v, want %v", types, strict, got, want)
+			}
+		}
+	}
+}
+
+func TestDecodeBinaryBoolMapMismatch(t *testing.T) {
+	p := thrift.BinaryProtocol{}
+	// Unlike Compact, Binary only uses type 2 for booleans.
+	for _, data := range [][]byte{{1, 2, 0, 0, 0, 1, 1, 0}, {2, 1, 0, 0, 0, 1, 1, 0}} {
+		d := thrift.NewDecoder(p.NewReaderFromBytes(data))
+		d.SetStrict(true)
+		var got map[bool]bool
+		err := d.Decode(&got)
+		if _, ok := err.(*thrift.TypeMismatch); !ok {
+			t.Errorf("types=%x: got %v, %v; want type mismatch", data[:2], got, err)
+		}
+	}
+}
+
+type wrappedCompactReader struct{ thrift.BytesReader }
+
+func (r wrappedCompactReader) Protocol() thrift.Protocol {
+	return struct{ thrift.Protocol }{r.BytesReader.Protocol()}
+}
+
+func TestDecodeWrappedCompactBoolMap(t *testing.T) {
+	p := thrift.CompactProtocol{}
+	for _, strict := range []bool{false, true} {
+		r := wrappedCompactReader{p.NewReaderFromBytes([]byte{1, 0x11, 2, 1})}
+		d := thrift.NewDecoder(r)
+		d.SetStrict(strict)
+		var got map[bool]bool
+		if err := d.Decode(&got); err != nil || !maps.Equal(got, map[bool]bool{false: true}) {
+			t.Errorf("strict=%t: got %v, %v; want map[false:true]", strict, got, err)
 		}
 	}
 }
