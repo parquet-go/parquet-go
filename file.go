@@ -162,7 +162,7 @@ func OpenFile(r io.ReaderAt, size int64, options ...FileOption) (*File, error) {
 			return nil, errSupplyAADPrefix()
 		}
 
-		footerKey, err := c.Decryption.Keys.FooterKey(cryptoMeta.KeyMetadata)
+		footerKey, err := c.Decryption.footerKey(cryptoMeta.KeyMetadata)
 		if err != nil {
 			return nil, fmt.Errorf("retrieving footer key: %w", err)
 		}
@@ -207,7 +207,7 @@ func OpenFile(r io.ReaderAt, size int64, options ...FileOption) (*File, error) {
 			plainFooterBytes := footerData[:pr.BytesRead()]
 			sig := footerData[pr.BytesRead():]
 
-			footerKey, err := c.Decryption.Keys.FooterKey(f.metadata.FooterSigningKeyMetadata)
+			footerKey, err := c.Decryption.footerKey(f.metadata.FooterSigningKeyMetadata)
 			if err != nil {
 				return nil, fmt.Errorf("retrieving footer signing key: %w", err)
 			}
