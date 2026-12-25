@@ -143,6 +143,35 @@ func TestDecodeDataPageV2LevelLengthPastPage(t *testing.T) {
 	}
 }
 
+func TestDecodeDataPageV2WithoutLevels(t *testing.T) {
+	// PyArrow can write data pages v2 that have no values, and no level data.
+	columns := map[string]*Column{
+		"optional": {typ: Int32Type, maxDefinitionLevel: 1, schema: &format.SchemaElement{Name: "value"}},
+		"repeated": {typ: Int32Type, maxDefinitionLevel: 1, maxRepetitionLevel: 1, schema: &format.SchemaElement{Name: "value"}},
+	}
+	for name, col := range columns {
+		t.Run(name, func(t *testing.T) {
+			header := &format.DataPageHeaderV2{Encoding: format.Plain}
+			page, err := col.DecodeDataPageV2(DataPageHeaderV2{header: header}, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer Release(page)
+			if page.NumValues() != 0 || page.NumRows() != 0 {
+				t.Fatalf("got %d values and %d rows, want none", page.NumValues(), page.NumRows())
+			}
+
+			// The levels are required if the page has values.
+			header.NumValues, header.NumRows = 1, 1
+			data := []byte{10, 0, 0, 0}
+			page, err = col.DecodeDataPageV2(DataPageHeaderV2{header: header}, data, nil)
+			if page != nil || !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("missing levels: page=%v err=%v, want no page and an unexpected EOF", page, err)
+			}
+		})
+	}
+}
+
 func TestLevelBlockEnd(t *testing.T) {
 	// These are the lengths a uint32 prefix becomes. On 32-bit the
 	// conversion is negative, which is the case a 64-bit int does not
