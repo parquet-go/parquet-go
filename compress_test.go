@@ -25,6 +25,16 @@ func (c *countingCodec) Decode(dst, src []byte) ([]byte, error) {
 	return c.Codec.Decode(dst, src)
 }
 
+func (c *countingCodec) DecodeLimit(dst, src []byte, maxDecodedSize int) ([]byte, error) {
+	c.decodes++
+	if limiter, ok := c.Codec.(interface {
+		DecodeLimit(dst, src []byte, maxDecodedSize int) ([]byte, error)
+	}); ok {
+		return limiter.DecodeLimit(dst, src, maxDecodedSize)
+	}
+	return c.Codec.Decode(dst, src)
+}
+
 func TestFileCompressionCodecs(t *testing.T) {
 	type row struct {
 		ID   int64  `parquet:"id"`

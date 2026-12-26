@@ -835,19 +835,39 @@ func schemaRepetitionTypeOf(s *format.SchemaElement) format.FieldRepetitionType 
 }
 
 func (c *Column) decompress(codec compress.Codec, compressedPageData []byte, uncompressedPageSize int32) (page *buffer[byte], err error) {
+	if uncompressedPageSize < 0 {
+		// DecodeDataPageV1, DecodeDataPageV2, and DecodeDictionary pass -1
+		// because those APIs do not receive uncompressed_page_size. Keep the
+		// grow-on-demand Decode path for that case.
+		decoded, err := codec.Decode(nil, compressedPageData)
+		if err != nil {
+			return nil, err
+		}
+		return newBuffer(decoded), nil
+	}
+
 	page, err = buffers.get(int(uncompressedPageSize))
 	if err != nil {
 		return nil, fmt.Errorf("allocating decompressed page: %w", err)
 	}
-	decoded, err := codec.Decode(page.data.Slice(), compressedPageData)
+	decoded, err := decodeCodecLimit(codec, page.data.Slice(), compressedPageData, int(uncompressedPageSize))
 	switch {
 	case err != nil:
 		page.unref()
 		page = nil
-	case len(decoded) < int(uncompressedPageSize):
-		page.data.Resize(len(decoded))
 	case len(decoded) > int(uncompressedPageSize):
-		page.data = memory.SliceBufferFrom(decoded)
+		page.unref()
+		page = nil
+		err = fmt.Errorf("decompressed page size %d exceeds uncompressed_page_size %d: %w", len(decoded), uncompressedPageSize, ErrCorrupted)
+	default:
+		buf := page.data.Slice()
+		if len(decoded) == 0 {
+			page.data.Resize(0)
+		} else if len(buf) == 0 || &decoded[0] != &buf[0] {
+			page.data = memory.SliceBufferFrom(decoded)
+		} else if len(decoded) < int(uncompressedPageSize) {
+			page.data.Resize(len(decoded))
+		}
 	}
 	return page, err
 }

@@ -2,6 +2,8 @@
 package snappy
 
 import (
+	"fmt"
+
 	"github.com/klauspost/compress/snappy"
 	"github.com/parquet-go/parquet-go/format"
 )
@@ -27,5 +29,19 @@ func (c *Codec) Encode(dst, src []byte) ([]byte, error) {
 }
 
 func (c *Codec) Decode(dst, src []byte) ([]byte, error) {
+	return snappy.Decode(dst, src)
+}
+
+func (c *Codec) DecodeLimit(dst, src []byte, maxDecodedSize int) ([]byte, error) {
+	if maxDecodedSize < 0 {
+		return c.Decode(dst, src)
+	}
+	n, err := snappy.DecodedLen(src)
+	if err != nil {
+		return nil, err
+	}
+	if n > maxDecodedSize {
+		return nil, fmt.Errorf("snappy decoded length %d exceeds limit of %d bytes", n, maxDecodedSize)
+	}
 	return snappy.Decode(dst, src)
 }

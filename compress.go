@@ -121,6 +121,10 @@ func (u *unsupported) Decode(dst, src []byte) ([]byte, error) {
 	return dst[:0], u.error()
 }
 
+func (u *unsupported) DecodeLimit(dst, src []byte, maxDecodedSize int) ([]byte, error) {
+	return u.Decode(dst, src)
+}
+
 func (u *unsupported) error() error {
 	return fmt.Errorf("unsupported compression codec: %s", u.codec)
 }
@@ -153,6 +157,24 @@ func (lz4ReadCodec) Decode(dst, src []byte) ([]byte, error) {
 	// Not a Hadoop stream; the pages hold raw LZ4 blocks, which the LZ4_RAW
 	// codec decodes.
 	return Lz4Raw.Decode(dst, src)
+}
+
+func (lz4ReadCodec) DecodeLimit(dst, src []byte, maxDecodedSize int) ([]byte, error) {
+	if maxDecodedSize < 0 {
+		return lz4ReadCodec{}.Decode(dst, src)
+	}
+	if cap(dst) < maxDecodedSize {
+		dst = make([]byte, maxDecodedSize)
+	} else {
+		dst = dst[:maxDecodedSize]
+	}
+	if out, ok := decodeHadoopLz4(dst, src); ok {
+		if len(out) > maxDecodedSize {
+			return nil, fmt.Errorf("decompressed size %d exceeds limit of %d bytes", len(out), maxDecodedSize)
+		}
+		return out, nil
+	}
+	return Lz4Raw.DecodeLimit(dst, src, maxDecodedSize)
 }
 
 // decodeHadoopLz4 decodes src as a stream of the Hadoop compression library:
