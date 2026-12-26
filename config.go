@@ -206,9 +206,11 @@ func (c *ReaderConfig) Apply(options ...ReaderOption) {
 
 // ConfigureReader applies configuration options from c to config.
 func (c *ReaderConfig) ConfigureReader(config *ReaderConfig) {
-	*config = ReaderConfig{
-		Schema:       cmp.Or(c.Schema, config.Schema),
-		SchemaConfig: cmp.Or(c.SchemaConfig, config.SchemaConfig),
+	config.Schema = cmp.Or(c.Schema, config.Schema)
+	if schema := c.SchemaConfig; schema != nil {
+		// Later options may append struct tags to the reader configuration.
+		config.SchemaConfig = DefaultSchemaConfig()
+		schema.ConfigureReader(config)
 	}
 }
 
@@ -929,7 +931,9 @@ func (c *SchemaConfig) ConfigureSchema(config *SchemaConfig) {
 }
 
 func (c *SchemaConfig) ConfigureReader(config *ReaderConfig) {
-	c.ConfigureSchema(config.SchemaConfig)
+	if c.StructTags != nil {
+		config.SchemaConfig.StructTags = slices.Clone(c.StructTags)
+	}
 }
 
 func (c *SchemaConfig) ConfigureWriter(config *WriterConfig) {
