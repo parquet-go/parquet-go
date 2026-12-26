@@ -550,6 +550,34 @@ func listSchemaStruct(value reflect.Value) bool {
 	return value.IsValid() && value.Kind() == reflect.Struct && value.NumField() == 1 && value.Field(0).Kind() == reflect.Slice
 }
 
+// mapSchemaEntries returns the entries of a struct that stands for a MAP: the
+// key_value or map field, which may be a slice or array of structs, maps or
+// interface values, or the only field of the struct if that is a slice of
+// structs. The struct may be held by a pointer or interface.
+func mapSchemaEntries(value reflect.Value) (entries reflect.Value, ok bool) {
+	for value.Kind() == reflect.Interface || value.Kind() == reflect.Pointer {
+		value = value.Elem()
+	}
+	if value.Kind() != reflect.Struct {
+		return reflect.Value{}, false
+	}
+	for _, name := range [...]string{"key_value", "map"} {
+		entries = groupFieldByName(value, name)
+		if entries.Kind() == reflect.Slice || entries.Kind() == reflect.Array {
+			return entries, true
+		}
+	}
+	if !listSchemaStruct(value) {
+		return reflect.Value{}, false
+	}
+	entries = value.Field(0)
+	entryType := entries.Type().Elem()
+	if entryType.Kind() == reflect.Pointer {
+		entryType = entryType.Elem()
+	}
+	return entries, entryType.Kind() == reflect.Struct
+}
+
 // makeKeyValueType returns a key-value struct type for use with actual map
 // key/value types. If the schema's synthetic value type is already convertible
 // to actualVal, keyValueElem is returned unchanged, except when the key is a
@@ -720,12 +748,35 @@ func jsonLeaf(node Node) bool {
 	return logicalTypeIs[*format.JsonType](node.Type().LogicalType())
 }
 
-// mapEntryNode is the node used to read and write one map entry.
+// mapEntryHasValidCollections reports whether the key or value contains a LIST
+// or MAP, and all of them have a supported shape.
+func mapEntryHasValidCollections(keyValue Node) bool {
+	valid := mapEntryHasCollection(keyValue)
+	forEachNodeOf("", keyValue, func(name string, n Node) {
+		if isList(n) {
+			_, _, ok := listLogicalElement(n, name)
+			valid = valid && ok
+		}
+		if isMap(n) {
+			_, _, ok := mapKeyValue(n)
+			valid = valid && ok
+		}
+	})
+	return valid
+}
+
+// mapEntryNode is the node used to write one map entry.
 func mapEntryNode(keyValue Node) Node {
 	if mapEntryKeepsSchema(keyValue) || nodeHasNull(fieldByName(keyValue, "key")) || nodeHasNull(fieldByName(keyValue, "value")) {
-		// A collection entry is rebuilt with schemaOf on the read path only
-		// when the key and value have no NULL leaf. schemaOf turns a NULL
-		// leaf's Go type, any, into an empty group and drops that column.
+		// schemaOf turns a NULL leaf's Go type, any, into an empty group and
+		// drops that column.
+		return Required(keyValue)
+	}
+	if mapEntryHasValidCollections(keyValue) {
+		// schemaOf turns a LIST or MAP into a plain group, and a slice or map
+		// written to that group is stored as null. Malformed collections still
+		// use it: building their writer panics, which would make the file
+		// unreadable.
 		return Required(keyValue)
 	}
 	return schemaOf(keyValue.GoType().Elem())
@@ -743,7 +794,15 @@ func deconstructFuncOfMap(columnIndex uint16, node Node) (uint16, deconstructFun
 		}
 	}
 	if keyOnly {
-		return deconstructFuncOfRepeated(columnIndex, fieldByName(keyValue, "key"))
+		nextColumnIndex, deconstructKeys := deconstructFuncOfRepeated(columnIndex, fieldByName(keyValue, "key"))
+		_, deconstructEntries := deconstructFuncOf(columnIndex, keyValue)
+		return nextColumnIndex, func(columns [][]Value, levels columnLevels, value reflect.Value) {
+			if entries, ok := mapSchemaEntries(value); ok {
+				deconstructEntries(columns, levels, entries)
+				return
+			}
+			deconstructKeys(columns, levels, value)
+		}
 	}
 	keyValueElem := keyValue.GoType().Elem()
 	// DATE and TIMESTAMP leaves report Go types int32 and int64, and a JSON
@@ -761,6 +820,16 @@ func deconstructFuncOfMap(columnIndex uint16, node Node) (uint16, deconstructFun
 				break
 			}
 			mapValue = mapValue.Elem()
+		}
+		if entries, ok := mapSchemaEntries(mapValue); ok && entries.Len() > 0 {
+			levels.repetitionDepth++
+			levels.definitionLevel++
+
+			for i := range entries.Len() {
+				deconstruct(columns, levels, entries.Index(i))
+				levels.repetitionLevel = levels.repetitionDepth
+			}
+			return
 		}
 		if !mapValue.IsValid() || mapValue.Kind() != reflect.Map || mapValue.Len() == 0 {
 			deconstruct(columns, levels, reflect.Value{})

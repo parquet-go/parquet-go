@@ -115,6 +115,11 @@ func writeJSONToMap(columns []ColumnBuffer, levels columnLevels, val *jsonlite.V
 }
 
 func writeJSONToRepeated(columns []ColumnBuffer, levels columnLevels, val *jsonlite.Value, elementWriter writeValueFunc) {
+	if val.Kind() == jsonlite.Null {
+		elementWriter(columns, levels, reflect.Value{})
+		return
+	}
+
 	if val.Kind() == jsonlite.Array {
 		if val.Len() == 0 {
 			elementWriter(columns, levels, reflect.Value{})

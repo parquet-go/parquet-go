@@ -557,21 +557,31 @@ func writeValueFuncOfList(columnIndex uint16, node Node) (uint16, writeValueFunc
 func writeValueFuncOfMap(columnIndex uint16, node Node) (uint16, writeValueFunc) {
 	keyValue, keyOnly := mapKeyValueOf(node)
 	if keyOnly {
-		return writeValueFuncOfRepeated(columnIndex, fieldByName(keyValue, "key"))
+		nextColumnIndex, writeKeys := writeValueFuncOfRepeated(columnIndex, fieldByName(keyValue, "key"))
+		_, writeEntries := writeValueFuncOf(columnIndex, keyValue)
+		return nextColumnIndex, func(columns []ColumnBuffer, levels columnLevels, value reflect.Value) {
+			if entries, ok := mapSchemaEntries(value); ok {
+				writeEntries(columns, levels, entries)
+				return
+			}
+			writeKeys(columns, levels, value)
+		}
 	}
 	keyValueType := keyValue.GoType()
 	keyValueElem := keyValueType.Elem()
 	// Same node as deconstruct. schemaOf drops DATE and TIMESTAMP, so a
 	// time.Time map value is written as Unix nanoseconds.
 	nextColumnIndex, writeValue := writeValueFuncOf(columnIndex, mapEntryNode(keyValue))
-	zeroKeyValue := reflect.Zero(keyValueElem)
+	// A map without entries is null in every column. A zero entry would not do:
+	// the Go type of a nested MAP is a struct, which is not a map value.
+	noEntry := reflect.Value{}
 
 	return nextColumnIndex, func(columns []ColumnBuffer, levels columnLevels, mapValue reflect.Value) {
 		// A map stored in an interface, or a pointer to a map stored there,
 		// has no Len until it is unwrapped. json.RawMessage is handled below.
 		mapValue = unwrapMapValue(mapValue)
 		if !mapValue.IsValid() {
-			writeValue(columns, levels, zeroKeyValue)
+			writeValue(columns, levels, noEntry)
 			return
 		}
 
@@ -581,19 +591,19 @@ func writeValueFuncOfMap(columnIndex uint16, node Node) (uint16, writeValueFunc)
 			if err != nil {
 				panic(fmt.Errorf("failed to parse JSON: %w", err))
 			}
-			writeJSONToMap(columns, levels, val, writeValue, zeroKeyValue, &jsonMapScratchPool)
+			writeJSONToMap(columns, levels, val, writeValue, noEntry, &jsonMapScratchPool)
 			return
 		case *jsonlite.Value:
-			writeJSONToMap(columns, levels, m, writeValue, zeroKeyValue, &jsonMapScratchPool)
+			writeJSONToMap(columns, levels, m, writeValue, noEntry, &jsonMapScratchPool)
 			return
 		case protoreflect.Map:
 			if m == nil {
-				writeValue(columns, levels, zeroKeyValue)
+				writeValue(columns, levels, noEntry)
 				return
 			}
 			n := m.Len()
 			if n == 0 {
-				writeValue(columns, levels, zeroKeyValue)
+				writeValue(columns, levels, noEntry)
 				return
 			}
 
@@ -624,11 +634,27 @@ func writeValueFuncOfMap(columnIndex uint16, node Node) (uint16, writeValueFunc)
 			return
 		}
 
+		if entries, ok := mapSchemaEntries(mapValue); ok {
+			if entries.Len() == 0 {
+				writeValue(columns, levels, noEntry)
+				return
+			}
+
+			levels.repetitionDepth++
+			levels.definitionLevel++
+
+			for i := range entries.Len() {
+				writeValue(columns, levels, entries.Index(i))
+				levels.repetitionLevel = levels.repetitionDepth
+			}
+			return
+		}
+
 		if mapValue.Kind() != reflect.Map {
 			panic(fmt.Sprintf("cannot write value of type %s to map column", mapValue.Type()))
 		}
 		if mapValue.IsNil() || mapValue.Len() == 0 {
-			writeValue(columns, levels, zeroKeyValue)
+			writeValue(columns, levels, noEntry)
 			return
 		}
 
