@@ -4,6 +4,12 @@ import (
 	"fmt"
 
 	"github.com/parquet-go/parquet-go/compress"
+	"github.com/parquet-go/parquet-go/compress/brotli"
+	"github.com/parquet-go/parquet-go/compress/gzip"
+	"github.com/parquet-go/parquet-go/compress/lz4"
+	"github.com/parquet-go/parquet-go/compress/snappy"
+	"github.com/parquet-go/parquet-go/compress/uncompressed"
+	"github.com/parquet-go/parquet-go/compress/zstd"
 )
 
 // decodeLimiter is implemented by this module's codecs. It is separate from
@@ -14,8 +20,10 @@ type decodeLimiter interface {
 }
 
 // decodeCodecLimit decompresses src without producing more than maxDecodedSize
-// bytes. Codecs that do not implement decodeLimiter still decode through
-// Codec.Decode, then the result is rejected if it exceeds the limit.
+// bytes. Built-in codecs use DecodeLimit so decompression stops before a large
+// allocation. Any other codec, including a wrapper that embeds a built-in codec
+// and overrides Decode, goes through Codec.Decode and is then rejected if the
+// result exceeds the limit.
 func decodeCodecLimit(codec compress.Codec, dst, src []byte, maxDecodedSize int) ([]byte, error) {
 	if maxDecodedSize < 0 {
 		return codec.Decode(dst, src)
@@ -24,7 +32,7 @@ func decodeCodecLimit(codec compress.Codec, dst, src []byte, maxDecodedSize int)
 		decoded []byte
 		err     error
 	)
-	if limiter, ok := codec.(decodeLimiter); ok {
+	if limiter, ok := builtinDecodeLimiter(codec); ok {
 		decoded, err = limiter.DecodeLimit(dst, src, maxDecodedSize)
 	} else {
 		decoded, err = codec.Decode(dst, src)
@@ -36,4 +44,21 @@ func decodeCodecLimit(codec compress.Codec, dst, src []byte, maxDecodedSize int)
 		return nil, fmt.Errorf("decompressed size %d exceeds limit of %d bytes", len(decoded), maxDecodedSize)
 	}
 	return decoded, nil
+}
+
+func builtinDecodeLimiter(codec compress.Codec) (decodeLimiter, bool) {
+	switch codec.(type) {
+	case *gzip.Codec,
+		*brotli.Codec,
+		*snappy.Codec,
+		*zstd.Codec,
+		*lz4.Codec,
+		*uncompressed.Codec,
+		*lz4ReadCodec, lz4ReadCodec,
+		*unsupported:
+		limiter, ok := codec.(decodeLimiter)
+		return limiter, ok
+	default:
+		return nil, false
+	}
 }

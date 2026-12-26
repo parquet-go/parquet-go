@@ -351,3 +351,42 @@ func TestNegativeUncompressedPageSizeRejectedOnFileRead(t *testing.T) {
 		t.Fatalf("got %v, want ErrCorrupted", err)
 	}
 }
+
+type decodeOverrideCodec struct {
+	compress.Codec
+	decodes int
+}
+
+func (c *decodeOverrideCodec) Decode(dst, src []byte) ([]byte, error) {
+	c.decodes++
+	return c.Codec.Decode(dst, src)
+}
+
+func TestDecodeCodecLimitUsesWrapperDecode(t *testing.T) {
+	plain := []byte("wrapper decode must run")
+	inner := new(gzip.Codec)
+	compressed, err := inner.Encode(nil, plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wrapper := &decodeOverrideCodec{Codec: inner}
+	got, err := decodeCodecLimit(wrapper, nil, compressed, len(plain))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wrapper.decodes != 1 {
+		t.Fatalf("wrapper Decode called %d times, want 1", wrapper.decodes)
+	}
+	if !bytes.Equal(got, plain) {
+		t.Fatal("decoded payload differs from the original")
+	}
+
+	wrapper.decodes = 0
+	if _, err := decodeCodecLimit(wrapper, nil, compressed, len(plain)-1); err == nil {
+		t.Fatal("expected wrapper output larger than the limit to be rejected")
+	}
+	if wrapper.decodes != 1 {
+		t.Fatalf("wrapper Decode called %d times on oversized output, want 1", wrapper.decodes)
+	}
+}
