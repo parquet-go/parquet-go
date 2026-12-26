@@ -464,6 +464,22 @@ func TestIssue178(t *testing.T) {
 	}
 }
 
+func TestReadFileWithStructTag(t *testing.T) {
+	type storedRow struct{ UserID int64 }
+	type row struct{ ID int64 }
+
+	path := filepath.Join(t.TempDir(), "rows.parquet")
+	if err := parquet.WriteFile(path, []storedRow{{UserID: 42}}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := parquet.ReadFile[row](path, parquet.StructTag(`parquet:"UserID"`, "ID"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertRowsEqual(t, []row{{ID: 42}}, got)
+}
+
 func TestReadFileGenericMultipleRowGroupsMultiplePages(t *testing.T) {
 	type MyRow struct {
 		ID    [16]byte `parquet:"id,delta,uuid"`

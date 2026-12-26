@@ -60,7 +60,7 @@ func ReadFile[T any](path string, options ...ReaderOption) (rows []T, err error)
 	if err != nil {
 		return nil, err
 	}
-	return Read[T](f, s.Size())
+	return Read[T](f, s.Size(), options...)
 }
 
 // Write writes the given list of rows to a parquet file written to w.
