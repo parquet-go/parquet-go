@@ -2,6 +2,7 @@ package parquet
 
 import (
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/parquet-go/parquet-go/encoding"
@@ -24,7 +25,7 @@ func (p *corruptPage) Data() encoding.Values    { return p.data }
 
 // TestVariantLeafReaderCorruptPage verifies that setPage rejects pages whose
 // decoded value count falls short of the definition levels, instead of
-// letting appendValue index past the decoded data.
+// letting appendValues index past the decoded data.
 func TestVariantLeafReaderCorruptPage(t *testing.T) {
 	defs := []byte{1, 1, 1, 1, 1, 1, 1, 1, 1, 1} // 10 non-null slots
 
@@ -51,5 +52,27 @@ func TestVariantLeafReaderCorruptPage(t *testing.T) {
 	l := &variantLeafReader{reader: &VariantReader{}, kind: Int32, maxDef: 1}
 	if err := l.setPage(&corruptPage{defs: defs, data: encoding.Int32Values(make([]int32, 10))}); err != nil {
 		t.Fatalf("setPage on valid page: %v", err)
+	}
+}
+
+func TestVariantLeafReaderRowBoundary(t *testing.T) {
+	page := func(reps []byte, values ...int32) Page {
+		base := Int32Type.NewPage(0, len(values), encoding.Int32Values(values))
+		return newRepeatedPage(base, 1, 1, reps, appendLevel(nil, 1, len(reps)))
+	}
+	pages := &testPages{pages: []Page{
+		page([]byte{0, 1}, 10, 11),
+		page([]byte{1, 0}, 12, 20),
+		page([]byte{0}), // missing value, detected on lookahead
+	}}
+	l := &variantLeafReader{reader: &VariantReader{}, kind: Int32, maxDef: 1, maxRep: 1, pages: pages, opened: true, pendingSeek: -1}
+	if err := l.readWindow(1); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(l.win.i32, []int32{10, 11, 12}) {
+		t.Fatalf("first row: %v", l.win.i32)
+	}
+	if err := l.readWindow(1); !errors.Is(err, ErrCorrupted) {
+		t.Fatalf("second read: %v, want ErrCorrupted", err)
 	}
 }

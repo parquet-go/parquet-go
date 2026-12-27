@@ -1011,6 +1011,48 @@ func TestVariantReaderDictionary(t *testing.T) {
 	}
 }
 
+// TestVariantReaderPrimitiveWindows checks that page and window boundaries
+// advance the dense vectors by the number of present values, not rows.
+func TestVariantReaderPrimitiveWindows(t *testing.T) {
+	values := make([]*variant.Value, 513)
+	want := make([]variant.Value, len(values))
+	wantPresent := make([]bool, len(values))
+	for i := range values {
+		if i%5 == 0 {
+			continue
+		}
+		x := i % 23
+		want[i] = variant.MakeObject([]variant.Field{
+			{Name: "b", Value: variant.Bool(x%2 == 0)},
+			{Name: "i", Value: variant.Int32(int32(x))},
+			{Name: "l", Value: variant.Int64(int64(x))},
+			{Name: "f", Value: variant.Float(float32(x) + 0.5)},
+			{Name: "d", Value: variant.Double(float64(x) + 0.25)},
+			{Name: "s", Value: variant.String(fmt.Sprint(x))},
+			{Name: "u", Value: variant.UUID(uuid.UUID{byte(x)})},
+		})
+		values[i] = &want[i]
+		wantPresent[i] = true
+	}
+	shred := parquet.Group{
+		"b": parquet.Leaf(parquet.BooleanType), "i": parquet.Int(32), "l": parquet.Int(64),
+		"f": parquet.Leaf(parquet.FloatType), "d": parquet.Leaf(parquet.DoubleType),
+		"s": parquet.String(), "u": parquet.UUID(),
+	}
+	for _, encoding := range []string{"plain", "dictionary"} {
+		t.Run(encoding, func(t *testing.T) {
+			if encoding == "dictionary" {
+				for name, node := range shred {
+					shred[name] = parquet.Encoded(node, &parquet.RLEDictionary)
+				}
+			}
+			data := buildVariantFile(t, shred, values, parquet.PageBufferSize(512))
+			got, present := readVariantColumnar(t, data, 137, "var")
+			assertVariantRows(t, got, present, want, wantPresent)
+		})
+	}
+}
+
 // BenchmarkVariantReaderScan measures scanning one shredded int64 path
 // ($.a) of a variant column, columnar cursors vs. the row-based read path.
 func BenchmarkVariantReaderScan(b *testing.B) {
