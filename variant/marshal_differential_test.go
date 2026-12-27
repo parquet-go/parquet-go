@@ -25,6 +25,7 @@ import (
 // iteration order makes dictionary ids nondeterministic on both paths, so
 // byte equality does not hold for them.
 func TestMarshalMatchesValueOf(t *testing.T) {
+	type namedMap map[string]any
 	type tagged struct {
 		A int32  `variant:"renamed"`
 		B string `json:"js,omitempty"`
@@ -103,6 +104,12 @@ func TestMarshalMatchesValueOf(t *testing.T) {
 		"map_nil":     {map[string]any(nil), Null()},
 		"map_empty":   {map[string]any{}, MakeObject(nil)},
 		"map_single":  {map[string]any{"k": int64(9)}, MakeObject([]Field{{Name: "k", Value: Int64(9)}})},
+		"repeated_name": {map[string]any{"k": map[string]any{"k": true}}, MakeObject([]Field{
+			{Name: "k", Value: MakeObject([]Field{{Name: "k", Value: Bool(true)}})},
+		})},
+		"named_map": {namedMap{"k": []string{"a", longString}}, MakeObject([]Field{
+			{Name: "k", Value: MakeArray([]Value{String("a"), String(longString)})},
+		})},
 		// Struct fields honor variant and json tags; "-" and unexported
 		// fields are dropped.
 		"struct": {tagged{A: 42, B: "b", C: []byte("dropped")}, MakeObject([]Field{
@@ -171,6 +178,7 @@ func TestMarshalMatchesValueOfErrors(t *testing.T) {
 	values := map[string]any{
 		"uint64_overflow":    uint64(1 << 63),
 		"uint_overflow_map":  map[string]any{"k": uint64(1 << 63)},
+		"typed_map_overflow": map[string]uint64{"k": 1 << 63},
 		"unsupported_type":   make(chan int),
 		"non_string_map_key": map[int]any{1: "v"},
 		"nested_unsupported": []any{[]any{complex(1, 2)}},
