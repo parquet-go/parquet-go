@@ -245,7 +245,9 @@ func openColumns(file *File, metadata *format.FileMetaData, columnIndexes []form
 // still use the file's codecs.
 func openColumnsWithCodecs(file *File, codecs []compress.Codec, metadata *format.FileMetaData, columnIndexes []format.ColumnIndex, offsetIndexes []format.OffsetIndex) (*Column, error) {
 	cl := columnLoader{codecs: codecs}
-	cl.reserve(metadata, columnIndexes, offsetIndexes)
+	if err := cl.reserve(metadata, columnIndexes, offsetIndexes); err != nil {
+		return nil, err
+	}
 
 	c, err := cl.open(file, metadata, columnIndexes, offsetIndexes, nil)
 	if err != nil {
@@ -338,10 +340,10 @@ type columnLoader struct {
 	paths []string
 }
 
-func (cl *columnLoader) reserve(metadata *format.FileMetaData, columnIndexes []format.ColumnIndex, offsetIndexes []format.OffsetIndex) {
+func (cl *columnLoader) reserve(metadata *format.FileMetaData, columnIndexes []format.ColumnIndex, offsetIndexes []format.OffsetIndex) error {
 	numColumns := len(metadata.Schema)
 	if numColumns == 0 {
-		return
+		return nil
 	}
 	// Walk the schema in its depth-first order to count leaves and to sum the
 	// path lengths: a node at depth d has a path of d+1 names, and remaining
@@ -353,9 +355,18 @@ func (cl *columnLoader) reserve(metadata *format.FileMetaData, columnIndexes []f
 	// keeps the common shallow schema on the stack, a deeper one grows to heap.
 	remaining := make([]int32, 0, 16)
 	for i := range metadata.Schema {
+		// remaining's length is the current depth, matching setLevels. A linear
+		// chain of depth D sums D*(D+1)/2 path segments, so rejecting here
+		// keeps a too-deep schema from allocating that quadratic slab.
+		if len(remaining) > MaxColumnDepth {
+			return fmt.Errorf("cannot represent parquet columns with more than %d nested levels: %s", MaxColumnDepth, metadata.Schema[i].Name)
+		}
 		pathSegments += len(remaining) + 1
 		if isLeafSchemaElement(&metadata.Schema[i]) {
 			numLeaves++
+			if numLeaves > MaxColumnIndex+1 {
+				return fmt.Errorf("cannot represent parquet rows with more than %d columns: %s", MaxColumnIndex, metadata.Schema[i].Name)
+			}
 		}
 		if n := metadata.Schema[i].NumChildren; n.Valid && n.V > 0 {
 			remaining = append(remaining, n.V)
@@ -371,6 +382,9 @@ func (cl *columnLoader) reserve(metadata *format.FileMetaData, columnIndexes []f
 		}
 	}
 	numRowGroups := len(metadata.RowGroups)
+	if numLeaves > 0 && numRowGroups > math.MaxInt/numLeaves {
+		return fmt.Errorf("cannot reserve column chunks for %d leaves across %d row groups", numLeaves, numRowGroups)
+	}
 
 	cl.columns = make([]Column, numColumns)
 	// Every column but the root is a child of exactly one group, and appears
@@ -388,6 +402,7 @@ func (cl *columnLoader) reserve(metadata *format.FileMetaData, columnIndexes []f
 			cl.offsetIndex = make([]*format.OffsetIndex, n)
 		}
 	}
+	return nil
 }
 
 // allocate cuts the first n elements off the front of the slab and returns them
