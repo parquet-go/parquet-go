@@ -116,7 +116,7 @@ func TestSnappyForgedDecodedLenRejectedBeforeAlloc(t *testing.T) {
 	codec := new(snappy.Codec)
 	var err error
 	alloc := allocatedBytes(func() {
-		_, err = codec.DecodeLimit(nil, src, 128)
+		_, err = decodeCodecLimit(codec, nil, src, 128)
 	})
 	if err == nil {
 		t.Fatal("expected forged snappy length to be rejected")
