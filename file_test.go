@@ -2060,3 +2060,113 @@ func BenchmarkOpenFile(b *testing.B) {
 		})
 	}
 }
+
+type bloomPrefetchReader struct {
+	*bytes.Reader
+	offsets             map[int64]bool
+	sections            [][2]int64
+	active, peak, calls atomic.Int32
+	release             chan struct{}
+	failAt              int64
+	err                 error
+}
+
+func (r *bloomPrefetchReader) SetBloomFilterSection(offset, length int64) {
+	r.sections = append(r.sections, [2]int64{offset, length})
+}
+
+func (r *bloomPrefetchReader) ReadAt(p []byte, off int64) (int, error) {
+	if r.offsets[off] {
+		n := r.active.Add(1)
+		defer r.active.Add(-1)
+		for old := r.peak.Load(); n > old; old = r.peak.Load() {
+			if r.peak.CompareAndSwap(old, n) {
+				break
+			}
+		}
+		if r.calls.Add(1) == 4 && r.release != nil {
+			close(r.release)
+		}
+		if r.release != nil {
+			select {
+			case <-r.release:
+			case <-time.After(5 * time.Second):
+				return 0, errors.New("bloom reads did not overlap")
+			}
+		}
+		if off == r.failAt {
+			return 0, r.err
+		}
+	}
+	return r.Reader.ReadAt(p, off)
+}
+
+func TestOpenFileAsyncBloomPrefetch(t *testing.T) {
+	type row struct{ A, B int64 }
+	var buf bytes.Buffer
+	if err := parquet.Write(&buf, make([]row, 5), parquet.MaxRowsPerRowGroup(1), parquet.BloomFilters(parquet.SplitBlockFilter(10, "A"), parquet.SplitBlockFilter(10, "B"))); err != nil {
+		t.Fatal(err)
+	}
+	size := int64(buf.Len())
+	offsets := make(map[int64]bool)
+	newReader := func() *bloomPrefetchReader {
+		return &bloomPrefetchReader{Reader: bytes.NewReader(buf.Bytes()), offsets: offsets}
+	}
+	baseline := newReader()
+	if _, err := parquet.OpenFile(baseline, size); err != nil {
+		t.Fatal(err)
+	}
+	for _, section := range baseline.sections {
+		offsets[section[0]] = true
+	}
+	if len(offsets) != 10 {
+		t.Fatalf("got %d filters, want 10", len(offsets))
+	}
+	for _, tc := range []struct {
+		name     string
+		mode     parquet.ReadMode
+		prefetch bool
+		peak     int32
+	}{
+		{"sync", parquet.ReadModeSync, true, 1},
+		{"headers", parquet.ReadModeAsync, false, 1},
+		{"async", parquet.ReadModeAsync, true, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newReader()
+			// Hold the first reads until all four are in flight.
+			if tc.peak > 1 {
+				r.release = make(chan struct{})
+			}
+			f, err := parquet.OpenFile(r, size, parquet.FileReadMode(tc.mode), parquet.PrefetchBloomFilters(tc.prefetch))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(r.sections, baseline.sections) {
+				t.Fatalf("sections %v, want %v", r.sections, baseline.sections)
+			}
+			if got := r.peak.Load(); got != tc.peak {
+				t.Fatalf("peak %d, want %d", got, tc.peak)
+			}
+			if tc.prefetch {
+				for _, g := range f.RowGroups() {
+					for _, c := range g.ColumnChunks() {
+						if hit, err := c.BloomFilter().Check(parquet.Int64Value(0)); err != nil || !hit {
+							t.Fatalf("check = %v, %v", hit, err)
+						}
+					}
+				}
+			}
+			if got := r.calls.Load(); got != 10 {
+				t.Fatalf("got %d reads, want 10", got)
+			}
+		})
+	}
+	r := newReader()
+	r.err = errors.New("read failed")
+	r.failAt = baseline.sections[5][0]
+	_, err := parquet.OpenFile(r, size, parquet.FileReadMode(parquet.ReadModeAsync), parquet.PrefetchBloomFilters(true))
+	if !errors.Is(err, r.err) || r.active.Load() != 0 || !slices.Equal(r.sections, baseline.sections[:5]) {
+		t.Fatalf("error %v, active %d, sections %v", err, r.active.Load(), r.sections)
+	}
+}

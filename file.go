@@ -268,79 +268,140 @@ func OpenFile(r io.ReaderAt, size int64, options ...FileOption) (*File, error) {
 	f.rowGroups = makeRowGroups(rowGroups)
 
 	if !c.SkipBloomFilters {
-		section := io.NewSectionReader(f.reader, 0, size)
-		rbuf, rbufpool := getBufioReader(section, c.ReadBufferSize)
-		defer putBufioReader(rbuf, rbufpool)
-
-		header := format.BloomFilterHeader{}
-		compact := thrift.CompactProtocol{}
-		decoder := thrift.NewDecoder(compact.NewReader(rbuf))
-
-		for i := range rowGroups {
-			g := &rowGroups[i]
-
-			for j := range g.columns {
-				cc := g.columns[j].(*FileColumnChunk)
-
-				if offset := cc.chunk.MetaData.BloomFilterOffset; offset > 0 {
-					// Encrypted columns cannot be decoded here because the bloom
-					// filter bytes on disk are AES-GCM envelopes, not plain
-					// thrift.  Defer loading to the lazy readBloomFilter path.
-					if cc.decryptionKey != nil || cc.missingKey {
-						continue
-					}
-
-					// Seek only fails when the target is before the section base.
-					// This section starts at byte 0 and the offset is positive.
-					_, _ = section.Seek(offset, io.SeekStart)
-					rbuf.Reset(section)
-
-					header = format.BloomFilterHeader{}
-					if err := decoder.Decode(&header); err != nil {
-						return nil, fmt.Errorf("decoding bloom filter header: %w", err)
-					}
-
-					offset, _ = section.Seek(0, io.SeekCurrent)
-					offset -= int64(rbuf.Buffered())
-
-					if cast, ok := r.(interface{ SetBloomFilterSection(offset, length int64) }); ok {
-						bloomFilterOffset := cc.chunk.MetaData.BloomFilterOffset
-						bloomFilterLength := (offset - bloomFilterOffset) + int64(header.NumBytes)
-						cast.SetBloomFilterSection(bloomFilterOffset, bloomFilterLength)
-					}
-
-					if c.PrefetchBloomFilters {
-						// NumBytes is an int32 from the bloom header. Check it
-						// against the bytes still in the file before make.
-						n, err := allocFileRange(offset, size, int64(header.NumBytes), "bloom filter")
-						if err != nil {
-							return nil, fmt.Errorf("reading bloom filter: %w", err)
-						}
-						bloomData := make([]byte, n)
-						if _, err := io.ReadFull(rbuf, bloomData); err != nil {
-							return nil, fmt.Errorf("reading bloom filter data: %w", err)
-						}
-						// Create bloom filter using in-memory data.
-						bf, err := newBloomFilter(bytes.NewReader(bloomData), 0, int64(len(bloomData)), &header, f.compressionCodecs())
-						if err != nil {
-							return nil, fmt.Errorf("reading bloom filter: %w", err)
-						}
-						cc.bloomFilter.Store(bf)
-					} else {
-						bf, err := newBloomFilter(f, offset, size, &header, f.compressionCodecs())
-						if err != nil {
-							return nil, fmt.Errorf("reading bloom filter: %w", err)
-						}
-						cc.bloomFilter.Store(bf)
-					}
-				}
-			}
+		if err := f.openBloomFilters(r, rowGroups); err != nil {
+			return nil, err
 		}
 	}
 
 	sortKeyValueMetadata(f.metadata.KeyValueMetadata)
 	f.reader = r // restore in case an optimistic reader was used
 	return f, nil
+}
+
+// bloomFilterRead owns the decoder and buffered reader for one position in
+// a batch. Reuse both across row groups, even when there is only one reader.
+type bloomFilterRead struct {
+	section            *io.SectionReader
+	buf                *bufio.Reader
+	decoder            *thrift.Decoder
+	column             *FileColumnChunk
+	header             format.BloomFilterHeader
+	offset             int64
+	data               []byte
+	headerErr, dataErr error
+}
+
+func (b *bloomFilterRead) readHeader() error {
+	start := b.column.chunk.MetaData.BloomFilterOffset
+	_, _ = b.section.Seek(start, io.SeekStart)
+	b.buf.Reset(b.section)
+	b.header = format.BloomFilterHeader{}
+	if err := b.decoder.Decode(&b.header); err != nil {
+		return fmt.Errorf("decoding bloom filter header: %w", err)
+	}
+	pos, _ := b.section.Seek(0, io.SeekCurrent)
+	b.offset = pos - int64(b.buf.Buffered())
+	return nil
+}
+
+func (b *bloomFilterRead) readData() error {
+	n, err := allocFileRange(b.offset, b.section.Size(), int64(b.header.NumBytes), "bloom filter")
+	if err != nil {
+		return fmt.Errorf("reading bloom filter: %w", err)
+	}
+	b.data = make([]byte, n)
+	if _, err := io.ReadFull(b.buf, b.data); err != nil {
+		return fmt.Errorf("reading bloom filter data: %w", err)
+	}
+	return nil
+}
+
+func (f *File) openBloomFilters(r io.ReaderAt, groups []FileRowGroup) error {
+	const maxReads = 4
+	var batch [maxReads]*bloomFilterRead
+	width := 1
+	if f.config.PrefetchBloomFilters && f.config.ReadMode == ReadModeAsync {
+		// No underlying reads to overlap if the entire file is buffered.
+		if opt, ok := f.reader.(*optimisticFileReaderAt); !ok || opt.offset != 0 {
+			width = maxReads
+		}
+	}
+	hook, _ := r.(interface{ SetBloomFilterSection(offset, length int64) })
+	flush := func(reads []*bloomFilterRead) error {
+		// Only overlap I/O. Join the entire batch before invoking hooks, picking
+		// the first error in file order, or returning the buffers to their pool.
+		if len(reads) > 1 {
+			var wg sync.WaitGroup
+			for _, b := range reads {
+				wg.Go(func() {
+					b.headerErr = b.readHeader()
+					if b.headerErr == nil {
+						b.dataErr = b.readData()
+					}
+				})
+			}
+			wg.Wait()
+		}
+		for _, b := range reads {
+			if len(reads) == 1 {
+				b.headerErr = b.readHeader()
+			}
+			if b.headerErr != nil {
+				return b.headerErr
+			}
+			if hook != nil {
+				start := b.column.chunk.MetaData.BloomFilterOffset
+				hook.SetBloomFilterSection(start, b.offset-start+int64(b.header.NumBytes))
+			}
+			var source io.ReaderAt = f
+			offset, size := b.offset, f.size
+			if f.config.PrefetchBloomFilters {
+				if len(reads) == 1 {
+					b.dataErr = b.readData()
+				}
+				if b.dataErr != nil {
+					return b.dataErr
+				}
+				source, offset, size = bytes.NewReader(b.data), 0, int64(len(b.data))
+			}
+			bf, err := newBloomFilter(source, offset, size, &b.header, f.compressionCodecs())
+			if err != nil {
+				return fmt.Errorf("reading bloom filter: %w", err)
+			}
+			b.column.bloomFilter.Store(bf)
+		}
+		return nil
+	}
+	n := 0
+	for i := range groups {
+		for _, c := range groups[i].columns {
+			cc := c.(*FileColumnChunk)
+			// Encrypted filters are handled by the lazy readBloomFilter path.
+			if cc.chunk.MetaData.BloomFilterOffset <= 0 || cc.decryptionKey != nil || cc.missingKey {
+				continue
+			}
+			b := batch[n]
+			if b == nil {
+				b = new(bloomFilterRead)
+				batch[n] = b
+				b.section = io.NewSectionReader(f.reader, 0, f.size)
+				buf, pool := getBufioReader(b.section, f.config.ReadBufferSize)
+				defer putBufioReader(buf, pool)
+				b.buf = buf
+				compact := thrift.CompactProtocol{}
+				b.decoder = thrift.NewDecoder(compact.NewReader(buf))
+			}
+			b.column = cc
+			n++
+			if n == width {
+				if err := flush(batch[:n]); err != nil {
+					return err
+				}
+				n = 0
+			}
+		}
+	}
+	return flush(batch[:n])
 }
 
 const maxPageIndexGap = 1 << 20
