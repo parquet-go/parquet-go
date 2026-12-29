@@ -14,8 +14,18 @@ import (
 	"github.com/parquet-go/parquet-go/compress/uncompressed"
 	"github.com/parquet-go/parquet-go/compress/zstd"
 	"github.com/parquet-go/parquet-go/format"
+	"github.com/parquet-go/parquet-go/internal/decodelimit"
 	pierrec "github.com/pierrec/lz4/v4"
 )
+
+func init() {
+	decodelimit.Register(lz4ReadCodec{}, func(codec compress.Codec, dst, src []byte, maxDecodedSize int) ([]byte, error) {
+		return codec.(lz4ReadCodec).decodeLimit(dst, src, maxDecodedSize)
+	})
+	decodelimit.Register((*lz4ReadCodec)(nil), func(codec compress.Codec, dst, src []byte, maxDecodedSize int) ([]byte, error) {
+		return codec.(*lz4ReadCodec).decodeLimit(dst, src, maxDecodedSize)
+	})
+}
 
 var (
 	// Uncompressed is a parquet compression codec representing uncompressed
@@ -121,10 +131,6 @@ func (u *unsupported) Decode(dst, src []byte) ([]byte, error) {
 	return dst[:0], u.error()
 }
 
-func (u *unsupported) DecodeLimit(dst, src []byte, maxDecodedSize int) ([]byte, error) {
-	return u.Decode(dst, src)
-}
-
 func (u *unsupported) error() error {
 	return fmt.Errorf("unsupported compression codec: %s", u.codec)
 }
@@ -159,7 +165,7 @@ func (lz4ReadCodec) Decode(dst, src []byte) ([]byte, error) {
 	return Lz4Raw.Decode(dst, src)
 }
 
-func (lz4ReadCodec) DecodeLimit(dst, src []byte, maxDecodedSize int) ([]byte, error) {
+func (lz4ReadCodec) decodeLimit(dst, src []byte, maxDecodedSize int) ([]byte, error) {
 	if maxDecodedSize < 0 {
 		return lz4ReadCodec{}.Decode(dst, src)
 	}
@@ -174,7 +180,7 @@ func (lz4ReadCodec) DecodeLimit(dst, src []byte, maxDecodedSize int) ([]byte, er
 		}
 		return out, nil
 	}
-	return Lz4Raw.DecodeLimit(dst, src, maxDecodedSize)
+	return decodelimit.Decode(&Lz4Raw, dst, src, maxDecodedSize)
 }
 
 // decodeHadoopLz4 decodes src as a stream of the Hadoop compression library:

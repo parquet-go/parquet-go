@@ -6,8 +6,16 @@ package uncompressed
 import (
 	"fmt"
 
+	"github.com/parquet-go/parquet-go/compress"
 	"github.com/parquet-go/parquet-go/format"
+	"github.com/parquet-go/parquet-go/internal/decodelimit"
 )
+
+func init() {
+	decodelimit.Register((*Codec)(nil), func(codec compress.Codec, dst, src []byte, maxDecodedSize int) ([]byte, error) {
+		return codec.(*Codec).decodeLimit(dst, src, maxDecodedSize)
+	})
+}
 
 type Codec struct {
 }
@@ -28,7 +36,7 @@ func (c *Codec) Decode(dst, src []byte) ([]byte, error) {
 	return append(dst[:0], src...), nil
 }
 
-func (c *Codec) DecodeLimit(dst, src []byte, maxDecodedSize int) ([]byte, error) {
+func (c *Codec) decodeLimit(dst, src []byte, maxDecodedSize int) ([]byte, error) {
 	if maxDecodedSize < 0 {
 		return c.Decode(dst, src)
 	}
