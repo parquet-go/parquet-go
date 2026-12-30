@@ -127,6 +127,9 @@ func encodeMiniBlockInt64x1bitAVX2(dst *byte, src *[miniBlockSize]int64)
 func encodeMiniBlockInt64x2bitsAVX2(dst *byte, src *[miniBlockSize]int64)
 
 //go:noescape
+func encodeMiniBlockInt64x3to63bitsAVX2(dst *byte, src *[miniBlockSize]int64, bitWidth uint)
+
+//go:noescape
 func encodeMiniBlockInt64x64bitsAVX2(dst *byte, src *[miniBlockSize]int64)
 
 func encodeMiniBlockInt64(dst []byte, src *[miniBlockSize]int64, bitWidth uint) {
@@ -142,7 +145,7 @@ func encodeMiniBlockInt64AVX2(dst *byte, src *[miniBlockSize]int64, bitWidth uin
 	case bitWidth == 64:
 		encodeMiniBlockInt64x64bitsAVX2(dst, src)
 	default:
-		encodeMiniBlockInt64Default(dst, src, bitWidth)
+		encodeMiniBlockInt64x3to63bitsAVX2(dst, src, bitWidth)
 	}
 }
 

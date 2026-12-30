@@ -297,6 +297,9 @@ func testEncodeMiniBlockInt64(t *testing.T, f func([]byte, *[miniBlockSize]int64
 			src := [miniBlockSize]int64{}
 			for i := range src {
 				src[i] = int64(i) & int64((1<<bitWidth)-1)
+				if bitWidth > 5 && i%3 != 0 {
+					src[i] |= 1 << (bitWidth - 1) // exercise carries across word boundaries
+				}
 			}
 
 			want := [8*miniBlockSize + 64]byte{}
