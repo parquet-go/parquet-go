@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"reflect"
 	"slices"
 
 	"github.com/parquet-go/parquet-go/encoding"
@@ -252,6 +253,13 @@ func rowGroupRangeOfSortedColumns(rg RowGroup, schema *Schema, sorting []Sorting
 		}
 
 		leaf, _ := schema.Lookup(sortingColumnPath...)
+		leafType := leaf.Node.Type()
+		sourceType, ok := sortingTypeBeforeConversion(rg, sortingColumnPath, leafType)
+		converted := !ok || !sameValueOrder(sourceType, leafType)
+		if converted && (!ok || !holdsNumericType(leafType, sourceType)) {
+			// The conversion may not preserve the order of the bounds.
+			return nil, nil, fmt.Errorf("converted page bounds for sorting column %s", sortingColumnPath)
+		}
 		if leaf.MaxDefinitionLevel > 0 {
 			// Non-null page bounds cannot enclose nulls; absent counts are unknown.
 			knownNullCounts := false
@@ -332,6 +340,16 @@ func rowGroupRangeOfSortedColumns(rg RowGroup, schema *Schema, sorting []Sorting
 			}
 		}
 
+		// The column index holds the values from before the conversion.
+		if converted {
+			if firstValue, err = leafType.ConvertValue(firstValue, sourceType); err != nil {
+				return nil, nil, err
+			}
+			if lastValue, err = leafType.ConvertValue(lastValue, sourceType); err != nil {
+				return nil, nil, err
+			}
+		}
+
 		// Set the min/max values with proper levels
 		minValues[sortingColumnIndex] = firstValue.Level(0, 1, sortingColumnIndex)
 		maxValues[sortingColumnIndex] = lastValue.Level(0, 1, sortingColumnIndex)
@@ -340,6 +358,60 @@ func rowGroupRangeOfSortedColumns(rg RowGroup, schema *Schema, sorting []Sorting
 	minRow = Row(minValues)
 	maxRow = Row(maxValues)
 	return
+}
+
+// sortingTypeBeforeConversion returns the type of the values which the chunk of
+// the column at path holds, or leafType if the row group does not convert them.
+// It returns false for a merged row group whose chunks hold different types.
+func sortingTypeBeforeConversion(rg RowGroup, path columnPath, leafType Type) (Type, bool) {
+	var merged []RowGroup
+	switch g := rg.(type) {
+	case *convertedRowGroup:
+		if leaf, ok := g.rowGroup.Schema().Lookup(path...); ok {
+			leafType = leaf.Node.Type()
+		}
+		return sortingTypeBeforeConversion(g.rowGroup, path, leafType)
+	case *rowRangeRowGroup:
+		return sortingTypeBeforeConversion(g.base, path, leafType)
+	case *dedupRowGroup:
+		return sortingTypeBeforeConversion(g.RowGroup, path, leafType)
+	case *multiRowGroup:
+		merged = g.rowGroups
+	case *mergedRowGroup:
+		merged = g.rowGroups
+	case *sortedSegmentRowGroup:
+		merged = g.rowGroups
+	}
+	for _, rowGroup := range merged {
+		if t, ok := sortingTypeBeforeConversion(rowGroup, path, leafType); !ok || !sameValueOrder(t, leafType) {
+			return nil, false
+		}
+	}
+	return leafType, true
+}
+
+// sameValueOrder returns true if values of types a and b have the same
+// representation and sort order, such as STRING and plain BYTE_ARRAY.
+func sameValueOrder(a, b Type) bool {
+	if EqualTypes(a, b) {
+		return true
+	}
+	if t, ok := logicalTypeOf[*format.TimestampType](a.LogicalType()); ok {
+		u, ok := logicalTypeOf[*format.TimestampType](b.LogicalType())
+		return ok && reflect.DeepEqual(t.Unit, u.Unit)
+	}
+	return hasByteStringOrder(a) && hasByteStringOrder(b)
+}
+
+func hasByteStringOrder(t Type) bool {
+	if t.Kind() != ByteArray {
+		return false
+	}
+	switch logicalTypeValueOf(t.LogicalType()).(type) {
+	case nil, *format.StringType, *format.EnumType, *format.JsonType, *format.BsonType:
+		return true
+	}
+	return false
 }
 
 // compareValues compares two parquet values, taking into account the descending flag
@@ -1107,6 +1179,7 @@ var (
 // - keeps last compression that is not nil
 // - keeps last non-plain encoding that is not nil
 // - keeps last non-zero field id
+// - keeps the numeric type that holds every value of the other, if there is one
 // - union of all columns for group nodes
 // - retains the most permissive repetition (required < optional < repeated)
 func MergeNodes(nodes ...Node) Node {
@@ -1140,7 +1213,7 @@ func mergeTwoNodes(a, b Node) Node {
 		// This ensures that logical types like JSON are preserved when merging
 		// a typed node (from an authoritative schema) with a plain node (from
 		// reflection-based schema generation).
-		merged = Leaf(selectLogicalType(b.Type(), a.Type()))
+		merged = Leaf(selectLeafType(b.Type(), a.Type()))
 
 		// Apply compression (keep last non-nil)
 		compression1 := a.Compression()
@@ -1234,6 +1307,64 @@ func nullable(n Node) Node {
 		return Optional(n)
 	}
 	return n
+}
+
+// selectLeafType returns the type of a leaf merged from columns of types t1 and
+// t2. Converting to the narrower of two numeric types would change the values
+// it cannot hold, so the wider one wins; otherwise t1 is preferred.
+func selectLeafType(t1, t2 Type) Type {
+	switch wide1, wide2 := holdsNumericType(t1, t2), holdsNumericType(t2, t1); {
+	case wide1 && !wide2:
+		return t1
+	case wide2 && !wide1:
+		return t2
+	}
+	return selectLogicalType(t1, t2)
+}
+
+// holdsNumericType returns true if both types are plain numbers and wide holds
+// every value of narrow. Converting narrow to wide then preserves the order.
+func holdsNumericType(wide, narrow Type) bool {
+	w, ok1 := numericRangeOf(wide)
+	n, ok2 := numericRangeOf(narrow)
+	return ok1 && ok2 && w.contains(n)
+}
+
+// numericRange describes the numbers a type represents exactly: every value of
+// intBits bits, and floating-point values of floatBits bits when not zero.
+type numericRange struct {
+	intBits   int
+	unsigned  bool
+	floatBits int
+}
+
+func (r numericRange) contains(other numericRange) bool {
+	switch {
+	case r.floatBits < other.floatBits:
+		return false
+	case r.unsigned == other.unsigned:
+		return r.intBits >= other.intBits
+	default:
+		return !r.unsigned && r.intBits > other.intBits
+	}
+}
+
+// numericRangeOf returns false for types which are not plain numbers, such as
+// decimals and timestamps.
+func numericRangeOf(t Type) (numericRange, bool) {
+	switch kind := t.Kind(); kind {
+	case Float:
+		// 24 bits of significand and a sign.
+		return numericRange{intBits: 25, floatBits: 32}, true
+	case Double:
+		return numericRange{intBits: 54, floatBits: 64}, true
+	case Int32, Int64:
+		// Int32Type and Int64Type report an integer annotation too.
+		if i, ok := logicalTypeValueOf(t.LogicalType()).(*format.IntType); ok {
+			return numericRange{intBits: int(i.BitWidth), unsigned: isUnsignedInteger(t, kind)}, true
+		}
+	}
+	return numericRange{}, false
 }
 
 func selectLogicalType(t1, t2 Type) Type {
