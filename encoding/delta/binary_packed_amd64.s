@@ -827,6 +827,94 @@ TEXT ·encodeMiniBlockInt64x2bitsAVX2(SB), NOSPLIT, $0-16
     VZEROUPPER
     RET
 
+// Transpose four groups of eight values so each lane packs one group.
+// Pair adjacent groups, then combine the two halves of each column.
+#define transpose4(off, a, b, c, d) \
+    VMOVDQU off(BX), Y8              \
+    VMOVDQU off+64(BX), Y9           \
+    VMOVDQU off+128(BX), Y10         \
+    VMOVDQU off+192(BX), Y11         \
+    VPUNPCKLQDQ Y9, Y8, Y12          \
+    VPUNPCKHQDQ Y9, Y8, Y13          \
+    VPUNPCKLQDQ Y11, Y10, Y14        \
+    VPUNPCKHQDQ Y11, Y10, Y15        \
+    VPERM2I128 $0x20, Y14, Y12, a    \
+    VPERM2I128 $0x20, Y15, Y13, b    \
+    VPERM2I128 $0x31, Y14, Y12, c    \
+    VPERM2I128 $0x31, Y15, Y13, d
+
+// The streams start bitWidth bytes apart (8 values per group).
+#define store4words() \
+    VMOVQ X0, (AX)                 \
+    VPEXTRQ $1, X0, (AX)(CX*1)    \
+    VEXTRACTI128 $1, Y0, X10      \
+    VMOVQ X10, (AX)(CX*2)         \
+    VPEXTRQ $1, X10, (AX)(DX*1)
+
+// SI bits of Y0 are occupied. Flush complete words and carry the
+// remaining bits of the new value into the next word.
+#define append4values(values, next) \
+    VMOVQ SI, X8                   \
+    VPSLLQ X8, values, Y9          \
+    VPOR Y9, Y0, Y0                \
+    ADDQ CX, SI                    \
+    CMPQ SI, $64                   \
+    JB next                        \
+    store4words()                  \
+    VMOVDQA Y0, Y11                \
+    ADDQ $8, AX                    \
+    SUBQ $64, SI                   \
+    VPSUBQ X8, X12, X8             \
+    VPSRLQ X8, values, Y0
+
+// func encodeMiniBlockInt64x3to63bitsAVX2(dst *byte, src *[miniBlockSize]int64, bitWidth uint)
+TEXT ·encodeMiniBlockInt64x3to63bitsAVX2(SB), NOSPLIT, $0-24
+    MOVQ dst+0(FP), AX
+    MOVQ src+8(FP), BX
+    MOVQ bitWidth+16(FP), CX
+    LEAQ (CX)(CX*2), DX
+
+    // Yi receives src[i], src[i+8], src[i+16], src[i+24]. All values
+    // fit in CX bits, as determined by blockBitWidthsInt64AVX2.
+    transpose4(0, Y0, Y1, Y2, Y3)
+    transpose4(32, Y4, Y5, Y6, Y7)
+    VMOVQ sixtyfour<>(SB), X12
+    MOVQ CX, SI
+    append4values(Y1, second)
+second:
+    append4values(Y2, third)
+third:
+    append4values(Y3, fourth)
+fourth:
+    append4values(Y4, fifth)
+fifth:
+    append4values(Y5, sixth)
+sixth:
+    append4values(Y6, seventh)
+seventh:
+    append4values(Y7, last)
+last:
+    TESTQ SI, SI
+    JE done
+    // For short streams the stores overlap in order, using at most 5
+    // bytes of the padding reserved by encodeInt64AVX2. Otherwise end
+    // exactly at the stream boundary by including the preceding word's
+    // high bytes in the last store.
+    CMPQ CX, $8
+    JB store
+    VMOVQ SI, X8
+    VPSRLQ X8, Y11, Y11
+    VPSUBQ X8, X12, X8
+    VPSLLQ X8, Y0, Y0
+    VPOR Y11, Y0, Y0
+    MOVQ dst+0(FP), AX
+    LEAQ -8(AX)(CX*1), AX
+store:
+    store4words()
+done:
+    VZEROUPPER
+    RET
+
 // func encodeMiniBlockInt64x64bitsAVX2(dst *byte, src *[miniBlockSize]int64)
 TEXT ·encodeMiniBlockInt64x64bitsAVX2(SB), NOSPLIT, $0-16
     MOVQ dst+0(FP), AX
