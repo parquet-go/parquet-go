@@ -118,6 +118,9 @@ func testEncodeMiniBlockInt32(t *testing.T, f func([]byte, *[miniBlockSize]int32
 			src := [miniBlockSize]int32{}
 			for i := range src {
 				src[i] = int32(i) & int32((1<<bitWidth)-1)
+				if bitWidth > 5 && i%3 != 0 {
+					src[i] |= 1 << (bitWidth - 1) // exercise carries across word boundaries
+				}
 			}
 
 			want := [4*miniBlockSize + 32]byte{}

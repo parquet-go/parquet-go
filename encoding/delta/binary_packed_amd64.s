@@ -829,11 +829,11 @@ TEXT ·encodeMiniBlockInt64x2bitsAVX2(SB), NOSPLIT, $0-16
 
 // Transpose four groups of eight values so each lane packs one group.
 // Pair adjacent groups, then combine the two halves of each column.
-#define transpose4(off, a, b, c, d) \
+#define transpose4(off, stride, a, b, c, d) \
     VMOVDQU off(BX), Y8              \
-    VMOVDQU off+64(BX), Y9           \
-    VMOVDQU off+128(BX), Y10         \
-    VMOVDQU off+192(BX), Y11         \
+    VMOVDQU off+stride(BX), Y9       \
+    VMOVDQU off+2*stride(BX), Y10    \
+    VMOVDQU off+3*stride(BX), Y11    \
     VPUNPCKLQDQ Y9, Y8, Y12          \
     VPUNPCKHQDQ Y9, Y8, Y13          \
     VPUNPCKLQDQ Y11, Y10, Y14        \
@@ -853,11 +853,11 @@ TEXT ·encodeMiniBlockInt64x2bitsAVX2(SB), NOSPLIT, $0-16
 
 // SI bits of Y0 are occupied. Flush complete words and carry the
 // remaining bits of the new value into the next word.
-#define append4values(values, next) \
+#define append4values(values, width, next) \
     VMOVQ SI, X8                   \
     VPSLLQ X8, values, Y9          \
     VPOR Y9, Y0, Y0                \
-    ADDQ CX, SI                    \
+    ADDQ width, SI                 \
     CMPQ SI, $64                   \
     JB next                        \
     store4words()                  \
@@ -866,6 +866,61 @@ TEXT ·encodeMiniBlockInt64x2bitsAVX2(SB), NOSPLIT, $0-16
     SUBQ $64, SI                   \
     VPSUBQ X8, X12, X8             \
     VPSRLQ X8, values, Y0
+
+// Include high bytes from the previous word so the last store ends
+// exactly at the stream boundary. SI is the number of bits left.
+#define alignLastWord() \
+    VMOVQ SI, X8                   \
+    VPSRLQ X8, Y11, Y11            \
+    VPSUBQ X8, X12, X8             \
+    VPSLLQ X8, Y0, Y0              \
+    VPOR Y11, Y0, Y0               \
+    MOVQ dst+0(FP), AX             \
+    LEAQ -8(AX)(CX*1), AX
+
+// Close the gap between the two width-fitting int32s in each qword.
+// X4 holds 32-bitWidth and Y5 is zero.
+#define packPairs(values) \
+    VPBLENDD $0xAA, Y5, values, Y6 \
+    VPBLENDD $0x55, Y5, values, Y7 \
+    VPSRLQ X4, Y7, Y7              \
+    VPOR Y6, Y7, values
+
+// func encodeMiniBlockInt32x17to31bitsAVX2(dst *byte, src *[miniBlockSize]int32, bitWidth uint)
+TEXT ·encodeMiniBlockInt32x17to31bitsAVX2(SB), NOSPLIT, $0-24
+    MOVQ dst+0(FP), AX
+    MOVQ src+8(FP), BX
+    MOVQ bitWidth+16(FP), CX
+    LEAQ (CX)(CX*2), DX
+
+    // Pack four groups of eight, one group per lane. Each pair takes
+    // 2*bitWidth bits but the streams are still bitWidth bytes apart.
+    transpose4(0, 32, Y0, Y1, Y2, Y3)
+    MOVQ $32, SI
+    SUBQ CX, SI
+    VMOVQ SI, X4
+    VPXOR Y5, Y5, Y5
+    packPairs(Y0)
+    packPairs(Y1)
+    packPairs(Y2)
+    packPairs(Y3)
+
+    VMOVQ sixtyfour<>(SB), X12
+    LEAQ (CX)(CX*1), DI
+    MOVQ DI, SI
+    append4values(Y1, DI, second)
+second:
+    append4values(Y2, DI, third)
+third:
+    append4values(Y3, DI, last)
+last:
+    TESTQ SI, SI
+    JE done
+    alignLastWord()
+    store4words()
+done:
+    VZEROUPPER
+    RET
 
 // func encodeMiniBlockInt64x3to63bitsAVX2(dst *byte, src *[miniBlockSize]int64, bitWidth uint)
 TEXT ·encodeMiniBlockInt64x3to63bitsAVX2(SB), NOSPLIT, $0-24
@@ -876,23 +931,23 @@ TEXT ·encodeMiniBlockInt64x3to63bitsAVX2(SB), NOSPLIT, $0-24
 
     // Yi receives src[i], src[i+8], src[i+16], src[i+24]. All values
     // fit in CX bits, as determined by blockBitWidthsInt64AVX2.
-    transpose4(0, Y0, Y1, Y2, Y3)
-    transpose4(32, Y4, Y5, Y6, Y7)
+    transpose4(0, 64, Y0, Y1, Y2, Y3)
+    transpose4(32, 64, Y4, Y5, Y6, Y7)
     VMOVQ sixtyfour<>(SB), X12
     MOVQ CX, SI
-    append4values(Y1, second)
+    append4values(Y1, CX, second)
 second:
-    append4values(Y2, third)
+    append4values(Y2, CX, third)
 third:
-    append4values(Y3, fourth)
+    append4values(Y3, CX, fourth)
 fourth:
-    append4values(Y4, fifth)
+    append4values(Y4, CX, fifth)
 fifth:
-    append4values(Y5, sixth)
+    append4values(Y5, CX, sixth)
 sixth:
-    append4values(Y6, seventh)
+    append4values(Y6, CX, seventh)
 seventh:
-    append4values(Y7, last)
+    append4values(Y7, CX, last)
 last:
     TESTQ SI, SI
     JE done
@@ -902,13 +957,7 @@ last:
     // high bytes in the last store.
     CMPQ CX, $8
     JB store
-    VMOVQ SI, X8
-    VPSRLQ X8, Y11, Y11
-    VPSUBQ X8, X12, X8
-    VPSLLQ X8, Y0, Y0
-    VPOR Y11, Y0, Y0
-    MOVQ dst+0(FP), AX
-    LEAQ -8(AX)(CX*1), AX
+    alignLastWord()
 store:
     store4words()
 done:

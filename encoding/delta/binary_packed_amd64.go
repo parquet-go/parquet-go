@@ -38,6 +38,9 @@ func encodeMiniBlockInt32x2bitsAVX2(dst *byte, src *[miniBlockSize]int32)
 func encodeMiniBlockInt32x3to16bitsAVX2(dst *byte, src *[miniBlockSize]int32, bitWidth uint)
 
 //go:noescape
+func encodeMiniBlockInt32x17to31bitsAVX2(dst *byte, src *[miniBlockSize]int32, bitWidth uint)
+
+//go:noescape
 func encodeMiniBlockInt32x32bitsAVX2(dst *byte, src *[miniBlockSize]int32)
 
 func encodeMiniBlockInt32(dst []byte, src *[miniBlockSize]int32, bitWidth uint) {
@@ -55,7 +58,7 @@ func encodeMiniBlockInt32AVX2(dst *byte, src *[miniBlockSize]int32, bitWidth uin
 	case bitWidth <= 16:
 		encodeMiniBlockInt32x3to16bitsAVX2(dst, src, bitWidth)
 	default:
-		encodeMiniBlockInt32Default(dst, src, bitWidth)
+		encodeMiniBlockInt32x17to31bitsAVX2(dst, src, bitWidth)
 	}
 }
 
