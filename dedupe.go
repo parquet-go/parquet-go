@@ -65,7 +65,7 @@ func (d *dedupeRowWriter) WriteRows(rows []Row) (int, error) {
 	}
 
 	if len(d.rows) > 0 {
-		n, err := writeFilteredRows(d.writer, d.rows)
+		n, err := writeAllRows(d.writer, d.rows)
 		if n > 0 {
 			d.lastRow = append(d.lastRow[:0], d.rows[n-1]...)
 		}

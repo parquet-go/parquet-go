@@ -960,3 +960,41 @@ func BenchmarkReconstructWideMap(b *testing.B) {
 		}
 	}
 }
+
+func TestCopyRowsShortWrite(t *testing.T) {
+	errWrite := errors.New("write failed")
+
+	// More than one batch, so that later writes follow the short one.
+	rows := make([]parquet.Row, 100)
+	for i := range rows {
+		rows[i] = parquet.Row{parquet.Int64Value(int64(i))}
+	}
+
+	for _, test := range []struct {
+		scenario string
+		err      error
+		want     error
+	}{
+		{scenario: "without error", err: nil, want: io.ErrShortWrite},
+		{scenario: "with error", err: errWrite, want: errWrite},
+	} {
+		t.Run(test.scenario, func(t *testing.T) {
+			// RowBuffer writes its rows itself instead of through the copy loop.
+			buffer := parquet.NewRowBuffer[struct{ Value int64 }]()
+			if _, err := buffer.WriteRows(rows); err != nil {
+				t.Fatal(err)
+			}
+			bufferRows := buffer.Rows()
+			defer bufferRows.Close()
+
+			for _, input := range []parquet.RowReader{&bufferedRows{rows: rows}, bufferRows} {
+				output := &limitedRowWriter{limit: 50, err: test.err}
+				n, err := parquet.CopyRows(output, input)
+				if n != 50 || !errors.Is(err, test.want) {
+					t.Errorf("%T: CopyRows returned (%d, %v), want (50, %v)", input, n, err, test.want)
+				}
+				assertEqualRows(t, rows[:50], output.rows)
+			}
+		})
+	}
+}

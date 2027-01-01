@@ -522,7 +522,7 @@ func (r *rowBufferRows) WriteRowsTo(w RowWriter) (int64, error) {
 		return 0, nil
 	}
 
-	n, err := w.WriteRows(r.rows[r.index:])
+	n, err := writeAllRows(w, r.rows[r.index:])
 	r.index += n
 	return int64(n), err
 }

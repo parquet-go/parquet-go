@@ -144,6 +144,6 @@ func (t *transformRowWriter) writeRows(rows []Row) (n int, err error) {
 		}
 	}
 
-	n, err = writeFilteredRows(t.writer, t.rows[:numRows])
+	n, err = writeAllRows(t.writer, t.rows[:numRows])
 	return consumedInputRows(len(rows), t.index, n), err
 }

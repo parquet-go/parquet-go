@@ -82,7 +82,7 @@ func (f *filterRowWriter) WriteRows(rows []Row) (n int, err error) {
 		}
 
 		if i > 0 {
-			wn, werr := writeFilteredRows(f.writer, f.rows[:i])
+			wn, werr := writeAllRows(f.writer, f.rows[:i])
 			if werr != nil {
 				n += consumedInputRows(j, offset[:i], wn)
 				return n, werr
@@ -95,10 +95,10 @@ func (f *filterRowWriter) WriteRows(rows []Row) (n int, err error) {
 	return n, err
 }
 
-// writeFilteredRows writes rows to writer, returning io.ErrShortWrite if the
+// writeAllRows writes rows to writer, returning io.ErrShortWrite if the
 // writer accepted only some of them without an error. The returned count is
 // always in [0, len(rows)].
-func writeFilteredRows(writer RowWriter, rows []Row) (int, error) {
+func writeAllRows(writer RowWriter, rows []Row) (int, error) {
 	n, err := writer.WriteRows(rows)
 	if err == nil && n < len(rows) {
 		err = io.ErrShortWrite
