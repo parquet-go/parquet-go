@@ -75,6 +75,45 @@ func TestTransformRowWriter(t *testing.T) {
 	assertEqualRows(t, want, buffer.rows)
 }
 
+func TestTransformRowWriterShortWrite(t *testing.T) {
+	errWrite := errors.New("write failed")
+
+	for _, test := range []struct {
+		scenario string
+		err      error
+		want     error
+	}{
+		{scenario: "without error", err: nil, want: io.ErrShortWrite},
+		{scenario: "with error", err: errWrite, want: errWrite},
+	} {
+		t.Run(test.scenario, func(t *testing.T) {
+			rows := []parquet.Row{
+				{parquet.Int64Value(0)},
+				{parquet.Int64Value(1)},
+				{parquet.Int64Value(2)},
+				{parquet.Int64Value(3)},
+			}
+
+			output := &limitedRowWriter{limit: 1, err: test.err}
+			writer := parquet.TransformRowWriter(output,
+				func(dst, src parquet.Row) (parquet.Row, error) {
+					if (src[0].Int64() % 2) != 0 {
+						dst = append(dst, src[0])
+					}
+					return dst, nil
+				},
+			)
+
+			// Row 1 is written, rows 0 and 2 are skipped, row 3 is not written.
+			n, err := writer.WriteRows(rows)
+			if n != 3 || !errors.Is(err, test.want) {
+				t.Fatalf("WriteRows returned (%d, %v), want (3, %v)", n, err, test.want)
+			}
+			assertEqualRows(t, rows[1:2], output.rows)
+		})
+	}
+}
+
 func TestTransformRowReaderSkipsRows(t *testing.T) {
 	rows := []parquet.Row{
 		{parquet.Int64Value(0)},

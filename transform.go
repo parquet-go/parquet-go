@@ -97,6 +97,9 @@ func (b *transformRowBuffer) len() int {
 // The transformation function appends the transformed src row to dst, returning
 // dst and any error that occurred during the transformation. If dst is returned
 // unchanged, the row is skipped.
+//
+// WriteRows returns how many input rows were consumed, counting the skipped
+// rows. Errors and short writes are reported like in FilterRowWriter.
 func TransformRowWriter(writer RowWriter, transform func(dst, src Row) (Row, error)) RowWriter {
 	return &transformRowWriter{writer: writer, transform: transform}
 }
@@ -105,6 +108,7 @@ type transformRowWriter struct {
 	writer    RowWriter
 	transform func(Row, Row) (Row, error)
 	rows      []Row
+	index     []int // index in the input of each row in rows
 }
 
 func (t *transformRowWriter) WriteRows(rows []Row) (n int, err error) {
@@ -114,29 +118,32 @@ func (t *transformRowWriter) WriteRows(rows []Row) (n int, err error) {
 
 	for n < len(rows) {
 		numRows := min(len(rows)-n, len(t.rows))
-		if err := t.writeRows(rows[n : n+numRows]); err != nil {
+		written, err := t.writeRows(rows[n : n+numRows])
+		n += written
+		if err != nil {
 			return n, err
 		}
-		n += numRows
 	}
 
 	return n, nil
 }
 
-func (t *transformRowWriter) writeRows(rows []Row) (err error) {
+func (t *transformRowWriter) writeRows(rows []Row) (n int, err error) {
 	numRows := 0
 	defer func() { clearRows(t.rows[:numRows]) }()
+	t.index = t.index[:0]
 
-	for _, row := range rows {
+	for i, row := range rows {
 		t.rows[numRows], err = t.transform(t.rows[numRows][:0], row)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		if len(t.rows[numRows]) != 0 {
+			t.index = append(t.index, i)
 			numRows++
 		}
 	}
 
-	_, err = t.writer.WriteRows(t.rows[:numRows])
-	return err
+	n, err = writeFilteredRows(t.writer, t.rows[:numRows])
+	return consumedInputRows(len(rows), t.index, n), err
 }
