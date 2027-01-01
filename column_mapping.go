@@ -16,8 +16,8 @@ func columnMappingOf(schema Node) (mapping columnMappingGroup, columns [][]strin
 	columns = make([][]string, 0, 16)
 
 	forEachLeafColumnOf(schema, func(leaf leafColumn) {
-		path := make(columnPath, len(leaf.path))
-		copy(path, leaf.path)
+		// forEachLeafColumn builds a new path for each leaf, so no copy is needed.
+		path := leaf.path
 		columns = append(columns, path)
 
 		group := mapping
@@ -31,7 +31,7 @@ func columnMappingOf(schema Node) (mapping columnMappingGroup, columns [][]strin
 			group, path = g, path[1:]
 		}
 
-		leaf.path = path // use the copy
+		leaf.path = path
 		group[path[0]] = &columnMappingLeaf{column: leaf}
 	})
 
