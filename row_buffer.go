@@ -342,17 +342,29 @@ func (p *rowBufferPage) DefinitionLevels() (definitionLevels []byte) {
 func (p *rowBufferPage) Data() encoding.Values {
 	switch p.typ.Kind() {
 	case Boolean:
+		// Pack as many bits as fit, but count all non-null values.
+		// Repeated columns can need a second pass with a larger buffer.
+		pack := func(values []byte) int {
+			numValues := 0
+			p.scanNonNull(func(value Value) {
+				if value.boolean() {
+					i := uint(numValues) / 8
+					j := uint(numValues) % 8
+					if i < uint(len(values)) {
+						values[i] |= 1 << j
+					}
+				}
+				numValues++
+			})
+			return (numValues + 7) / 8
+		}
 		values := make([]byte, (len(p.rows)+7)/8)
-		numValues := 0
-		p.scanNonNull(func(value Value) {
-			if value.boolean() {
-				i := uint(numValues) / 8
-				j := uint(numValues) % 8
-				values[i] |= 1 << j
-			}
-			numValues++
-		})
-		return encoding.BooleanValues(values[:(numValues+7)/8])
+		size := pack(values)
+		if size > len(values) {
+			values = make([]byte, size)
+			pack(values)
+		}
+		return encoding.BooleanValues(values[:size])
 
 	case Int32:
 		values := make([]int32, 0, len(p.rows))

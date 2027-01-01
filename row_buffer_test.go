@@ -349,6 +349,33 @@ func TestRowBufferMissingOffsetIndex(t *testing.T) {
 	}
 }
 
+func TestRowBufferRepeatedBooleanData(t *testing.T) {
+	type row struct{ Values []bool }
+	buffer := parquet.NewRowBuffer[row]()
+	_, err := buffer.Write([]row{
+		{Values: []bool{true, false, true, true}},
+		{},
+		{Values: []bool{false, true, false, true, true}},
+		{Values: make([]bool, 15)},
+		{Values: []bool{true}},
+		{Values: make([]bool, 8)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pages := buffer.ColumnChunks()[0].Pages()
+	defer pages.Close()
+	page, err := pages.ReadPage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parquet.Release(page)
+	data := page.Data()
+	if got, want := data.Boolean(), []byte{0xad, 0x01, 0x00, 0x01, 0x00}; !bytes.Equal(got, want) {
+		t.Fatalf("packed booleans: got %x, want %x", got, want)
+	}
+}
+
 func TestRowBufferReadValues(t *testing.T) {
 	type row struct {
 		Head   int32
