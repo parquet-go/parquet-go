@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"testing"
@@ -4057,4 +4058,47 @@ func bufferOf[T any](t *testing.T, rows ...T) parquet.RowGroup {
 		t.Fatal(err)
 	}
 	return buffer
+}
+
+func TestMergeRowGroupsKeepsFieldOrderOfEqualSchemas(t *testing.T) {
+	type row struct {
+		Time int64    `parquet:"time"`
+		Host string   `parquet:"host,dict"`
+		Tags []string `parquet:"a_tags"`
+	}
+	sorting := parquet.SortingRowGroupConfig(parquet.SortingColumns(parquet.Ascending("time")))
+	a := parquet.NewGenericBuffer[row](sorting)
+	b := parquet.NewGenericBuffer[row](sorting)
+	a.Write([]row{{Time: 1, Host: "a", Tags: []string{"x"}}, {Time: 3, Host: "a"}})
+	b.Write([]row{{Time: 2, Host: "b", Tags: []string{"y", "z"}}})
+
+	merged, err := parquet.MergeRowGroups([]parquet.RowGroup{a, b}, sorting)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !parquet.EqualNodes(merged.Schema(), a.Schema()) {
+		t.Fatalf("merged schema:\n%s\nwant:\n%s", merged.Schema(), a.Schema())
+	}
+
+	output := new(bytes.Buffer)
+	writer := parquet.NewGenericWriter[row](output)
+	if _, err := writer.WriteRowGroup(merged); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := parquet.Read[row](bytes.NewReader(output.Bytes()), int64(output.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []row{
+		{Time: 1, Host: "a", Tags: []string{"x"}},
+		{Time: 2, Host: "b", Tags: []string{"y", "z"}},
+		{Time: 3, Host: "a", Tags: []string{}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("rows: got %#v, want %#v", got, want)
+	}
 }

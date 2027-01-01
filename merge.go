@@ -40,7 +40,14 @@ func MergeRowGroups(rowGroups []RowGroup, options ...RowGroupOption) (RowGroup, 
 		for i, rowGroup := range rowGroups {
 			schemas[i] = rowGroup.Schema()
 		}
-		schema = NewSchema(rowGroups[0].Schema().Name(), MergeNodes(schemas...))
+		// MergeNodes orders fields by name, which is only needed when the
+		// schemas differ. Equal schemas keep their order, so the merged row
+		// group can be written by a writer of the same schema.
+		if slices.ContainsFunc(schemas[1:], func(s Node) bool { return !EqualNodes(schemas[0], s) }) {
+			schema = NewSchema(rowGroups[0].Schema().Name(), MergeNodes(schemas...))
+		} else {
+			schema = rowGroups[0].Schema()
+		}
 	}
 
 	mergedRowGroups := slices.Clone(rowGroups)
