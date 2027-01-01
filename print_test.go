@@ -1,6 +1,9 @@
 package parquet_test
 
 import (
+	"errors"
+	"fmt"
+	"io"
 	"strings"
 	"testing"
 
@@ -263,5 +266,68 @@ func TestPrintSchema(t *testing.T) {
 				t.Errorf("\nexpected:\n\n%s\n\nfound:\n\n%s\n", test.print, buf)
 			}
 		})
+	}
+}
+
+func TestPrintColumnChunkValueNumbers(t *testing.T) {
+	type Row struct {
+		Value int64 `parquet:"value"`
+	}
+
+	// Values are read in batches of 42.
+	rows := make([]Row, 100)
+	for i := range rows {
+		rows[i].Value = int64(i)
+	}
+	buffer := parquet.NewGenericBuffer[Row]()
+	if _, err := buffer.Write(rows); err != nil {
+		t.Fatal(err)
+	}
+
+	output := new(strings.Builder)
+	if err := parquet.PrintColumnChunk(output, buffer.ColumnChunks()[0]); err != nil {
+		t.Fatal(err)
+	}
+	for i := range rows {
+		want := fmt.Sprintf("\nvalue %d: C:0 D:0 R:0 V:%d\n", i+1, i)
+		if !strings.Contains(output.String(), want) {
+			t.Fatalf("missing %q in output:\n%s", want, output)
+		}
+	}
+}
+
+type unreadableColumnChunk struct{ parquet.ColumnChunk }
+
+func (c unreadableColumnChunk) Pages() parquet.Pages { return unreadablePages{c.ColumnChunk.Pages()} }
+
+type unreadablePages struct{ parquet.Pages }
+
+func (p unreadablePages) ReadPage() (parquet.Page, error) {
+	page, err := p.Pages.ReadPage()
+	if err != nil {
+		return nil, err
+	}
+	return unreadablePage{page}, nil
+}
+
+type unreadablePage struct{ parquet.Page }
+
+func (unreadablePage) Values() parquet.ValueReader { return unreadableValues{} }
+
+type unreadableValues struct{}
+
+func (unreadableValues) ReadValues([]parquet.Value) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+func TestPrintColumnChunkReadError(t *testing.T) {
+	type Row struct{ Value int64 }
+
+	buffer := parquet.NewGenericBuffer[Row]()
+	if _, err := buffer.Write([]Row{{Value: 1}}); err != nil {
+		t.Fatal(err)
+	}
+
+	err := parquet.PrintColumnChunk(io.Discard, unreadableColumnChunk{buffer.ColumnChunks()[0]})
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("PrintColumnChunk returned %v, want %v", err, io.ErrUnexpectedEOF)
 	}
 }
