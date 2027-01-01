@@ -2294,3 +2294,63 @@ func TestWriterWriteDurationUnit(t *testing.T) {
 	}
 	assertRowsEqual(t, rows, got)
 }
+
+// Writer.Write has to narrow 64-bit Go integers to INT32 columns as
+// GenericWriter does.
+func TestWriterWriteNarrowIntegers(t *testing.T) {
+	type row struct {
+		Int      int           `parquet:"int,int(32)"`
+		Int64    int64         `parquet:"int64,int(16)"`
+		Mixed    int64         `parquet:"mixed,uint(32)"`
+		Uint     uint          `parquet:"uint,uint(8)"`
+		Uint64   uint64        `parquet:"uint64,uint(32)"`
+		Pointer  *int64        `parquet:"pointer,int(32)"`
+		Optional uint64        `parquet:"optional,uint(16),optional"`
+		List     []int64       `parquet:"list,list" parquet-element:",int(32)"`
+		MapValue map[int]int64 `parquet:"mapvalue" parquet-key:",int(32)" parquet-value:",int(8)"`
+	}
+
+	low := int64(math.MinInt32)
+	rows := []row{
+		{-1, -2, math.MaxUint32, math.MaxUint8, math.MaxUint32, &low, math.MaxUint16, []int64{low, 0, math.MaxInt32}, map[int]int64{-7: -8}},
+		{Int: math.MaxInt32, Int64: math.MaxInt16, List: []int64{}, MapValue: map[int]int64{}},
+	}
+
+	read := func(t *testing.T, file *bytes.Buffer) []row {
+		got, err := Read[row](bytes.NewReader(file.Bytes()), int64(file.Len()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	t.Run("Writer", func(t *testing.T) {
+		file := new(bytes.Buffer)
+		writer := NewWriter(file, SchemaOf(row{}))
+		for i := range rows {
+			if err := writer.Write(&rows[i]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		assertRowsEqual(t, rows, read(t, file))
+	})
+
+	t.Run("RowBuffer", func(t *testing.T) {
+		buffer := NewRowBuffer[row]()
+		if _, err := buffer.Write(rows); err != nil {
+			t.Fatal(err)
+		}
+		file := new(bytes.Buffer)
+		writer := NewGenericWriter[row](file)
+		if _, err := writer.WriteRowGroup(buffer); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		assertRowsEqual(t, rows, read(t, file))
+	})
+}

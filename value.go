@@ -307,10 +307,12 @@ func makeValue(k Kind, lt *format.LogicalType, v reflect.Value) Value {
 		return makeValueBoolean(v.Bool())
 
 	case Int32:
+		// Tags like int(32) or uint(16) can store a 64-bit Go integer in an INT32
+		// column. The value is narrowed, as writeRowsFuncOfInt does.
 		switch v.Kind() {
-		case reflect.Int8, reflect.Int16, reflect.Int32:
+		case reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64, reflect.Int:
 			return makeValueInt32(int32(v.Int()))
-		case reflect.Uint8, reflect.Uint16, reflect.Uint32:
+		case reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uint, reflect.Uintptr:
 			return makeValueInt32(int32(v.Uint()))
 		}
 
