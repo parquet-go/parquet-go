@@ -424,37 +424,32 @@ func (m *multiColumnIndex) IsAscending() bool {
 		}
 	}
 
-	// Additionally, check boundary between chunks:
-	// max of chunk[i] must be <= min of chunk[i+1]
+	// Additionally, check boundaries across non-null chunks:
+	// max of the previous non-null chunk must be <= min of the next.
 	if m.typ == nil {
 		return true
 	}
 	cmp := m.typ.Compare
-	for i := range len(m.indexes) - 1 {
-		currIndex := m.indexes[i]
-		nextIndex := m.indexes[i+1]
-
-		// Find last non-null page in current chunk
-		lastPage := currIndex.NumPages() - 1
-		for lastPage >= 0 && currIndex.NullPage(lastPage) {
-			lastPage--
-		}
-
-		// Find first non-null page in next chunk
+	hasPrev := false
+	var prevMax Value
+	for _, index := range m.indexes {
+		numPages := index.NumPages()
 		firstPage := 0
-		numPages := nextIndex.NumPages()
-		for firstPage < numPages && nextIndex.NullPage(firstPage) {
+		for firstPage < numPages && index.NullPage(firstPage) {
 			firstPage++
 		}
-
-		// If both have valid pages, compare max of current to min of next
-		if lastPage >= 0 && firstPage < numPages {
-			currMax := currIndex.MaxValue(lastPage)
-			nextMin := nextIndex.MinValue(firstPage)
-			if cmp(currMax, nextMin) > 0 {
-				return false // Not ascending across chunk boundary
-			}
+		if firstPage == numPages {
+			continue
 		}
+		if hasPrev && cmp(prevMax, index.MinValue(firstPage)) > 0 {
+			return false
+		}
+		lastPage := numPages - 1
+		for lastPage > firstPage && index.NullPage(lastPage) {
+			lastPage--
+		}
+		prevMax = index.MaxValue(lastPage)
+		hasPrev = true
 	}
 
 	return true
@@ -472,37 +467,32 @@ func (m *multiColumnIndex) IsDescending() bool {
 		}
 	}
 
-	// Additionally, check boundary between chunks:
-	// min of chunk[i] must be >= max of chunk[i+1]
+	// Additionally, check boundaries across non-null chunks:
+	// min of the previous non-null chunk must be >= max of the next.
 	if m.typ == nil {
 		return true
 	}
 	cmp := m.typ.Compare
-	for i := range len(m.indexes) - 1 {
-		currIndex := m.indexes[i]
-		nextIndex := m.indexes[i+1]
-
-		// Find first non-null page in current chunk
+	hasPrev := false
+	var prevMin Value
+	for _, index := range m.indexes {
+		numPages := index.NumPages()
 		firstPage := 0
-		numPages := currIndex.NumPages()
-		for firstPage < numPages && currIndex.NullPage(firstPage) {
+		for firstPage < numPages && index.NullPage(firstPage) {
 			firstPage++
 		}
-
-		// Find last non-null page in next chunk
-		lastPage := nextIndex.NumPages() - 1
-		for lastPage >= 0 && nextIndex.NullPage(lastPage) {
+		if firstPage == numPages {
+			continue
+		}
+		if hasPrev && cmp(prevMin, index.MaxValue(firstPage)) < 0 {
+			return false
+		}
+		lastPage := numPages - 1
+		for lastPage > firstPage && index.NullPage(lastPage) {
 			lastPage--
 		}
-
-		// If both have valid pages, compare min of current to max of next
-		if firstPage < numPages && lastPage >= 0 {
-			currMin := currIndex.MinValue(firstPage)
-			nextMax := nextIndex.MaxValue(lastPage)
-			if cmp(currMin, nextMax) < 0 {
-				return false // Not descending across chunk boundary
-			}
-		}
+		prevMin = index.MinValue(lastPage)
+		hasPrev = true
 	}
 
 	return true

@@ -975,3 +975,167 @@ func TestMultiPagesSeekReusesActiveChunk(t *testing.T) {
 	readOne(44)
 	checkCounts(4, 3)
 }
+
+func TestMultiColumnIndexOrder(t *testing.T) {
+	t.Run("descending multi-page boundary", func(t *testing.T) {
+		type row struct {
+			ID int64 `parquet:"id"`
+		}
+
+		writeGroup := func(pages [][]int64) parquet.RowGroup {
+			t.Helper()
+			buf := new(bytes.Buffer)
+			w := parquet.NewGenericWriter[row](buf,
+				parquet.PageBufferSize(16),
+				parquet.SortingWriterConfig(parquet.SortingColumns(parquet.Descending("id"))),
+			)
+			for _, p := range pages {
+				rows := make([]row, len(p))
+				for i, v := range p {
+					rows[i] = row{ID: v}
+				}
+				if _, err := w.Write(rows); err != nil {
+					t.Fatalf("write: %v", err)
+				}
+			}
+			if err := w.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			f, err := parquet.OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			rg := f.RowGroups()[0]
+			ci, err := rg.ColumnChunks()[0].ColumnIndex()
+			if err != nil {
+				t.Fatalf("ColumnIndex: %v", err)
+			}
+			if ci.NumPages() < 2 {
+				t.Fatalf("expected >= 2 pages, got %d", ci.NumPages())
+			}
+			if !ci.IsDescending() {
+				t.Fatalf("expected constituent row group to be descending")
+			}
+			return rg
+		}
+
+		// Chunk 0: [100..90], [20..10]; Chunk 1: [80..70], [5..1].
+		// Across the boundary 10 < 80, so the concatenation is not descending.
+		rg0 := writeGroup([][]int64{{100, 95, 90}, {20, 15, 10}})
+		rg1 := writeGroup([][]int64{{80, 75, 70}, {5, 3, 1}})
+		unordered, err := parquet.MultiRowGroup(rg0, rg1).ColumnChunks()[0].ColumnIndex()
+		if err != nil {
+			t.Fatalf("ColumnIndex: %v", err)
+		}
+		if unordered.IsDescending() {
+			t.Fatalf("IsDescending() = true for non-descending multi-page row groups")
+		}
+
+		// Chunk 0: [100..70]; Chunk 1: [60..1]. Truly descending across boundary.
+		rg2 := writeGroup([][]int64{{100, 95, 90}, {80, 75, 70}})
+		rg3 := writeGroup([][]int64{{60, 55, 50}, {20, 10, 1}})
+		ordered, err := parquet.MultiRowGroup(rg2, rg3).ColumnChunks()[0].ColumnIndex()
+		if err != nil {
+			t.Fatalf("ColumnIndex: %v", err)
+		}
+		if !ordered.IsDescending() {
+			t.Fatalf("IsDescending() = false for descending multi-page row groups")
+		}
+	})
+
+	t.Run("ascending across all-null middle chunk", func(t *testing.T) {
+		type withID struct {
+			Key int64  `parquet:"key"`
+			ID  *int64 `parquet:"id,optional"`
+		}
+		type withoutID struct {
+			Key int64 `parquet:"key"`
+		}
+
+		writeWithID := func(pages [][]int64) parquet.RowGroup {
+			t.Helper()
+			buf := new(bytes.Buffer)
+			w := parquet.NewGenericWriter[withID](buf,
+				parquet.PageBufferSize(16),
+				parquet.SortingWriterConfig(parquet.SortingColumns(parquet.Ascending("id"))),
+			)
+			for _, p := range pages {
+				rows := make([]withID, len(p))
+				for i, v := range p {
+					id := v
+					rows[i] = withID{Key: int64(i), ID: &id}
+				}
+				if _, err := w.Write(rows); err != nil {
+					t.Fatalf("write: %v", err)
+				}
+			}
+			if err := w.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			f, err := parquet.OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			rg := f.RowGroups()[0]
+			ci, err := rg.ColumnChunks()[1].ColumnIndex()
+			if err != nil {
+				t.Fatalf("ColumnIndex: %v", err)
+			}
+			if !ci.IsAscending() {
+				t.Fatalf("expected constituent row group to be ascending")
+			}
+			return rg
+		}
+
+		writeMissingID := func() parquet.RowGroup {
+			t.Helper()
+			buf := new(bytes.Buffer)
+			w := parquet.NewGenericWriter[withoutID](buf)
+			if _, err := w.Write([]withoutID{{Key: 1}, {Key: 2}}); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			f, err := parquet.OpenFile(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			rg := f.RowGroups()[0]
+			conv, err := parquet.Convert(parquet.SchemaOf(withID{}), rg.Schema())
+			if err != nil {
+				t.Fatalf("Convert: %v", err)
+			}
+			return parquet.ConvertRowGroup(rg, conv)
+		}
+
+		rgHigh := writeWithID([][]int64{{100, 102, 104}, {106, 108, 110}})
+		rgNull := writeMissingID()
+		rgLow := writeWithID([][]int64{{1, 2, 3}, {4, 5, 9}})
+
+		multi := parquet.MultiRowGroup(rgHigh, rgNull, rgLow)
+		idCol := multi.ColumnChunks()[1]
+		ci, err := idCol.ColumnIndex()
+		if err != nil {
+			t.Fatalf("ColumnIndex: %v", err)
+		}
+		if ci.IsAscending() {
+			t.Fatalf("IsAscending() = true across out-of-order chunks separated by an all-null chunk")
+		}
+		if got := parquet.Search(ci, parquet.Int64Value(5), parquet.Int64Type); got >= ci.NumPages() {
+			t.Fatalf("Search(5) = page %d (not found), want valid page < %d", got, ci.NumPages())
+		}
+
+		orderedMulti := parquet.MultiRowGroup(rgLow, rgNull, rgHigh)
+		orderedCI, err := orderedMulti.ColumnChunks()[1].ColumnIndex()
+		if err != nil {
+			t.Fatalf("ColumnIndex: %v", err)
+		}
+		if !orderedCI.IsAscending() {
+			t.Fatalf("IsAscending() = false for ascending chunks separated by an all-null chunk")
+		}
+		if got := parquet.Search(orderedCI, parquet.Int64Value(108), parquet.Int64Type); got >= orderedCI.NumPages() {
+			t.Fatalf("Search(108) = page %d (not found), want valid page < %d", got, orderedCI.NumPages())
+		}
+	})
+}
