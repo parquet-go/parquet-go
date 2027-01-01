@@ -4,6 +4,8 @@ package bytestreamsplit
 
 import "encoding/binary"
 
+// The numeric slices are in native byte order. The shifts put the least
+// significant byte in stream zero, regardless of the host byte order.
 func encodeFloat(dst, src []byte) {
 	n := len(src) / 4
 	b0 := dst[0*n : 1*n]
@@ -12,7 +14,7 @@ func encodeFloat(dst, src []byte) {
 	b3 := dst[3*n : 4*n]
 
 	for i := range n {
-		v := binary.LittleEndian.Uint32(src[4*i:])
+		v := binary.NativeEndian.Uint32(src[4*i:])
 		b0[i] = byte(v >> 0)
 		b1[i] = byte(v >> 8)
 		b2[i] = byte(v >> 16)
@@ -32,7 +34,7 @@ func encodeDouble(dst, src []byte) {
 	b7 := dst[7*n : 8*n]
 
 	for i := range n {
-		v := binary.LittleEndian.Uint64(src[8*i:])
+		v := binary.NativeEndian.Uint64(src[8*i:])
 		b0[i] = byte(v >> 0)
 		b1[i] = byte(v >> 8)
 		b2[i] = byte(v >> 16)
@@ -52,7 +54,7 @@ func decodeFloat(dst, src []byte) {
 	b3 := src[3*n : 4*n]
 
 	for i := range n {
-		binary.LittleEndian.PutUint32(dst[4*i:], uint32(b0[i])|
+		binary.NativeEndian.PutUint32(dst[4*i:], uint32(b0[i])|
 			uint32(b1[i])<<8|
 			uint32(b2[i])<<16|
 			uint32(b3[i])<<24)
@@ -71,7 +73,7 @@ func decodeDouble(dst, src []byte) {
 	b7 := src[7*n : 8*n]
 
 	for i := range n {
-		binary.LittleEndian.PutUint64(dst[8*i:], uint64(b0[i])|
+		binary.NativeEndian.PutUint64(dst[8*i:], uint64(b0[i])|
 			uint64(b1[i])<<8|
 			uint64(b2[i])<<16|
 			uint64(b3[i])<<24|
