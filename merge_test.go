@@ -2,9 +2,11 @@ package parquet_test
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -1334,6 +1336,55 @@ func TestMergeNodes(t *testing.T) {
 			expected: parquet.Required(parquet.Leaf(parquet.Int64Type)),
 		},
 		{
+			name: "keep the wider integer type when it comes first",
+			nodes: []parquet.Node{
+				parquet.Leaf(parquet.Int64Type),
+				parquet.Leaf(parquet.Int32Type),
+			},
+			expected: parquet.Required(parquet.Leaf(parquet.Int64Type)),
+		},
+		{
+			name:     "keep the wider integer annotation",
+			nodes:    []parquet.Node{parquet.Int(32), parquet.Int(8)},
+			expected: parquet.Required(parquet.Int(32)),
+		},
+		{
+			name:     "keep the signed type which holds the unsigned one",
+			nodes:    []parquet.Node{parquet.Int(64), parquet.Uint(32)},
+			expected: parquet.Required(parquet.Int(64)),
+		},
+		{
+			name:     "keep last when no integer type holds the other",
+			nodes:    []parquet.Node{parquet.Uint(64), parquet.Int(32)},
+			expected: parquet.Required(parquet.Int(32)),
+		},
+		{
+			name: "keep double over float",
+			nodes: []parquet.Node{
+				parquet.Leaf(parquet.DoubleType),
+				parquet.Leaf(parquet.FloatType),
+			},
+			expected: parquet.Required(parquet.Leaf(parquet.DoubleType)),
+		},
+		{
+			name:     "keep double over a 32 bit integer",
+			nodes:    []parquet.Node{parquet.Leaf(parquet.DoubleType), parquet.Int(32)},
+			expected: parquet.Required(parquet.Leaf(parquet.DoubleType)),
+		},
+		{
+			name:     "keep last when a double does not hold the integer",
+			nodes:    []parquet.Node{parquet.Leaf(parquet.DoubleType), parquet.Int(64)},
+			expected: parquet.Required(parquet.Int(64)),
+		},
+		{
+			name: "keep last when a timestamp meets an integer",
+			nodes: []parquet.Node{
+				parquet.Timestamp(parquet.Millisecond),
+				parquet.Int(32),
+			},
+			expected: parquet.Required(parquet.Int(32)),
+		},
+		{
 			name: "merge nodes with compression - keep last",
 			nodes: []parquet.Node{
 				parquet.Compressed(parquet.Leaf(parquet.Int32Type), &parquet.Snappy),
@@ -1676,6 +1727,205 @@ func TestMergeNodes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Merging files of an evolved schema used to convert the values to the type of
+// the last file, so an INT64 key was cut to 32 bits.
+func TestMergeRowGroupsKeepsWiderNumericValues(t *testing.T) {
+	type wide struct {
+		ID    int64   `parquet:"id"`
+		Score float64 `parquet:"score"`
+		Count int64   `parquet:"count"`
+	}
+	type narrow struct {
+		ID    int32   `parquet:"id"`
+		Score float32 `parquet:"score"`
+		Count uint32  `parquet:"count"`
+	}
+	wideRows := []wide{
+		{ID: math.MinInt64, Score: 1e300, Count: -1},
+		{ID: -3, Score: 0.1, Count: 1 << 40},
+		{ID: 1<<40 + 5, Score: -1e300, Count: 7},
+	}
+	narrowRows := []narrow{
+		{ID: math.MinInt32, Score: 0.5, Count: math.MaxUint32},
+		{ID: -2, Score: -2, Count: 0},
+		{ID: math.MaxInt32, Score: 3, Count: 1},
+	}
+	want := slices.Clone(wideRows)
+	for _, row := range narrowRows {
+		want = append(want, wide{ID: int64(row.ID), Score: float64(row.Score), Count: int64(row.Count)})
+	}
+	slices.SortFunc(want, func(a, b wide) int { return cmp.Compare(a.ID, b.ID) })
+
+	sorting := parquet.SortingColumns(parquet.Ascending("id"))
+	wideGroup := openSingleRowGroup(t, wideRows, parquet.SortingWriterConfig(sorting))
+	narrowGroup := openSingleRowGroup(t, narrowRows, parquet.SortingWriterConfig(sorting))
+
+	for _, test := range []struct {
+		name      string
+		rowGroups []parquet.RowGroup
+	}{
+		{"wide first", []parquet.RowGroup{wideGroup, narrowGroup}},
+		{"narrow first", []parquet.RowGroup{narrowGroup, wideGroup}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			merged, err := parquet.MergeRowGroups(test.rowGroups)
+			if err != nil {
+				t.Fatal(err)
+			}
+			buffer := new(bytes.Buffer)
+			writer := parquet.NewWriter(buffer)
+			if _, err := writer.WriteRowGroup(merged); err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			got, err := parquet.Read[wide](bytes.NewReader(buffer.Bytes()), int64(buffer.Len()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("rows mismatch\n got: %v\nwant: %v", got, want)
+			}
+		})
+	}
+}
+
+// The column index of a converted key holds values of the type it had in the
+// file. Comparing them with keys of the merged type put row groups, or parts of
+// them, in the wrong place.
+func TestMergeRowGroupsSortsKeysOfDifferentTypes(t *testing.T) {
+	type int32Row struct {
+		Key      int32 `parquet:"key"`
+		Position int64 `parquet:"position"`
+	}
+	type int64Row struct {
+		Key      int64 `parquet:"key"`
+		Position int64 `parquet:"position"`
+	}
+	type uint32Row struct {
+		Key      uint32 `parquet:"key"`
+		Position int64  `parquet:"position"`
+	}
+	type doubleRow struct {
+		Key      float64 `parquet:"key"`
+		Position int64   `parquet:"position"`
+	}
+	type millisRow struct {
+		Key      int64 `parquet:"key,timestamp(millisecond)"`
+		Position int64 `parquet:"position"`
+	}
+	type nanosRow struct {
+		Key      int64 `parquet:"key,timestamp(nanosecond)"`
+		Position int64 `parquet:"position"`
+	}
+	options := []parquet.WriterOption{
+		parquet.PageBufferSize(256),
+		parquet.WriteBufferSize(0),
+		parquet.SortingWriterConfig(parquet.SortingColumns(parquet.Ascending("key"))),
+	}
+
+	// The integers overlap only the end of the doubles, leaving stretches long
+	// enough to be sliced off the merge on both sides.
+	const numRows, overlap = 4000, 100
+	manyDoubles := make([]doubleRow, numRows)
+	manyInts := make([]int32Row, numRows)
+	for i := range numRows {
+		manyDoubles[i] = doubleRow{Key: float64(i), Position: int64(i + max(0, i-(numRows-overlap)))}
+		manyInts[i] = int32Row{Key: int32(i + numRows - overlap), Position: int64(i + numRows - overlap + min(i+1, overlap))}
+	}
+
+	int64s := openSingleRowGroup(t, []int64Row{{10, 2}, {20, 3}}, options...)
+	int32s := openSingleRowGroup(t, []int32Row{{-1, 0}}, options...)
+	nested, err := parquet.MergeRowGroups([]parquet.RowGroup{int64s, int32s})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type floatRow struct {
+		Key      float32 `parquet:"key"`
+		Position int64   `parquet:"position"`
+	}
+	type int16Row struct {
+		Key      int16 `parquet:"key"`
+		Position int64 `parquet:"position"`
+	}
+	nestedFloats, err := parquet.MergeRowGroups([]parquet.RowGroup{
+		openSingleRowGroup(t, []floatRow{{1, 0}, {2, 1}}, options...),
+		openSingleRowGroup(t, []int16Row{{10, 3}, {20, 5}}, options...),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, test := range []struct {
+		name      string
+		rowGroups []parquet.RowGroup
+	}{
+		{"int32 and double", []parquet.RowGroup{
+			openSingleRowGroup(t, []int32Row{{1, 0}, {4, 2}, {6, 4}}, options...),
+			openSingleRowGroup(t, []doubleRow{{2.5, 1}, {5, 3}, {7.5, 5}}, options...),
+		}},
+		{"uint32 and int64", []parquet.RowGroup{
+			openSingleRowGroup(t, []uint32Row{{1 << 31, 1}, {1<<31 + 2, 3}}, options...),
+			openSingleRowGroup(t, []int64Row{{5, 0}, {1<<31 + 1, 2}}, options...),
+		}},
+		{"timestamps of different units", []parquet.RowGroup{
+			openSingleRowGroup(t, []millisRow{{1000, 0}, {3000, 2}}, options...),
+			openSingleRowGroup(t, []nanosRow{{2000e6, 1}, {4000e6, 3}}, options...),
+		}},
+		{"partial overlap", []parquet.RowGroup{
+			openSingleRowGroup(t, manyDoubles, options...),
+			openSingleRowGroup(t, manyInts, options...),
+		}},
+		{"already merged", []parquet.RowGroup{
+			nested,
+			openSingleRowGroup(t, []int64Row{{5, 1}}, options...),
+		}},
+		{"already merged from several types", []parquet.RowGroup{
+			nestedFloats,
+			openSingleRowGroup(t, []doubleRow{{5, 2}, {15, 4}}, options...),
+		}},
+	} {
+		for range 2 {
+			slices.Reverse(test.rowGroups)
+			t.Run(test.name, func(t *testing.T) {
+				type row struct {
+					Position int64 `parquet:"position"`
+				}
+				merged, err := parquet.MergeRowGroups(test.rowGroups)
+				if err != nil {
+					t.Fatal(err)
+				}
+				reader := parquet.NewGenericRowGroupReader[row](merged)
+				defer reader.Close()
+				got := make([]row, merged.NumRows())
+				if n, err := reader.Read(got); n != len(got) || (err != nil && err != io.EOF) {
+					t.Fatalf("read %d rows of %d: %v", n, len(got), err)
+				}
+				for i := range got {
+					if got[i].Position != int64(i) {
+						t.Fatalf("row %d belongs at position %d", i, got[i].Position)
+					}
+				}
+			})
+		}
+	}
+}
+
+func openSingleRowGroup[T any](t *testing.T, rows []T, options ...parquet.WriterOption) parquet.RowGroup {
+	t.Helper()
+	buffer := new(bytes.Buffer)
+	if err := parquet.Write(buffer, rows, options...); err != nil {
+		t.Fatal(err)
+	}
+	file, err := parquet.OpenFile(bytes.NewReader(buffer.Bytes()), int64(buffer.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return file.RowGroups()[0]
 }
 
 // TestMergeRowGroupsWithOverlappingAndMissingFields tests merging row groups where:

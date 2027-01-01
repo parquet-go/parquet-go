@@ -1182,3 +1182,53 @@ func TestMergeRefinementConversion(t *testing.T) {
 		checkKV(t, sliced, keys, 7000)
 	})
 }
+
+// A key whose type differs between files must not send every row through the
+// merge when its page bounds can still be compared.
+func TestMergeRowGroupsOfDifferentKeyTypesKeepsSegments(t *testing.T) {
+	type int32Row struct {
+		Key int32 `parquet:"key"`
+	}
+	type int64Row struct {
+		Key int64 `parquet:"key"`
+	}
+	type stringRow struct {
+		Key string `parquet:"key"`
+	}
+	type bytesRow struct {
+		Key []byte `parquet:"key"`
+	}
+	for _, test := range []struct {
+		name      string
+		rowGroups []RowGroup
+	}{
+		{"int32 and int64", []RowGroup{
+			sortedBufferOf(t, int32Row{-3}, int32Row{2}),
+			sortedBufferOf(t, int64Row{-7}, int64Row{-5}),
+		}},
+		{"string and bytes", []RowGroup{
+			sortedBufferOf(t, stringRow{"a"}, stringRow{"b"}),
+			sortedBufferOf(t, bytesRow{[]byte("c")}, bytesRow{[]byte("d")}),
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			merged, err := MergeRowGroups(test.rowGroups)
+			if err != nil {
+				t.Fatal(err)
+			}
+			segments, ok := merged.(*sortedSegmentRowGroup)
+			if !ok || len(segments.segments) != 2 {
+				t.Fatalf("got %T, want two independent segments", merged)
+			}
+		})
+	}
+}
+
+func sortedBufferOf[T any](t *testing.T, rows ...T) RowGroup {
+	t.Helper()
+	buffer := NewGenericBuffer[T](SortingRowGroupConfig(SortingColumns(Ascending("key"))))
+	if _, err := buffer.Write(rows); err != nil {
+		t.Fatal(err)
+	}
+	return buffer
+}

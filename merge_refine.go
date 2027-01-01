@@ -107,6 +107,11 @@ func newRefineTargets(segment []rowGroupRange, schema *Schema, sorting []Sorting
 		if !canSliceRowGroup(rr.rowGroup) {
 			continue
 		}
+		leaf, _ := schema.Lookup(sortingColumnPath...)
+		leafType := leaf.Node.Type()
+		if t, ok := sortingTypeBeforeConversion(rr.rowGroup, sortingColumnPath, leafType); !ok || !sameValueOrder(t, leafType) {
+			continue // the page bounds and the keys are of different types
+		}
 		targets[i].cutAbove, targets[i].cutBelow = newCutLookups(rr.rowGroup, sortingColumnIndex, descending)
 	}
 	return targets
