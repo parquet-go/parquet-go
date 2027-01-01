@@ -329,7 +329,9 @@ func PrintColumnChunk(w io.Writer, columnChunk ColumnChunk) error {
 			fmt.Fprintf(pw, "*** page %d, no values ***\n", numPages)
 		} else {
 			fmt.Fprintf(pw, "*** page %d, values %d to %d ***\n", numPages, numValues+1, numValues+n)
-			printPage(w, p, values[:], numValues+1)
+			if err := printPage(pw, p, values[:], numValues+1); err != nil {
+				return err
+			}
 			numValues += n
 		}
 
@@ -353,6 +355,7 @@ func printPage(w io.Writer, page Page, values []Value, numValues int64) error {
 				return err
 			}
 		}
+		numValues += int64(n)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				err = nil
