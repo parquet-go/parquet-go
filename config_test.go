@@ -6,6 +6,16 @@ import (
 	"testing"
 )
 
+func TestReaderConfigStructTags(t *testing.T) {
+	schema := &SchemaConfig{StructTags: make([]StructTagOption, 0, 1)}
+	first, second := DefaultReaderConfig(), DefaultReaderConfig()
+	first.Apply(schema, StructTag(`parquet:"UserID"`, "ID"))
+	second.Apply(schema, StructTag(`parquet:"OrderID"`, "ID"))
+	if got := first.SchemaConfig.StructTags[0].StructTag.Get("parquet"); got != "UserID" {
+		t.Errorf("first reader maps ID to %q, want UserID", got)
+	}
+}
+
 func TestConfig(t *testing.T) {
 	type RowType struct {
 		Id        string
