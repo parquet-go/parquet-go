@@ -365,12 +365,11 @@ func copyRows(dst RowWriter, src RowReader, buf []Row) (written int64, err error
 		rn, err := src.ReadRows(buf)
 
 		if rn > 0 {
-			wn, err := dst.WriteRows(buf[:rn])
+			wn, err := writeAllRows(dst, buf[:rn])
+			written += int64(wn)
 			if err != nil {
 				return written, err
 			}
-
-			written += int64(wn)
 		}
 
 		if err != nil {

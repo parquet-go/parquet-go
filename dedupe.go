@@ -31,6 +31,9 @@ func (d *dedupeRowReader) ReadRows(rows []Row) (int, error) {
 //
 // If the writer is given a sequence of rows sorted by the same comparison
 // predicate, the output is guaranteed to contain unique rows only.
+//
+// WriteRows returns how many input rows were consumed, counting the dropped
+// duplicates. Errors and short writes are reported like in FilterRowWriter.
 func DedupeRowWriter(writer RowWriter, compare func(Row, Row) int) RowWriter {
 	return &dedupeRowWriter{writer: writer, compare: compare}
 }
@@ -38,24 +41,36 @@ func DedupeRowWriter(writer RowWriter, compare func(Row, Row) int) RowWriter {
 type dedupeRowWriter struct {
 	writer  RowWriter
 	compare func(Row, Row) int
-	dedupe
-	rows []Row
+	lastRow Row
+	rows    []Row
+	index   []int // index in the input of each row in rows
 }
 
 func (d *dedupeRowWriter) WriteRows(rows []Row) (int, error) {
-	// We need to make a copy because we cannot modify the rows slice received
-	// as argument to respect the RowWriter contract.
-	d.rows = append(d.rows[:0], rows...)
+	// Unique rows are staged in a separate slice because we cannot modify the
+	// rows slice received as argument to respect the RowWriter contract.
 	defer func() {
-		for i := range d.rows {
-			d.rows[i] = Row{}
-		}
+		clear(d.rows)
+		d.rows = d.rows[:0]
+		d.index = d.index[:0]
 	}()
 
-	if n := d.deduplicate(d.rows, d.compare); n > 0 {
-		w, err := d.writer.WriteRows(d.rows[:n])
+	lastRow := d.lastRow
+	for i, row := range rows {
+		if len(lastRow) == 0 || d.compare(row, lastRow) != 0 {
+			lastRow = row
+			d.rows = append(d.rows, row)
+			d.index = append(d.index, i)
+		}
+	}
+
+	if len(d.rows) > 0 {
+		n, err := writeAllRows(d.writer, d.rows)
+		if n > 0 {
+			d.lastRow = append(d.lastRow[:0], d.rows[n-1]...)
+		}
 		if err != nil {
-			return w, err
+			return consumedInputRows(len(rows), d.index, n), err
 		}
 	}
 
