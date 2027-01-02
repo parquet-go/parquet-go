@@ -222,23 +222,25 @@ func PrintRowGroup(w io.Writer, rowGroup RowGroup) error {
 		footer[i] = columnType.String()
 	}
 
-	// Print header
+	separator := make([]string, len(columns))
 	for i, h := range header {
-		if i > 0 {
-			pw.WriteString("\t")
-		}
-		pw.WriteString(h)
+		separator[i] = strings.Repeat("-", len(h))
 	}
-	pw.WriteString("\n")
 
-	// Print separator line
-	for i := range header {
-		if i > 0 {
-			pw.WriteString("\t")
+	// Every line goes through the tabwriter, which holds back aligned lines
+	// until Flush: writing to pw directly would place them ahead of the rows.
+	writeLine := func(line []string) {
+		for i, cell := range line {
+			if i > 0 {
+				io.WriteString(tw, "\t")
+			}
+			io.WriteString(tw, cell)
 		}
-		pw.WriteString(strings.Repeat("-", len(header[i])))
+		io.WriteString(tw, "\n")
 	}
-	pw.WriteString("\n")
+
+	writeLine(header)
+	writeLine(separator)
 
 	rowbuf := make([]Row, defaultRowBufferSize)
 	cells := make([]string, 0, len(columns))
@@ -265,14 +267,7 @@ func PrintRowGroup(w io.Writer, rowGroup RowGroup) error {
 				}
 			}
 
-			// Print row
-			for i, cell := range cells {
-				if i > 0 {
-					tw.Write([]byte("\t"))
-				}
-				tw.Write([]byte(cell))
-			}
-			tw.Write([]byte("\n"))
+			writeLine(cells)
 		}
 
 		if err != nil {
@@ -283,21 +278,8 @@ func PrintRowGroup(w io.Writer, rowGroup RowGroup) error {
 		}
 	}
 
-	// Print footer
-	for i := range header {
-		if i > 0 {
-			pw.WriteString("\t")
-		}
-		pw.WriteString(strings.Repeat("-", len(header[i])))
-	}
-	pw.WriteString("\n")
-	for i, f := range footer {
-		if i > 0 {
-			pw.WriteString("\t")
-		}
-		pw.WriteString(f)
-	}
-	pw.WriteString("\n")
+	writeLine(separator)
+	writeLine(footer)
 
 	tw.Flush()
 	fmt.Fprintf(pw, "%d rows\n\n", rowGroup.NumRows())

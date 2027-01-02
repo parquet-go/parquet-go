@@ -265,3 +265,33 @@ func TestPrintSchema(t *testing.T) {
 		})
 	}
 }
+
+func TestPrintRowGroup(t *testing.T) {
+	type Row struct {
+		ID   int64  `parquet:"id"`
+		Name string `parquet:"name"`
+	}
+
+	buffer := parquet.NewGenericBuffer[Row]()
+	if _, err := buffer.Write([]Row{{ID: 1, Name: "alice"}, {ID: 2, Name: "bob"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	b := new(strings.Builder)
+	if err := parquet.PrintRowGroup(b, buffer); err != nil {
+		t.Fatal(err)
+	}
+
+	const want = `id            name
+--            ----
+1             alice
+2             bob
+--            ----
+INT(64,true)  STRING
+2 rows
+
+`
+	if got := b.String(); got != want {
+		t.Errorf("\nexpected:\n%s\nfound:\n%s", want, got)
+	}
+}
