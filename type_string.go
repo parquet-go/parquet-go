@@ -103,13 +103,12 @@ func (t *stringType) ConvertValue(val Value, typ Type) (Value, error) {
 	case *dateType:
 		return convertDateToString(val)
 	case *timeType:
-		tz := t2.tz()
 		if isMicros(t2.Unit) {
-			return convertTimeMicrosToString(val, tz)
+			return convertTimeMicrosToString(val)
 		} else if isNanos(t2.Unit) {
-			return convertTimeNanosToString(val, tz)
+			return convertTimeNanosToString(val)
 		} else {
-			return convertTimeMillisToString(val, tz)
+			return convertTimeMillisToString(val)
 		}
 	}
 	switch typ.Kind() {

@@ -476,3 +476,45 @@ func scaledInt64(v, numer, denom int64) (int64, bool) {
 	}
 	return q.Int64(), true
 }
+
+// Converting between TIMESTAMP and TIME across zones must use the target
+// zone's clock, and rendering a local TIME as a string must not shift it by
+// the local offset.
+func TestConvertTimeAcrossZones(t *testing.T) {
+	oldLocal := time.Local
+	time.Local = time.FixedZone("UTC+8", 8*60*60)
+	defer func() { time.Local = oldLocal }()
+
+	// 2020-07-01T01:02:03.004Z is 09:02:03.004 in UTC+8.
+	instant := time.Date(2020, 7, 1, 1, 2, 3, 4_000_000, time.UTC)
+	ms := instant.UnixMilli()
+
+	fromUTC := parquet.TimestampAdjusted(parquet.Millisecond, true).Type()
+	toLocal := parquet.TimeAdjusted(parquet.Millisecond, false).Type()
+	got, err := toLocal.ConvertValue(parquet.Int64Value(ms), fromUTC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := int32(((9*60+2)*60+3)*1000 + 4); got.Int32() != want {
+		t.Errorf("UTC timestamp to local TIME = %d ms, want %d ms (09:02:03.004)", got.Int32(), want)
+	}
+
+	fromLocal := parquet.TimestampAdjusted(parquet.Millisecond, false).Type()
+	toUTC := parquet.TimeAdjusted(parquet.Millisecond, true).Type()
+	got, err = toUTC.ConvertValue(parquet.Int64Value(ms), fromLocal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := int32(((1*60+2)*60+3)*1000 + 4); got.Int32() != want {
+		t.Errorf("local timestamp to UTC TIME = %d ms, want %d ms (01:02:03.004)", got.Int32(), want)
+	}
+
+	noon := int32(12 * 60 * 60 * 1000)
+	gotStr, err := parquet.String().Type().ConvertValue(parquet.Int32Value(noon), toLocal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotStr.String() != "12:00:00" {
+		t.Errorf("local TIME 12:00 to string = %q, want %q", gotStr.String(), "12:00:00")
+	}
+}
