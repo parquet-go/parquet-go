@@ -500,20 +500,24 @@ func int32Bytes(vals ...int32) []byte {
 	return unsafecast.Slice[byte](append([]int32(nil), vals...))
 }
 
-// TestDecodeBooleanRejectsRunCountOverflowingInt covers an RLE boolean
-// count that fits in the page but not in the platform int used for the
-// bitmap length. On a 32-bit int, int(count) or nbits+count+7 wraps and
-// appendBooleanRun slices with a negative length.
+// TestDecodeBooleanRejectsRunCountOverflowingInt covers RLE and bit-packed
+// boolean runs that fit in the page but not in the platform int used for the
+// bitmap length. On a 32-bit int, int(count) or nbits+bits+7 wraps and
+// appendBooleanRun or appendBooleanPacked slices with a negative length.
 func TestDecodeBooleanRejectsRunCountOverflowingInt(t *testing.T) {
 	two := booleanPageOf(append(append(rleHead(uint64(1)<<30), 0x01), append(rleHead(uint64(1)<<30), 0x01)...))
 	fits := booleanPageOf(append(append(rleHead(8), 0x01), append(rleHead(8), 0x01)...))
-	tests := []struct {
-		name      string
-		src       []byte
-		want64    []byte
-		want64Len int
-		overflows int
-	}{
+	rleThenPackedFits := booleanPageOf(append(append(rleHead(10), 0x00), append(packHead(1), 0xA5)...))
+	type overflowCase struct {
+		name         string
+		src          []byte
+		prealloc     int
+		want64       []byte
+		want64Len    int
+		wantLastByte byte
+		overflows    int
+	}
+	tests := []overflowCase{
 		{
 			name:      "max int32 rle run",
 			src:       []byte{6, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff, 0x0f, 0x01},
@@ -531,10 +535,55 @@ func TestDecodeBooleanRejectsRunCountOverflowingInt(t *testing.T) {
 			src:    fits,
 			want64: []byte{0xFF, 0xFF},
 		},
+		{
+			name:   "rle then bit-packed fits",
+			src:    rleThenPackedFits,
+			want64: []byte{0x00, 0x94, 0x02},
+		},
+	}
+	if bits.UintSize == 32 {
+		// On 32-bit, these exercise the exact int32 rounding and bit-count
+		// boundaries for appendBooleanPacked without doubling a 256 MiB
+		// destination buffer on 64-bit -race runs.
+		rleThenPackedRounded := booleanPageOf(append(append(rleHead(math.MaxInt32-14), 0x00), append(packHead(1), 0xFF)...))
+		rleThenPackedBitCount := booleanPageOf(append(append(rleHead(math.MaxInt32-7), 0x00), append(packHead(1), 0xFF)...))
+		rleThenPackedBoundary := booleanPageOf(append(append(rleHead(math.MaxInt32-15), 0x00), append(packHead(1), 0xA5)...))
+		tests = append(tests,
+			overflowCase{
+				name:      "rle then bit-packed overflows rounded length",
+				src:       rleThenPackedRounded,
+				overflows: 32,
+			},
+			overflowCase{
+				name:      "rle then bit-packed overflows bit count",
+				src:       rleThenPackedBitCount,
+				overflows: 32,
+			},
+			overflowCase{
+				name:         "rle then bit-packed at max int-7 boundary",
+				src:          rleThenPackedBoundary,
+				prealloc:     (math.MaxInt32 - 7) / 8,
+				want64Len:    (math.MaxInt32 - 7) / 8,
+				wantLastByte: 0xA5,
+			},
+		)
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			got, err := (&Encoding{BitWidth: 1}).DecodeBoolean(nil, test.src)
+			var dst []byte
+			if test.prealloc > 0 {
+				dst = make([]byte, 0, test.prealloc)
+			}
+			var got []byte
+			var err error
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Fatalf("DecodeBoolean(%x) panicked: %v", test.src, r)
+					}
+				}()
+				got, err = (&Encoding{BitWidth: 1}).DecodeBoolean(dst, test.src)
+			}()
 			if bits.UintSize == test.overflows {
 				if err == nil {
 					t.Fatalf("DecodeBoolean(%x) = %d bytes, nil; want an error", test.src, len(got))
@@ -555,6 +604,9 @@ func TestDecodeBooleanRejectsRunCountOverflowingInt(t *testing.T) {
 			}
 			if len(got) != test.want64Len {
 				t.Fatalf("len = %d, want %d", len(got), test.want64Len)
+			}
+			if test.wantLastByte != 0 && got[len(got)-1] != test.wantLastByte {
+				t.Fatalf("last byte = %#x, want %#x", got[len(got)-1], test.wantLastByte)
 			}
 		})
 	}

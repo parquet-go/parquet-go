@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"math/bits"
+	"strings"
 	"testing"
 )
 
@@ -22,9 +23,10 @@ func TestDecodeBooleanLengthPrefix(t *testing.T) {
 		src     []byte
 		want    []byte
 		wantErr bool
+		wantMsg string
 	}{
-		{name: "length 0x80000000", src: append(u32le(0x80000000), 0x00), wantErr: true},
-		{name: "length 0xFFFFFFFF", src: append(u32le(0xFFFFFFFF), 0x00), wantErr: true},
+		{name: "length 0x80000000", src: append(u32le(0x80000000), 0x00), wantErr: true, wantMsg: "1 < 2147483648"},
+		{name: "length 0xFFFFFFFF", src: append(u32le(0xFFFFFFFF), 0x00), wantErr: true, wantMsg: "1 < 4294967295"},
 		{name: "one past remaining", src: u32le(1), wantErr: true},
 		{name: "one past remaining with a byte", src: append(u32le(2), 0x00), wantErr: true},
 		{name: "exact fit empty", src: u32le(0), want: []byte{}},
@@ -40,6 +42,9 @@ func TestDecodeBooleanLengthPrefix(t *testing.T) {
 			if test.wantErr {
 				if !errors.Is(err, io.ErrUnexpectedEOF) {
 					t.Fatalf("DecodeBoolean(%x) = %x, %v; want an error wrapping %v", test.src, got, err, io.ErrUnexpectedEOF)
+				}
+				if test.wantMsg != "" && !strings.Contains(err.Error(), test.wantMsg) {
+					t.Fatalf("DecodeBoolean(%x) err = %q, want substring %q", test.src, err, test.wantMsg)
 				}
 				return
 			}
