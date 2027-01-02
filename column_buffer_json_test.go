@@ -2039,6 +2039,44 @@ func TestJSONRawMessageNumberToTimestamp(t *testing.T) {
 	}
 }
 
+func TestJSONFractionalSeconds(t *testing.T) {
+	type input struct {
+		Millis json.RawMessage
+		Micros json.Number
+		Nanos  json.RawMessage
+		Clock  json.Number
+	}
+	type output struct {
+		Millis int64 `parquet:"Millis,timestamp(millisecond)"`
+		Micros int64 `parquet:"Micros,timestamp(microsecond)"`
+		Nanos  int64 `parquet:"Nanos,timestamp(nanosecond)"`
+		Clock  int64 `parquet:"Clock,time(nanosecond)"`
+	}
+
+	rows := []input{
+		{json.RawMessage("1705317000.001"), "1705317000.001", json.RawMessage("1705317000.999999999"), "1.001"},
+		{json.RawMessage("1.705317000001e9"), "-0.000000001", json.RawMessage("-1.001"), "1001e-3"},
+		{json.RawMessage("1e10"), "1.0000009999", json.RawMessage("1e-9"), "1e-10"},
+	}
+	want := []output{
+		{1705317000_001, 1705317000_001000, 1705317000_999999999, 1_001000000},
+		{1705317000_001, -1, -1_001000000, 1_001000000},
+		{10000000000_000, 1_000000, 1, 0},
+	}
+
+	var buf bytes.Buffer
+	if err := Write(&buf, rows, SchemaOf(output{})); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Read[output](bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
 // TestJSONRawMessageNumberToDate tests number (seconds since epoch) to date conversion
 func TestJSONRawMessageNumberToDate(t *testing.T) {
 	type ReadRecord struct {
