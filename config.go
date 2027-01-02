@@ -526,7 +526,8 @@ func SkipBloomFilters(skip bool) FileOption {
 // bloom filter contents are loaded into memory when a file is opened. By
 // default, only the headers are parsed, requiring further reads to the file to
 // probe the filter. Using this option with OptimisticRead can be useful when
-// reading from remote storage, reducing network round trips.
+// reading from remote storage, reducing network round trips. With ReadModeAsync,
+// up to four filters are read concurrently. Section hooks still run in order.
 //
 // Defaults to false.
 func PrefetchBloomFilters(prefetch bool) FileOption {
