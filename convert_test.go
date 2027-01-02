@@ -1619,6 +1619,30 @@ func TestConvertValue(t *testing.T) {
 		},
 
 		{
+			scenario:  "string to fixed length byte array",
+			fromType:  parquet.String().Type(),
+			fromValue: parquet.ByteArrayValue([]byte(`deadbeef`)),
+			toType:    parquet.FixedLenByteArrayType(4),
+			toValue:   parquet.FixedLenByteArrayValue([]byte{0xde, 0xad, 0xbe, 0xef}),
+		},
+
+		{
+			scenario:  "string too long for fixed length byte array",
+			fromType:  parquet.String().Type(),
+			fromValue: parquet.ByteArrayValue([]byte(`deadbeefca`)),
+			toType:    parquet.FixedLenByteArrayType(4),
+			wantErr:   parquet.ErrInvalidConversion,
+		},
+
+		{
+			scenario:  "string too long for uuid",
+			fromType:  parquet.String().Type(),
+			fromValue: parquet.ByteArrayValue([]byte(strings.Repeat("ab", 32))),
+			toType:    parquet.UUID().Type(),
+			wantErr:   parquet.ErrInvalidConversion,
+		},
+
+		{
 			scenario:  "string to float",
 			fromType:  parquet.String().Type(),
 			fromValue: parquet.ByteArrayValue([]byte(`-0.5`)),

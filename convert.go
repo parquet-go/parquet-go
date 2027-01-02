@@ -2493,6 +2493,10 @@ func convertStringToDouble(v Value) (Value, error) {
 
 func convertStringToFixedLenByteArray(v Value, size int) (Value, error) {
 	b := v.byteArray()
+	// hex.Decode panics when the destination is too short.
+	if n := hex.DecodedLen(len(b)); n > size {
+		return v, conversionError(v, "STRING", "BYTE_ARRAY", fmt.Errorf("%d bytes do not fit in %d bytes", n, size))
+	}
 	c := make([]byte, size)
 	_, err := hex.Decode(c, b)
 	if err != nil {
