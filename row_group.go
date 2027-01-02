@@ -189,6 +189,7 @@ type rowGroupRows struct {
 	deferred        *[]Page
 	closed          bool
 	hasBytePointers bool
+	seekDirty       bool
 	rowIndex        int64
 }
 
@@ -247,8 +248,14 @@ func (r *rowGroupRows) clear() {
 
 func (r *rowGroupRows) Reset() {
 	r.clear()
+	r.seekDirty = false
 	for i := range r.columns {
-		r.columns[i].reader.Reset()
+		if r.columns[i].reader.reset() != nil {
+			r.seekDirty = true
+		}
+	}
+	if r.rowIndex >= 0 {
+		r.rowIndex = 0
 	}
 	releaseDeferredPages(r.deferred)
 }
@@ -270,16 +277,20 @@ func (r *rowGroupRows) SeekToRow(rowIndex int64) error {
 	if r.closed {
 		return io.ErrClosedPipe
 	}
-	if rowIndex != r.rowIndex {
+	if rowIndex != r.rowIndex || r.seekDirty {
 		r.releaseDeferred()
 		for i := range r.columns {
 			if err := r.columns[i].reader.SeekToRow(rowIndex); err != nil {
+				if i > 0 {
+					r.seekDirty = true
+				}
 				return err
 			}
 			r.columns[i].offset = 0
 			r.columns[i].length = 0
 			clear(r.buffer(i))
 		}
+		r.seekDirty = false
 		r.rowIndex = rowIndex
 	}
 	return nil
@@ -360,8 +371,8 @@ func (r *rowGroupRows) ReadRows(rows []Row) (int, error) {
 	//
 	// This condition does not apply if SeekToRow was called before ReadRows,
 	// only when ReadRows is the very first method called on the row reader.
-	if r.rowIndex < 0 {
-		if err := r.SeekToRow(0); err != nil {
+	if r.rowIndex < 0 || r.seekDirty {
+		if err := r.SeekToRow(max(r.rowIndex, 0)); err != nil {
 			return 0, err
 		}
 	}
@@ -387,16 +398,19 @@ readColumnValues:
 					c.offset = 0
 					c.length = int32(n)
 
-					if n == 0 {
-						if err == io.EOF {
-							// The column has no values left: the slots
-							// after this one cannot be filled, so move on
-							// to the next column instead of asking the
-							// reader again for each slot.
-							eofCount++
-							continue readColumnValues
+					if err != nil && err != io.EOF {
+						if columnIndex > 0 || rowCount > 0 || c.reader.values == nil {
+							r.seekDirty = true
 						}
 						return 0, err
+					}
+					if n == 0 {
+						// The column has no values left: the slots
+						// after this one cannot be filled, so move on
+						// to the next column instead of asking the
+						// reader again for each slot.
+						eofCount++
+						continue readColumnValues
 					}
 				}
 

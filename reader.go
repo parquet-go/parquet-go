@@ -215,6 +215,18 @@ func (r *GenericReader[T]) readRows(rows []T) (int, error) {
 }
 
 func (r *GenericReader[T]) readRowsPooled(rows []T) (int, error) {
+	if r.base.file.rowGroup == nil {
+		return 0, io.ErrClosedPipe
+	}
+	if r.base.file.rowIndex != r.base.rowIndex {
+		if err := r.base.file.SeekToRow(r.base.rowIndex); err != nil {
+			return 0, err
+		}
+	}
+	if !r.base.file.pooled {
+		r.base.file.setPooled(true)
+	}
+
 	nRequest := len(rows)
 	if cap(r.base.rowbuf) < nRequest {
 		r.base.rowbuf = make([]Row, nRequest)
@@ -222,21 +234,14 @@ func (r *GenericReader[T]) readRowsPooled(rows []T) (int, error) {
 		r.base.rowbuf = r.base.rowbuf[:nRequest]
 	}
 
+	schema := r.base.file.schema
 	var n, nTotal int
 	var err error
 	for {
 		batch := r.base.rowbuf[:nRequest-nTotal]
-		if err = r.base.file.SeekToRow(r.base.rowIndex); err != nil {
-			return nTotal, err
-		}
-		if !r.base.file.pooled {
-			r.base.file.setPooled(true)
-		}
 		n, err = r.base.file.ReadRows(batch)
 		r.base.rowIndex += int64(n)
 		if n > 0 {
-			schema := r.base.Schema()
-
 			for i, row := range batch[:n] {
 				if err2 := schema.Reconstruct(&rows[nTotal+i], row); err2 != nil {
 					n, err = i, err2
@@ -244,8 +249,12 @@ func (r *GenericReader[T]) readRowsPooled(rows []T) (int, error) {
 				}
 			}
 		}
-		clearPooledRows(batch)
-		r.base.file.releaseDeferred()
+		if n > 0 || r.base.file.deferred != nil {
+			clearPooledRows(batch)
+			if r.base.file.deferred != nil && len(*r.base.file.deferred) > 0 {
+				r.base.file.releaseDeferred()
+			}
+		}
 		nTotal += n
 		if n == 0 || nTotal == nRequest || err != nil {
 			break
@@ -315,11 +324,12 @@ func readFuncOf[T any](t reflect.Type, pooled bool) readFunc[T] {
 // For programs building with Go 1.18 or later, the GenericReader[T] type
 // supersedes this one.
 type Reader struct {
-	seen     reflect.Type
-	file     reader
-	read     reader
-	rowIndex int64
-	rowbuf   []Row
+	seen            reflect.Type
+	file            reader
+	read            reader
+	rowIndex        int64
+	readSeekPending bool
+	rowbuf          []Row
 	// We don't error when creating a reader on malformed input,
 	// but carry the error here so the first read call can fail instead
 	openErr error
@@ -465,6 +475,7 @@ func (r *Reader) Reset() {
 	r.file.Reset()
 	r.read.Reset()
 	r.rowIndex = 0
+	r.readSeekPending = false
 }
 
 // Read reads the next row from r. The type of the row must match the schema
@@ -483,18 +494,16 @@ func (r *Reader) Read(row any) error {
 		}
 	}
 
-	if r.read.pooled {
-		return r.readPooled(row)
-	}
-
-	if err := r.read.SeekToRow(r.rowIndex); err != nil {
-		if errors.Is(err, io.ErrClosedPipe) {
-			return io.EOF
+	if r.read.rowIndex != r.rowIndex || r.readSeekPending {
+		if err := r.syncRead(); err != nil {
+			return err
 		}
-		return fmt.Errorf("seeking reader to row %d: %w", r.rowIndex, err)
 	}
 
 	if cap(r.rowbuf) == 0 {
+		if r.read.rowGroup == nil {
+			return io.EOF
+		}
 		r.rowbuf = make([]Row, 1)
 	} else {
 		r.rowbuf = r.rowbuf[:1]
@@ -502,50 +511,35 @@ func (r *Reader) Read(row any) error {
 
 	n, err := r.read.ReadRows(r.rowbuf[:])
 	if n == 0 {
+		if r.read.deferred != nil {
+			r.finishPooledRow()
+		}
 		return err
 	}
 
 	r.rowIndex++
-	return r.read.schema.Reconstruct(row, r.rowbuf[0])
+	err = r.read.schema.Reconstruct(row, r.rowbuf[0])
+	if r.read.deferred != nil && (err != nil || len(*r.read.deferred) > 0) {
+		r.finishPooledRow()
+	}
+	return err
 }
 
-func (r *Reader) readPooled(row any) error {
-	if r.read.deferred != nil && r.rowIndex != r.read.rowIndex {
+func (r *Reader) syncRead() error {
+	if r.read.rowGroup == nil {
+		return io.EOF
+	}
+	if r.read.deferred != nil {
 		clearPooledRows(r.rowbuf)
 	}
 	if err := r.read.SeekToRow(r.rowIndex); err != nil {
 		if r.read.deferred != nil {
-			r.finishPooledRow()
-		}
-		if errors.Is(err, io.ErrClosedPipe) {
-			return io.EOF
+			r.read.releaseDeferred()
 		}
 		return fmt.Errorf("seeking reader to row %d: %w", r.rowIndex, err)
 	}
-
-	if cap(r.rowbuf) == 0 {
-		r.rowbuf = make([]Row, 1)
-	} else {
-		r.rowbuf = r.rowbuf[:1]
-	}
-
-	n, err := r.read.ReadRows(r.rowbuf[:])
-	if n == 0 {
-		if r.read.deferred != nil {
-			r.finishPooledRow()
-		}
-		return err
-	}
-
-	r.rowIndex++
-	if r.read.deferred == nil {
-		return r.read.schema.Reconstruct(row, r.rowbuf[0])
-	}
-	err = r.read.schema.Reconstruct(row, r.rowbuf[0])
-	if err != nil || len(*r.read.deferred) > 0 {
-		r.finishPooledRow()
-	}
-	return err
+	r.readSeekPending = false
+	return nil
 }
 
 func (r *Reader) finishPooledRow() {
@@ -604,8 +598,13 @@ func (r *Reader) ReadRows(rows []Row) (int, error) {
 	if r.openErr != nil {
 		return 0, r.openErr
 	}
-	if err := r.file.SeekToRow(r.rowIndex); err != nil {
-		return 0, err
+	if r.file.rowGroup == nil {
+		return 0, io.ErrClosedPipe
+	}
+	if r.file.rowIndex != r.rowIndex {
+		if err := r.file.SeekToRow(r.rowIndex); err != nil {
+			return 0, err
+		}
 	}
 	if r.file.pooled {
 		r.file.setPooled(false)
@@ -645,19 +644,14 @@ func (r *Reader) SeekToRow(rowIndex int64) error {
 		return err
 	}
 	r.rowIndex = rowIndex
+	r.readSeekPending = true
 	return nil
 }
 
 // Close closes the reader, preventing more rows from being read.
 func (r *Reader) Close() error {
 	r.clearRowBuf()
-	if err := r.read.Close(); err != nil {
-		return err
-	}
-	if err := r.file.Close(); err != nil {
-		return err
-	}
-	return nil
+	return errors.Join(r.read.Close(), r.file.Close())
 }
 
 // reader is a subtype used in the implementation of Reader to support the two
@@ -666,13 +660,15 @@ func (r *Reader) Close() error {
 // read rows into Go values, potentially doing partial reads on a subset of the
 // columns due to using a converted row group view.
 type reader struct {
-	file     *File
-	schema   *Schema
-	rowGroup RowGroup
-	rows     Rows
-	deferred *[]Page
-	pooled   bool
-	rowIndex int64
+	file      *File
+	schema    *Schema
+	rowGroup  RowGroup
+	rows      Rows
+	deferred  *[]Page
+	pooled    bool
+	rowIndex  int64
+	seekDirty bool
+	closeErrs []error
 }
 
 func (r *reader) init(schema *Schema, rowGroup RowGroup) {
@@ -683,6 +679,7 @@ func (r *reader) init(schema *Schema, rowGroup RowGroup) {
 
 func (r *reader) Reset() {
 	r.rowIndex = 0
+	r.seekDirty = false
 
 	if rows, ok := r.rows.(interface{ Reset() }); ok {
 		// This optimization works for the common case where the underlying type
@@ -694,11 +691,14 @@ func (r *reader) Reset() {
 		// Foreign implementations of the Rows interface may also define a Reset
 		// method in order to participate in this optimization.
 		rows.Reset()
+		r.seekDirty = true
 		return
 	}
 
 	if r.rows != nil {
-		r.rows.Close()
+		if err := r.rows.Close(); err != nil {
+			r.closeErrs = append(r.closeErrs, err)
+		}
 		r.rows = nil
 		r.deferred = nil
 	}
@@ -723,16 +723,30 @@ func (r *reader) releaseDeferred() {
 }
 
 func (r *reader) openRows() error {
-	r.rows = r.rowGroup.Rows()
-	if r.pooled {
-		r.setPooled(true)
-	}
+	rr := r.rowGroup.Rows()
 	if r.rowIndex > 0 {
-		if err := r.rows.SeekToRow(r.rowIndex); err != nil {
+		if err := rr.SeekToRow(r.rowIndex); err != nil {
+			if closeErr := rr.Close(); closeErr != nil {
+				r.closeErrs = append(r.closeErrs, closeErr)
+			}
 			return err
 		}
 	}
+	r.rows = rr
+	if r.pooled {
+		r.setPooled(true)
+	}
 	return nil
+}
+
+func unwrapConvertedRows(rows RowReadSeeker) RowReadSeeker {
+	for {
+		c, ok := rows.(*convertedRows)
+		if !ok {
+			return rows
+		}
+		rows = c.rows
+	}
 }
 
 func (r *reader) ReadRows(rows []Row) (int, error) {
@@ -746,6 +760,15 @@ func (r *reader) ReadRows(rows []Row) (int, error) {
 	}
 	n, err := r.rows.ReadRows(rows)
 	r.rowIndex += int64(n)
+	if err != nil {
+		if err != io.EOF {
+			r.seekDirty = true
+		} else if r.seekDirty && n > 0 {
+			r.seekDirty = false
+		}
+	} else if r.seekDirty && n > 0 {
+		r.seekDirty = false
+	}
 	return n, err
 }
 
@@ -834,24 +857,44 @@ func (r *reader) SeekToRow(rowIndex int64) error {
 	if r.rowGroup == nil {
 		return io.ErrClosedPipe
 	}
-	if rowIndex != r.rowIndex {
-		if r.rows != nil {
-			if err := r.rows.SeekToRow(rowIndex); err != nil {
-				return err
-			}
-		}
-		r.rowIndex = rowIndex
+	if rowIndex != r.rowIndex || r.seekDirty {
+		return r.seekToRow(rowIndex)
 	}
 	return nil
 }
 
-func (r *reader) Close() (err error) {
+func (r *reader) seekToRow(rowIndex int64) error {
+	if r.rows != nil {
+		if err := r.rows.SeekToRow(rowIndex); err != nil {
+			if c, ok := unwrapConvertedRows(r.rows).(*concatenatingRowsWrapper); ok && (c.rowIndex != r.rowIndex || rowIndex > r.rowIndex) {
+				if closeErr := r.rows.Close(); closeErr != nil {
+					r.closeErrs = append(r.closeErrs, closeErr)
+				}
+				r.rows = nil
+				r.deferred = nil
+				r.seekDirty = false
+				return err
+			}
+			r.seekDirty = true
+			return err
+		}
+	}
+	r.seekDirty = false
+	r.rowIndex = rowIndex
+	return nil
+}
+
+func (r *reader) Close() error {
 	r.rowGroup = nil
 	r.deferred = nil
+	r.seekDirty = false
+	errs := r.closeErrs
+	r.closeErrs = nil
 	if r.rows != nil {
-		err = r.rows.Close()
+		errs = append(errs, r.rows.Close())
+		r.rows = nil
 	}
-	return err
+	return errors.Join(errs...)
 }
 
 var (
