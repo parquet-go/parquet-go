@@ -235,6 +235,46 @@ func (c *Column) forEachLeaf(do func(*Column)) {
 	}
 }
 
+func countColumns(c *Column) int {
+	n := 1
+	for _, child := range c.columns {
+		n += countColumns(child)
+	}
+	return n
+}
+
+func cloneColumns(root *Column, file *File) *Column {
+	total := countColumns(root)
+	cols := make([]Column, total)
+	var children []*Column
+	var fields []Field
+	if total > 1 {
+		children = make([]*Column, total-1)
+		fields = make([]Field, total-1)
+	}
+	var clone func(*Column) *Column
+	clone = func(src *Column) *Column {
+		dst := &cols[0]
+		cols = cols[1:]
+		*dst = *src
+		dst.file = file
+		if n := len(src.columns); n > 0 {
+			dst.columns = allocate(&children, n)
+			dst.fields = allocate(&fields, n)
+			for i, child := range src.columns {
+				c := clone(child)
+				dst.columns[i] = c
+				dst.fields[i] = c
+			}
+		} else {
+			dst.columns = nil
+			dst.fields = nil
+		}
+		return dst
+	}
+	return clone(root)
+}
+
 func openColumns(file *File, metadata *format.FileMetaData, columnIndexes []format.ColumnIndex, offsetIndexes []format.OffsetIndex) (*Column, error) {
 	return openColumnsWithCodecs(file, file.compressionCodecs(), metadata, columnIndexes, offsetIndexes)
 }

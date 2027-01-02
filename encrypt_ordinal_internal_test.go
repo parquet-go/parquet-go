@@ -177,7 +177,7 @@ func TestFileRowGroupColumnOrdinalWraps(t *testing.T) {
 	}
 	f := &File{decryption: &DecryptionConfig{}}
 	g := &FileRowGroup{}
-	if err := g.init(f, columns, &format.RowGroup{Columns: cols}); err != nil {
+	if err := g.init(f, columns, &format.RowGroup{Columns: cols}, 0); err != nil {
 		t.Fatal(err)
 	}
 	got := g.columns[n-1].(*FileColumnChunk).columnOrdinal
