@@ -2566,20 +2566,22 @@ func convertDateToString(v Value) (Value, error) {
 	return v.convertToByteArray(b), nil
 }
 
-func convertTimeMillisToString(v Value, tz *time.Location) (Value, error) {
-	t := time.UnixMilli(int64(v.int32())).In(tz)
+func convertTimeMillisToString(v Value) (Value, error) {
+	// The value is already a time of day in its own zone (UTC or local),
+	// so its clock reading does not shift with the zone offset.
+	t := time.UnixMilli(int64(v.int32())).UTC()
 	b := t.AppendFormat(make([]byte, 0, 12), "15:04:05.999")
 	return v.convertToByteArray(b), nil
 }
 
-func convertTimeMicrosToString(v Value, tz *time.Location) (Value, error) {
-	t := time.UnixMicro(v.int64()).In(tz)
+func convertTimeMicrosToString(v Value) (Value, error) {
+	t := time.UnixMicro(v.int64()).UTC()
 	b := t.AppendFormat(make([]byte, 0, 15), "15:04:05.999999")
 	return v.convertToByteArray(b), nil
 }
 
-func convertTimeNanosToString(v Value, tz *time.Location) (Value, error) {
-	t := time.Unix(0, v.int64()).In(tz)
+func convertTimeNanosToString(v Value) (Value, error) {
+	t := time.Unix(0, v.int64()).UTC()
 	b := t.AppendFormat(make([]byte, 0, 18), "15:04:05.999999999")
 	return v.convertToByteArray(b), nil
 }
@@ -2593,23 +2595,29 @@ func convertTimestampToDate(v Value, u format.TimeUnit, tz *time.Location) (Valu
 }
 
 func convertTimestampToTimeMillis(v Value, u format.TimeUnit, sourceZone, targetZone *time.Location) (Value, error) {
-	t := timestamp(v, u, sourceZone)
+	// The result is the time of day in the target zone, so measure from
+	// midnight in that zone rather than in the source zone.
+	t := timestamp(v, u, sourceZone).In(targetZone)
 	m := nearestMidnightLessThan(t)
-	milliseconds := t.In(targetZone).Sub(m).Milliseconds()
+	milliseconds := t.Sub(m).Milliseconds()
 	return v.convertToInt32(int32(milliseconds)), nil
 }
 
 func convertTimestampToTimeMicros(v Value, u format.TimeUnit, sourceZone, targetZone *time.Location) (Value, error) {
-	t := timestamp(v, u, sourceZone)
+	// The result is the time of day in the target zone, so measure from
+	// midnight in that zone rather than in the source zone.
+	t := timestamp(v, u, sourceZone).In(targetZone)
 	m := nearestMidnightLessThan(t)
-	microseconds := t.In(targetZone).Sub(m).Microseconds()
+	microseconds := t.Sub(m).Microseconds()
 	return v.convertToInt64(int64(microseconds)), nil
 }
 
 func convertTimestampToTimeNanos(v Value, u format.TimeUnit, sourceZone, targetZone *time.Location) (Value, error) {
-	t := timestamp(v, u, sourceZone)
+	// The result is the time of day in the target zone, so measure from
+	// midnight in that zone rather than in the source zone.
+	t := timestamp(v, u, sourceZone).In(targetZone)
 	m := nearestMidnightLessThan(t)
-	nanoseconds := t.In(targetZone).Sub(m).Nanoseconds()
+	nanoseconds := t.Sub(m).Nanoseconds()
 	return v.convertToInt64(nanoseconds), nil
 }
 
