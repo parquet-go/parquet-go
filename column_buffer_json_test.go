@@ -2305,3 +2305,43 @@ func TestJSONMapScratchClear(t *testing.T) {
 		})
 	}
 }
+
+// TestJSONRawMessageNullRequiredList tests that a JSON null written to a
+// required list is an empty list, like a nil slice, and not a list with one
+// zero value.
+func TestJSONRawMessageNullRequiredList(t *testing.T) {
+	schema := NewSchema("test", Group{
+		"list":     List(Leaf(Int64Type)),
+		"map":      Map(String(), List(Leaf(Int64Type))),
+		"repeated": Repeated(Leaf(Int64Type)),
+	})
+
+	buf := new(bytes.Buffer)
+	writer := NewGenericWriter[any](buf, schema)
+	if _, err := writer.Write([]any{
+		json.RawMessage(`{"list": null, "map": {"a": null}, "repeated": null}`),
+		json.RawMessage(`{"list": [1], "map": {"a": [2, 3]}, "repeated": [4]}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	type model struct {
+		List     []int64            `parquet:"list,list"`
+		Map      map[string][]int64 `parquet:"map" parquet-value:",list"`
+		Repeated []int64            `parquet:"repeated"`
+	}
+	rows, err := Read[model](bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []model{
+		{List: []int64{}, Map: map[string][]int64{"a": {}}, Repeated: []int64{}},
+		{List: []int64{1}, Map: map[string][]int64{"a": {2, 3}}, Repeated: []int64{4}},
+	}
+	if !reflect.DeepEqual(rows, want) {
+		t.Errorf("got  %+v\nwant %+v", rows, want)
+	}
+}

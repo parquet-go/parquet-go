@@ -3102,3 +3102,296 @@ func TestUnaddressableByteArray(t *testing.T) {
 		})
 	}
 }
+
+// TestWriteMapWithCollectionValues tests that slices and maps nested in the
+// values of an untyped map are written to LIST and MAP columns.
+func TestWriteMapWithCollectionValues(t *testing.T) {
+	integers := List(Leaf(Int64Type))
+
+	tests := []struct {
+		name  string
+		node  Node
+		value map[string]any
+	}{
+		{
+			name:  "list",
+			node:  integers,
+			value: map[string]any{"a": []any{int64(1), int64(2)}, "b": []any{}, "c": []any{int64(3)}},
+		},
+		{
+			name:  "optional list",
+			node:  Optional(List(Optional(Leaf(Int64Type)))),
+			value: map[string]any{"a": []any{int64(1), nil, int64(2)}, "b": []any{}, "c": nil},
+		},
+		{
+			name:  "list of lists",
+			node:  List(integers),
+			value: map[string]any{"a": []any{[]any{int64(1), int64(2)}, []any{int64(3)}}},
+		},
+		{
+			name:  "list of groups",
+			node:  List(Group{"x": Leaf(Int64Type), "y": Optional(String())}),
+			value: map[string]any{"a": []any{map[string]any{"x": int64(1), "y": "z"}, map[string]any{"x": int64(2), "y": nil}}},
+		},
+		{
+			name:  "list in group",
+			node:  Group{"x": Leaf(Int64Type), "y": integers},
+			value: map[string]any{"a": map[string]any{"x": int64(1), "y": []any{int64(2), int64(3)}}},
+		},
+		{
+			name:  "map",
+			node:  Map(String(), Leaf(Int64Type)),
+			value: map[string]any{"a": map[string]any{"x": int64(1), "y": int64(2)}, "b": map[string]any{}},
+		},
+		{
+			name:  "no lists",
+			node:  integers,
+			value: map[string]any{},
+		},
+		{
+			name:  "no maps",
+			node:  Map(String(), Leaf(Int64Type)),
+			value: map[string]any{},
+		},
+		{
+			name:  "no groups with maps",
+			node:  Group{"x": Map(String(), String())},
+			value: map[string]any{},
+		},
+		{
+			name:  "map of lists",
+			node:  Map(String(), integers),
+			value: map[string]any{"a": map[string]any{"x": []any{int64(1), int64(2)}}},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			schema := NewSchema("test", Group{"m": Map(String(), test.node)})
+			want := map[string]any{"m": test.value}
+
+			writers := map[string]func(io.Writer) error{
+				"GenericWriter": func(w io.Writer) error {
+					writer := NewGenericWriter[any](w, schema)
+					if _, err := writer.Write([]any{want}); err != nil {
+						return err
+					}
+					return writer.Close()
+				},
+				"Writer": func(w io.Writer) error {
+					writer := NewWriter(w, schema)
+					if err := writer.Write(want); err != nil {
+						return err
+					}
+					return writer.Close()
+				},
+			}
+
+			for name, write := range writers {
+				t.Run(name, func(t *testing.T) {
+					buf := new(bytes.Buffer)
+					if err := write(buf); err != nil {
+						t.Fatal(err)
+					}
+					rows, err := Read[any](bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(rows) != 1 || !reflect.DeepEqual(rows[0], any(want)) {
+						t.Errorf("got  %v\nwant %v", rows, want)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestWriteMapWithListValuesOfStruct tests that map values of a Go slice type
+// are written to a LIST column by Writer.
+func TestWriteMapWithListValuesOfStruct(t *testing.T) {
+	type model struct {
+		M map[string][]float64 `parquet:"m" parquet-value:",list"`
+	}
+	want := model{M: map[string][]float64{"a": {1.5, 2.5}, "b": {3.5}}}
+
+	buf := new(bytes.Buffer)
+	writer := NewWriter(buf, SchemaOf(want))
+	if err := writer.Write(want); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := Read[model](bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || !reflect.DeepEqual(rows[0], want) {
+		t.Errorf("got  %v\nwant %v", rows, want)
+	}
+}
+
+// TestWriteMapWithSchemaStructValues tests that a nested map can be given in
+// the Go type of its schema node, a struct holding a slice of entries.
+func TestWriteMapWithSchemaStructValues(t *testing.T) {
+	type entry struct {
+		Key   string `parquet:"key"`
+		Value int64  `parquet:"value"`
+	}
+	type entries struct {
+		KeyValue []entry `parquet:"key_value"`
+	}
+	type entryPointers struct {
+		KeyValue []*entry `parquet:"key_value"`
+	}
+	type key struct {
+		Key string `parquet:"key"`
+	}
+	type keys struct {
+		KeyValue []key `parquet:"key_value"`
+	}
+
+	type mapEntries struct {
+		KeyValue []map[string]any `parquet:"key_value"`
+	}
+	type interfaceEntries struct {
+		KeyValue []any `parquet:"key_value"`
+		Extra    int
+	}
+	type keyArray struct {
+		KeyValue [1]key `parquet:"key_value"`
+	}
+	type untaggedEntries struct {
+		KeyValue []entry
+	}
+
+	integers := Map(String(), Leaf(Int64Type))
+	tests := []struct {
+		name  string
+		node  Node
+		value any
+		want  map[string]any
+	}{
+		{
+			name:  "entries",
+			node:  integers,
+			value: map[string]entries{"a": {KeyValue: []entry{{"x", 1}, {"y", 2}}}, "b": {}},
+			want:  map[string]any{"a": map[string]any{"x": int64(1), "y": int64(2)}, "b": map[string]any{}},
+		},
+		{
+			name:  "entry pointers",
+			node:  integers,
+			value: map[string]entryPointers{"a": {KeyValue: []*entry{{"x", 1}, {"y", 2}}}},
+			want:  map[string]any{"a": map[string]any{"x": int64(1), "y": int64(2)}},
+		},
+		{
+			name:  "entries as maps",
+			node:  integers,
+			value: map[string]mapEntries{"a": {KeyValue: []map[string]any{{"key": "x", "value": int64(3)}}}},
+			want:  map[string]any{"a": map[string]any{"x": int64(3)}},
+		},
+		{
+			name:  "entries as interfaces",
+			node:  integers,
+			value: map[string]interfaceEntries{"a": {KeyValue: []any{entry{"x", 3}}}},
+			want:  map[string]any{"a": map[string]any{"x": int64(3)}},
+		},
+		{
+			name:  "untagged entries",
+			node:  integers,
+			value: map[string]untaggedEntries{"a": {KeyValue: []entry{{"x", 3}}}},
+			want:  map[string]any{"a": map[string]any{"x": int64(3)}},
+		},
+		{
+			name:  "key array",
+			node:  mapNode{Group{"key_value": Repeated(Group{"key": String()})}},
+			value: map[string]keyArray{"a": {KeyValue: [1]key{{"x"}}}},
+			want:  map[string]any{"a": []any{"x"}},
+		},
+		{
+			name:  "keys only",
+			node:  mapNode{Group{"key_value": Repeated(Group{"key": String()})}},
+			value: map[string]keys{"a": {KeyValue: []key{{"x"}, {"y"}}}, "b": {}},
+			want:  map[string]any{"a": []any{"x", "y"}, "b": []any{}},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			schema := NewSchema("test", Group{"m": Map(String(), test.node)})
+			row := map[string]any{"m": test.value}
+
+			writers := map[string]func(io.Writer) error{
+				"GenericWriter": func(w io.Writer) error {
+					writer := NewGenericWriter[any](w, schema)
+					if _, err := writer.Write([]any{row}); err != nil {
+						return err
+					}
+					return writer.Close()
+				},
+				"Writer": func(w io.Writer) error {
+					writer := NewWriter(w, schema)
+					if err := writer.Write(row); err != nil {
+						return err
+					}
+					return writer.Close()
+				},
+			}
+
+			for name, write := range writers {
+				t.Run(name, func(t *testing.T) {
+					buf := new(bytes.Buffer)
+					if err := write(buf); err != nil {
+						t.Fatal(err)
+					}
+					rows, err := Read[any](bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if want := map[string]any{"m": test.want}; len(rows) != 1 || !reflect.DeepEqual(rows[0], any(want)) {
+						t.Errorf("got  %v\nwant %v", rows, want)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestWriteMapWithLogicalTypesNextToList tests that values stored next to a
+// list in a map value are converted to the logical type of their column.
+func TestWriteMapWithLogicalTypesNextToList(t *testing.T) {
+	schema := NewSchema("test", Group{"m": Map(String(), Group{
+		"list":  List(Leaf(Int64Type)),
+		"time":  Timestamp(Millisecond),
+		"price": Decimal(2, 18, Int64Type),
+	})})
+	at := time.Date(2026, 1, 2, 3, 4, 5, 678e6, time.UTC)
+
+	buf := new(bytes.Buffer)
+	writer := NewGenericWriter[any](buf, schema)
+	if _, err := writer.Write([]any{map[string]any{"m": map[string]any{
+		"a": map[string]any{"list": []any{int64(1)}, "time": at, "price": 12.34},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	type value struct {
+		List  []int64 `parquet:"list,list"`
+		Time  int64   `parquet:"time,timestamp(millisecond)"`
+		Price int64   `parquet:"price,decimal(2:18)"`
+	}
+	type model struct {
+		M map[string]value `parquet:"m"`
+	}
+	rows, err := Read[model](bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []model{{M: map[string]value{"a": {List: []int64{1}, Time: at.UnixMilli(), Price: 1234}}}}
+	if !reflect.DeepEqual(rows, want) {
+		t.Errorf("got  %+v\nwant %+v", rows, want)
+	}
+}
