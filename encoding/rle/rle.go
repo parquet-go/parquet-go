@@ -67,9 +67,11 @@ func (e *Encoding) DecodeLevels(dst []uint8, src []byte) ([]uint8, error) {
 }
 
 func (e *Encoding) DecodeBoolean(dst []byte, src []byte) ([]byte, error) {
+	var prefix uint32
 	n := 0
 	if len(src) >= 4 {
-		n = int(binary.LittleEndian.Uint32(src))
+		prefix = binary.LittleEndian.Uint32(src)
+		n = int(prefix)
 	}
 	// A length that does not fit in the bytes after the prefix is truncated
 	// input. On a 32-bit platform a uint32 of 1<<31 or more overflows int and
@@ -80,7 +82,7 @@ func (e *Encoding) DecodeBoolean(dst []byte, src []byte) ([]byte, error) {
 		if len(src) < 4 {
 			return dst[:0], fmt.Errorf("input shorter than 4 bytes: %w", io.ErrUnexpectedEOF)
 		}
-		return dst[:0], fmt.Errorf("input shorter than length prefix: %d < %d: %w", len(src)-4, n, io.ErrUnexpectedEOF)
+		return dst[:0], fmt.Errorf("input shorter than length prefix: %d < %d: %w", len(src)-4, prefix, io.ErrUnexpectedEOF)
 	}
 	if length == 0 {
 		return dst[:0], nil
@@ -400,6 +402,12 @@ func decodeBits(dst, src []byte) ([]byte, error) {
 			nbytes, ok := bitPackedRunLen(src, i, count, 1)
 			if !ok {
 				return dst, errBitPackedShort(count * 8)
+			}
+			// appendBooleanPacked sizes the bitmap from nbits+nbytes*8+7. That
+			// sum has to fit in an int. On a 32-bit platform a bit-packed run
+			// pushing past MaxInt-7 wraps, panicking in resize or dropping bits.
+			if count > uint64(math.MaxInt-7-nbits)/8 {
+				return dst, errTooManyValues()
 			}
 			j := i + nbytes
 
