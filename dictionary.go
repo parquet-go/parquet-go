@@ -3,10 +3,9 @@ package parquet
 import (
 	"io"
 
-	"slices"
-
 	"github.com/parquet-go/parquet-go/deprecated"
 	"github.com/parquet-go/parquet-go/encoding"
+	"github.com/parquet-go/parquet-go/internal/memory"
 	"github.com/parquet-go/parquet-go/sparse"
 )
 
@@ -124,12 +123,19 @@ func (t *indexedType) NewPage(columnIndex, numValues int, data encoding.Values) 
 	return newIndexedPage(t, makeColumnIndex(columnIndex), makeNumValues(numValues), data)
 }
 
+func (t *indexedType) EstimateNumValues(size int) int {
+	if size <= 0 {
+		return 0
+	}
+	return min(t.Type.EstimateNumValues(size), Int32Type.EstimateNumValues(size))
+}
+
 // indexedPage is an implementation of the Page interface which stores
 // indexes instead of plain value. The indexes reference the values in a
 // dictionary that the page was created for.
 type indexedPage struct {
 	typ         *indexedType
-	values      []int32
+	values      memory.SliceBuffer[int32]
 	columnIndex uint16
 }
 
@@ -156,7 +162,7 @@ func newIndexedPage(typ *indexedType, columnIndex uint16, numValues int32, data 
 
 	return &indexedPage{
 		typ:         typ,
-		values:      values[:size],
+		values:      memory.SliceBufferFrom(values[:size]),
 		columnIndex: ^columnIndex,
 	}
 }
@@ -167,25 +173,26 @@ func (page *indexedPage) Column() int { return int(^page.columnIndex) }
 
 func (page *indexedPage) Dictionary() Dictionary { return page.typ.dict }
 
-func (page *indexedPage) NumRows() int64 { return int64(len(page.values)) }
+func (page *indexedPage) NumRows() int64 { return int64(page.values.Len()) }
 
-func (page *indexedPage) NumValues() int64 { return int64(len(page.values)) }
+func (page *indexedPage) NumValues() int64 { return int64(page.values.Len()) }
 
 func (page *indexedPage) NumNulls() int64 { return 0 }
 
-func (page *indexedPage) Size() int64 { return 4 * int64(len(page.values)) }
+func (page *indexedPage) Size() int64 { return 4 * int64(page.values.Len()) }
 
 func (page *indexedPage) RepetitionLevels() []byte { return nil }
 
 func (page *indexedPage) DefinitionLevels() []byte { return nil }
 
-func (page *indexedPage) Data() encoding.Values { return encoding.Int32Values(page.values) }
+func (page *indexedPage) Data() encoding.Values { return encoding.Int32Values(page.values.Slice()) }
 
 func (page *indexedPage) Values() ValueReader { return &indexedPageValues{page: page} }
 
 func (page *indexedPage) Bounds() (min, max Value, ok bool) {
-	if ok = len(page.values) > 0; ok {
-		min, max = page.typ.dict.Bounds(page.values)
+	values := page.values.Slice()
+	if ok = len(values) > 0; ok {
+		min, max = page.typ.dict.Bounds(values)
 		min.columnIndex = page.columnIndex
 		max.columnIndex = page.columnIndex
 	}
@@ -195,7 +202,7 @@ func (page *indexedPage) Bounds() (min, max Value, ok bool) {
 func (page *indexedPage) Slice(i, j int64) Page {
 	return &indexedPage{
 		typ:         page.typ,
-		values:      page.values[i:j],
+		values:      memory.SliceBufferFrom(page.values.Slice()[i:j:j]),
 		columnIndex: page.columnIndex,
 	}
 }
@@ -228,15 +235,16 @@ type indexedPageValues struct {
 }
 
 func (r *indexedPageValues) ReadValues(values []Value) (n int, err error) {
-	if n = len(r.page.values) - r.offset; n == 0 {
+	pageValues := r.page.values.Slice()
+	if n = len(pageValues) - r.offset; n == 0 {
 		return 0, io.EOF
 	}
 	if n > len(values) {
 		n = len(values)
 	}
-	r.page.typ.dict.Lookup(r.page.values[r.offset:r.offset+n], values[:n])
+	r.page.typ.dict.Lookup(pageValues[r.offset:r.offset+n], values[:n])
 	r.offset += n
-	if r.offset == len(r.page.values) {
+	if r.offset == len(pageValues) {
 		err = io.EOF
 	}
 	return n, err
@@ -250,7 +258,7 @@ func newIndexedColumnBuffer(typ *indexedType, columnIndex uint16, numValues int3
 	return &indexedColumnBuffer{
 		indexedPage: indexedPage{
 			typ:         typ,
-			values:      make([]int32, 0, numValues),
+			values:      memory.SliceBufferFor[int32](int(numValues)),
 			columnIndex: ^columnIndex,
 		},
 	}
@@ -260,7 +268,7 @@ func (col *indexedColumnBuffer) Clone() ColumnBuffer {
 	return &indexedColumnBuffer{
 		indexedPage: indexedPage{
 			typ:         col.typ,
-			values:      slices.Clone(col.values),
+			values:      col.values.Clone(),
 			columnIndex: col.columnIndex,
 		},
 	}
@@ -284,79 +292,60 @@ func (col *indexedColumnBuffer) Pages() Pages { return onePage(col.Page()) }
 
 func (col *indexedColumnBuffer) Page() Page { return &col.indexedPage }
 
-func (col *indexedColumnBuffer) Reset() { col.values = col.values[:0] }
+func (col *indexedColumnBuffer) Reset() { col.values.Reset() }
 
-func (col *indexedColumnBuffer) Cap() int { return cap(col.values) }
+func (col *indexedColumnBuffer) Cap() int { return col.values.Cap() }
 
-func (col *indexedColumnBuffer) Len() int { return len(col.values) }
+func (col *indexedColumnBuffer) Len() int { return col.values.Len() }
 
 func (col *indexedColumnBuffer) Less(i, j int) bool {
-	u := col.typ.dict.Index(col.values[i])
-	v := col.typ.dict.Index(col.values[j])
+	values := col.values.Slice()
+	u := col.typ.dict.Index(values[i])
+	v := col.typ.dict.Index(values[j])
 	return col.typ.Compare(u, v) < 0
 }
 
-func (col *indexedColumnBuffer) Swap(i, j int) {
-	col.values[i], col.values[j] = col.values[j], col.values[i]
-}
+func (col *indexedColumnBuffer) Swap(i, j int) { col.values.Swap(i, j) }
 
 func (col *indexedColumnBuffer) WriteValues(values []Value) (int, error) {
-	i := len(col.values)
-	j := len(col.values) + len(values)
-
-	if j <= cap(col.values) {
-		col.values = col.values[:j]
-	} else {
-		tmp := make([]int32, j, 2*j)
-		copy(tmp, col.values)
-		col.values = tmp
-	}
-
-	col.typ.dict.Insert(col.values[i:], values)
+	offset := col.values.Len()
+	col.values.Resize(offset + len(values))
+	col.typ.dict.Insert(col.values.Slice()[offset:], values)
 	return len(values), nil
 }
 
 func (col *indexedColumnBuffer) writeValues(_ columnLevels, rows sparse.Array) {
-	i := len(col.values)
-	j := len(col.values) + rows.Len()
-
-	if j <= cap(col.values) {
-		col.values = col.values[:j]
-	} else {
-		tmp := make([]int32, j, 2*j)
-		copy(tmp, col.values)
-		col.values = tmp
-	}
-
-	col.typ.dict.insert(col.values[i:], rows)
+	offset := col.values.Len()
+	col.values.Resize(offset + rows.Len())
+	col.typ.dict.insert(col.values.Slice()[offset:], rows)
 }
 
 func (col *indexedColumnBuffer) writeBoolean(_ columnLevels, value bool) {
-	col.values = append(col.values, col.typ.dict.insertBoolean(value))
+	col.values.AppendValue(col.typ.dict.insertBoolean(value))
 }
 
 func (col *indexedColumnBuffer) writeInt32(_ columnLevels, value int32) {
-	col.values = append(col.values, col.typ.dict.insertInt32(value))
+	col.values.AppendValue(col.typ.dict.insertInt32(value))
 }
 
 func (col *indexedColumnBuffer) writeInt64(_ columnLevels, value int64) {
-	col.values = append(col.values, col.typ.dict.insertInt64(value))
+	col.values.AppendValue(col.typ.dict.insertInt64(value))
 }
 
 func (col *indexedColumnBuffer) writeInt96(_ columnLevels, value deprecated.Int96) {
-	col.values = append(col.values, col.typ.dict.insertInt96(value))
+	col.values.AppendValue(col.typ.dict.insertInt96(value))
 }
 
 func (col *indexedColumnBuffer) writeFloat(_ columnLevels, value float32) {
-	col.values = append(col.values, col.typ.dict.insertFloat(value))
+	col.values.AppendValue(col.typ.dict.insertFloat(value))
 }
 
 func (col *indexedColumnBuffer) writeDouble(_ columnLevels, value float64) {
-	col.values = append(col.values, col.typ.dict.insertDouble(value))
+	col.values.AppendValue(col.typ.dict.insertDouble(value))
 }
 
 func (col *indexedColumnBuffer) writeByteArray(_ columnLevels, value []byte) {
-	col.values = append(col.values, col.typ.dict.insertByteArray(value))
+	col.values.AppendValue(col.typ.dict.insertByteArray(value))
 }
 
 // writeNull stores the zero value. A required column cannot be null, so a nil
@@ -387,14 +376,15 @@ func (col *indexedColumnBuffer) writeNull(levels columnLevels) {
 
 func (col *indexedColumnBuffer) ReadValuesAt(values []Value, offset int64) (n int, err error) {
 	i := int(offset)
+	colValues := col.values.Slice()
 	switch {
 	case i < 0:
-		return 0, errRowIndexOutOfBounds(offset, int64(len(col.values)))
-	case i >= len(col.values):
+		return 0, errRowIndexOutOfBounds(offset, int64(len(colValues)))
+	case i >= len(colValues):
 		return 0, io.EOF
 	default:
-		for n < len(values) && i < len(col.values) {
-			values[n] = col.typ.dict.Index(col.values[i])
+		for n < len(values) && i < len(colValues) {
+			values[n] = col.typ.dict.Index(colValues[i])
 			values[n].columnIndex = col.columnIndex
 			n++
 			i++
@@ -408,15 +398,16 @@ func (col *indexedColumnBuffer) ReadValuesAt(values []Value, offset int64) (n in
 
 func (col *indexedColumnBuffer) readValuesAtLevel(values []Value, offset int64, definitionLevel byte) (n int, err error) {
 	i := int(offset)
+	colValues := col.values.Slice()
 	switch {
 	case i < 0:
-		return 0, errRowIndexOutOfBounds(offset, int64(len(col.values)))
-	case i >= len(col.values):
+		return 0, errRowIndexOutOfBounds(offset, int64(len(colValues)))
+	case i >= len(colValues):
 		return 0, io.EOF
 	default:
 		columnIndex := col.columnIndex
-		for n < len(values) && i < len(col.values) {
-			v := col.typ.dict.Index(col.values[i])
+		for n < len(values) && i < len(colValues) {
+			v := col.typ.dict.Index(colValues[i])
 			storeValue(&values[n], v.ptr, v.u64, v.kind, definitionLevel, columnIndex)
 			n++
 			i++
@@ -429,13 +420,14 @@ func (col *indexedColumnBuffer) readValuesAtLevel(values []Value, offset int64, 
 }
 
 func (col *indexedColumnBuffer) ReadRowAt(row Row, index int64) (Row, error) {
+	colValues := col.values.Slice()
 	switch {
 	case index < 0:
-		return row, errRowIndexOutOfBounds(index, int64(len(col.values)))
-	case index >= int64(len(col.values)):
+		return row, errRowIndexOutOfBounds(index, int64(len(colValues)))
+	case index >= int64(len(colValues)):
 		return row, io.EOF
 	default:
-		v := col.typ.dict.Index(col.values[index])
+		v := col.typ.dict.Index(colValues[index])
 		v.columnIndex = col.columnIndex
 		return append(row, v), nil
 	}

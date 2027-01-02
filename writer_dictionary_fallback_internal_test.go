@@ -77,12 +77,6 @@ func TestDictionaryFallbackBufferSize(t *testing.T) {
 		t.Fatalf("got %d columns, want 5", len(cols))
 	}
 
-	requiredMaxCap := map[int]int{
-		0: 65536,  // req_string (BYTE_ARRAY)
-		1: 196608, // req_int64 (INT64)
-		2: 98304,  // req_fixed (FIXED_LEN_BYTE_ARRAY(16))
-	}
-
 	for _, c := range cols {
 		if err := c.Flush(); err != nil {
 			t.Fatalf("flushing column %d: %v", c.bufferIndex, err)
@@ -115,14 +109,8 @@ func TestDictionaryFallbackBufferSize(t *testing.T) {
 				t.Errorf("column %d: optional plainColumnBuffer base cap = %d, want 0", c.bufferIndex, gotCap)
 			}
 		default:
-			maxCap, ok := requiredMaxCap[int(c.bufferIndex)]
-			if !ok {
-				t.Fatalf("unexpected required column index %d", c.bufferIndex)
-			}
-			gotCap := c.plainColumnBuffer.Cap()
-			if gotCap <= 0 || gotCap > maxCap {
-				t.Errorf("column %d: plainColumnBuffer cap = %d, want in (0, %d] (bufferSize=%d)",
-					c.bufferIndex, gotCap, maxCap, c.bufferSize)
+			if gotCap := c.plainColumnBuffer.Cap(); gotCap != 0 {
+				t.Errorf("column %d: plainColumnBuffer cap = %d, want 0", c.bufferIndex, gotCap)
 			}
 		}
 	}
